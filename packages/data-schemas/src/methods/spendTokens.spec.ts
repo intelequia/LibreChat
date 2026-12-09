@@ -21,6 +21,9 @@ let spendStructuredTokens: ReturnType<typeof createSpendTokensMethods>['spendStr
 let createTransaction: ReturnType<typeof createTransactionMethods>['createTransaction'];
 let updateBalance: ReturnType<typeof createTransactionMethods>['updateBalance'];
 let getCacheMultiplier: ReturnType<typeof createTxMethods>['getCacheMultiplier'];
+// Intelequia - BEGIN
+let bulkInsertTransactions: ReturnType<typeof createTransactionMethods>['bulkInsertTransactions'];
+// Intelequia - END
 
 describe('spendTokens', () => {
   let userId: mongoose.Types.ObjectId;
@@ -46,6 +49,9 @@ describe('spendTokens', () => {
     });
     createTransaction = transactionMethods.createTransaction;
     updateBalance = transactionMethods.updateBalance;
+    // Intelequia - BEGIN
+    bulkInsertTransactions = transactionMethods.bulkInsertTransactions;
+    // Intelequia - END
 
     const spendMethods = createSpendTokensMethods(mongoose, {
       createTransaction: transactionMethods.createTransaction,
@@ -109,6 +115,33 @@ describe('spendTokens', () => {
     expect(balance).toBeDefined();
     expect(balance!.tokenCredits).toBeLessThan(10000); // Balance should be reduced
   });
+
+  // Intelequia - BEGIN
+  it('preserves API, web, and unclassified spend for the same conversation', async () => {
+    const txData = { user: userId, conversationId: 'test-convo', model: 'gpt-3.5-turbo' };
+    const agentId = 'agent_entry';
+    const attributedTx = { ...txData, agentId, usageSource: 'api' as const };
+
+    await spendTokens(attributedTx, { promptTokens: 10, completionTokens: 5 });
+    await spendStructuredTokens(attributedTx, {
+      promptTokens: { input: 8, write: 2, read: 1 },
+      completionTokens: 5,
+    });
+    await bulkInsertTransactions([
+      { ...attributedTx, user: userId.toHexString(), tokenType: 'prompt', rawAmount: -10 },
+    ]);
+    await spendTokens({ ...txData, usageSource: 'web' }, { promptTokens: 10 });
+    await spendTokens(txData, { promptTokens: 10 });
+
+    const filter = { user: userId, conversationId: txData.conversationId };
+    expect(await Transaction.countDocuments(filter)).toBe(7);
+    expect(await Transaction.countDocuments({ ...filter, agentId, usageSource: 'api' })).toBe(5);
+    expect(await Transaction.countDocuments({ ...filter, usageSource: 'web' })).toBe(1);
+    expect(await Transaction.countDocuments({ ...filter, usageSource: { $exists: false } })).toBe(
+      1,
+    );
+  });
+  // Intelequia - END
 
   it('should handle zero completion tokens', async () => {
     // Create a balance for the user

@@ -948,6 +948,13 @@ describe('OpenAIChatCompletionController', () => {
 
     await OpenAIChatCompletionController(req, res);
 
+    // Intelequia - BEGIN
+    expect(mockRecordCollectedUsage).toHaveBeenCalledTimes(1);
+    expect(mockRecordCollectedUsage).toHaveBeenCalledWith(
+      expect.any(Object),
+      expect.objectContaining({ agentId: 'agent-123', user: 'user-123', usageSource: 'api' }),
+    );
+    // Intelequia - END
     expect(sendFinalChunk).toHaveBeenCalledWith(
       expect.anything(),
       'stop',
@@ -2005,6 +2012,10 @@ describe('OpenAIChatCompletionController', () => {
         },
         expect.objectContaining({
           user: 'user-123',
+          // Intelequia - BEGIN
+          agentId: 'agent-123',
+          usageSource: 'api',
+          // Intelequia - END
           conversationId: expect.any(String),
           collectedUsage: expect.any(Array),
           context: 'message',

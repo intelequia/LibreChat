@@ -4,6 +4,10 @@ import mongoose, { Schema, Document, Types } from 'mongoose';
 export interface ITransaction extends Document {
   user: Types.ObjectId;
   conversationId?: string;
+  // Intelequia - BEGIN
+  agentId?: string;
+  usageSource?: import('~/types/transaction').TransactionData['usageSource'];
+  // Intelequia - END
   tokenType: 'prompt' | 'completion' | 'credits';
   model?: string;
   context?: string;
@@ -33,6 +37,10 @@ const transactionSchema: Schema<ITransaction> = new Schema(
       ref: 'Conversation',
       index: true,
     },
+    // Intelequia - BEGIN
+    agentId: { type: String },
+    usageSource: { type: String, enum: ['web', 'api'] },
+    // Intelequia - END
     tokenType: {
       type: String,
       enum: ['prompt', 'completion', 'credits'],

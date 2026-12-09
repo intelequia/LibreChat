@@ -523,7 +523,7 @@ const executeResponse = async (envelope, { req, res, mcpRequestAuthorizations })
       const agentPromise = db.getAgent({ id: agentId });
       // Validation may return before this promise is awaited; preserve the original
       // promise for the later await while avoiding an unhandled speculative rejection.
-      agentPromise.catch(() => { });
+      agentPromise.catch(() => {});
       if (request.previous_response_id != null) {
         const project = await resolveApiConversationProject(
           {
@@ -1198,10 +1198,10 @@ const executeResponse = async (envelope, { req, res, mcpRequestAuthorizations })
           },
           on_tool_end: createOwnedToolEndHandler(toolEndCallback, logger),
           on_run_step_completed: responsesHandlers.on_run_step_completed,
-          on_chain_stream: { handle: () => { } },
-          on_chain_end: { handle: () => { } },
-          on_agent_update: { handle: () => { } },
-          on_custom_event: { handle: () => { } },
+          on_chain_stream: { handle: () => {} },
+          on_chain_end: { handle: () => {} },
+          on_agent_update: { handle: () => {} },
+          on_custom_event: { handle: () => {} },
           /** The deferral answer is emitted as the call's `function_call_output`,
            *  so a caller can tell an answered call from one handed back to it. */
           on_tool_execute: clientTools.wrapToolExecute(
@@ -1300,6 +1300,10 @@ const executeResponse = async (envelope, { req, res, mcpRequestAuthorizations })
             {
               user: userId,
               conversationId,
+              // Intelequia - BEGIN
+              agentId: agent.id,
+              usageSource: 'api',
+              // Intelequia - END
               collectedUsage,
               context: 'message',
               messageId: responseId,
@@ -1455,10 +1459,10 @@ const executeResponse = async (envelope, { req, res, mcpRequestAuthorizations })
           },
           on_tool_end: createOwnedToolEndHandler(toolEndCallback, logger),
           on_run_step_completed: aggregatorHandlers.on_run_step_completed,
-          on_chain_stream: { handle: () => { } },
-          on_chain_end: { handle: () => { } },
-          on_agent_update: { handle: () => { } },
-          on_custom_event: { handle: () => { } },
+          on_chain_stream: { handle: () => {} },
+          on_chain_end: { handle: () => {} },
+          on_agent_update: { handle: () => {} },
+          on_custom_event: { handle: () => {} },
           on_tool_execute: clientTools.wrapToolExecute(
             createToolExecuteHandler(toolExecuteOptions),
             (callId, output) => aggregator.toolOutputs.set(callId, output),
@@ -1553,6 +1557,10 @@ const executeResponse = async (envelope, { req, res, mcpRequestAuthorizations })
             {
               user: userId,
               conversationId,
+              // Intelequia - BEGIN
+              agentId: agent.id,
+              usageSource: 'api',
+              // Intelequia - END
               collectedUsage,
               context: 'message',
               messageId: responseId,

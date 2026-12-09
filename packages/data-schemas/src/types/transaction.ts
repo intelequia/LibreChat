@@ -1,6 +1,10 @@
 export interface TransactionData {
   user: string;
   conversationId: string;
+  // Intelequia - BEGIN
+  agentId?: string;
+  usageSource?: 'web' | 'api';
+  // Intelequia - END
   tokenType: string;
   model?: string;
   context?: string;
