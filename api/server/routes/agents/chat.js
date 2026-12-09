@@ -61,6 +61,12 @@ router.use(checkAgentResourceAccess);
 router.use(validateConvoAccess);
 router.use(guardSubagentThreadTurn);
 router.use(buildEndpointOption);
+// Intelequia - BEGIN
+router.use((req, _res, next) => {
+  req.usageSource = 'web';
+  next();
+});
+// Intelequia - END
 
 const controller = async (req, res, next) => {
   await AgentController(req, res, next, initializeClient, addTitle);

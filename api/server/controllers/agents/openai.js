@@ -1212,6 +1212,10 @@ const executeOpenAIChatCompletion = async (envelope, { req, res }) => {
             {
               user: userId,
               conversationId,
+              // Intelequia - BEGIN
+              agentId: agent.id,
+              usageSource: 'api',
+              // Intelequia - END
               collectedUsage,
               context: 'message',
               messageId: responseId,

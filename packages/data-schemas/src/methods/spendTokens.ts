@@ -5,6 +5,10 @@ import logger from '~/config/winston';
 export interface SpendTxData {
   user: string | import('mongoose').Types.ObjectId;
   conversationId?: string;
+  // Intelequia - BEGIN
+  agentId?: string;
+  usageSource?: import('~/types/transaction').TransactionData['usageSource'];
+  // Intelequia - END
   model?: string;
   context?: string;
   endpointTokenConfig?: Record<string, Record<string, number>> | null;

@@ -91,6 +91,43 @@ describe('recordCollectedUsage — bulk path parity', () => {
       expect(completionDoc.rawAmount).toBe(-50);
     });
 
+    // Intelequia - BEGIN
+    it('attributes all billed rows to the entry agent and API without changing the charge', async () => {
+      const collectedUsage: UsageMetadata[] = [
+        { input_tokens: 100, output_tokens: 50, model: 'gpt-4', agentId: 'agent_entry' },
+        {
+          input_tokens: 50,
+          output_tokens: 10,
+          model: 'gpt-4',
+          agentId: 'agent_child',
+          usage_type: 'subagent',
+          provider: 'openAI',
+          input_token_details: { cache_read: 20 },
+        },
+      ];
+      const resolveEndpointTokenConfig = jest.fn().mockReturnValue(undefined);
+      const params = { ...baseParams, collectedUsage, resolveEndpointTokenConfig };
+      const baseline = await recordCollectedUsage(deps, params);
+      const attributedParams = { ...params, agentId: 'agent_entry', usageSource: 'api' as const };
+
+      expect(await recordCollectedUsage(deps, attributedParams)).toEqual(baseline);
+
+      expect(mockInsertMany).toHaveBeenCalledTimes(2);
+      const [baselineDocs] = mockInsertMany.mock.calls[0];
+      expect(baselineDocs).toHaveLength(4);
+      for (const doc of baselineDocs) {
+        expect(doc).not.toHaveProperty('agentId');
+        expect(doc).not.toHaveProperty('usageSource');
+      }
+      expect(mockInsertMany.mock.calls[1][0]).toEqual(
+        baselineDocs.map((doc: object) => ({ ...doc, agentId: 'agent_entry', usageSource: 'api' })),
+      );
+      expect(mockUpdateBalance).toHaveBeenCalledTimes(2);
+      expect(mockUpdateBalance.mock.calls[1]).toEqual(mockUpdateBalance.mock.calls[0]);
+      expect(resolveEndpointTokenConfig).toHaveBeenCalledWith(collectedUsage[1]);
+    });
+    // Intelequia - END
+
     it('should skip null entries — same return value as legacy path', async () => {
       const collectedUsage = [
         { input_tokens: 100, output_tokens: 50, model: 'gpt-4' },

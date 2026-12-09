@@ -2828,6 +2828,34 @@ describe('createResponse controller', () => {
     );
   });
 
+  // Intelequia - BEGIN
+  it.each([
+    [false, false],
+    [false, true],
+    [true, false],
+    [true, true],
+  ])(
+    'attributes usage once independently of storage (stream=%s, store=%s)',
+    async (stream, store) => {
+      const { validateResponseRequest } = require('@librechat/api');
+      const { saveConvo, saveMessage } = require('~/models');
+      validateResponseRequest.mockReturnValueOnce({ request: { ...req.body, stream, store } });
+
+      await createResponse(req, res);
+
+      expect(mockRecordCollectedUsage).toHaveBeenCalledTimes(1);
+      expect(mockRecordCollectedUsage).toHaveBeenCalledWith(
+        expect.any(Object),
+        expect.objectContaining({ agentId: 'agent-123', user: 'user-123', usageSource: 'api' }),
+      );
+      expect(saveConvo).toHaveBeenCalledTimes(store ? 1 : 0);
+      if (!store) {
+        expect(saveMessage).not.toHaveBeenCalled();
+      }
+    },
+  );
+  // Intelequia - END
+
   describe('token usage recording - non-streaming', () => {
     it('should call recordCollectedUsage after successful non-streaming completion', async () => {
       await createResponse(req, res);

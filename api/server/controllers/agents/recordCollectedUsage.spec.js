@@ -79,6 +79,9 @@ describe('AgentClient - recordCollectedUsage', () => {
     mockOptions = {
       req: {
         user: { id: 'user-123' },
+        // Intelequia - BEGIN
+        usageSource: 'web',
+        // Intelequia - END
         body: { model: 'gpt-4', endpoint: EModelEndpoint.openAI },
       },
       res: {},
@@ -148,7 +151,13 @@ describe('AgentClient - recordCollectedUsage', () => {
 
       expect(mockSpendTokens).toHaveBeenCalledTimes(1);
       expect(mockSpendTokens).toHaveBeenCalledWith(
-        expect.objectContaining({ model: 'gpt-4', context: 'message' }),
+        expect.objectContaining({
+          model: 'gpt-4',
+          context: 'message',
+          // Intelequia - BEGIN
+          usageSource: 'web',
+          // Intelequia - END
+        }),
         estimate,
       );
     });
@@ -227,6 +236,9 @@ describe('AgentClient - recordCollectedUsage', () => {
         expect.objectContaining({
           user: 'user-123',
           conversationId: 'convo-123',
+          // Intelequia - BEGIN
+          usageSource: 'web',
+          // Intelequia - END
           collectedUsage,
           context: 'message',
           balance: { enabled: true },

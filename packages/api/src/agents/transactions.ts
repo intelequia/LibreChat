@@ -32,6 +32,10 @@ interface BaseTxData {
   context: string;
   messageId?: string;
   conversationId: string;
+  // Intelequia - BEGIN
+  agentId?: string;
+  usageSource?: TxMetadata['usageSource'];
+  // Intelequia - END
   endpointTokenConfig?: EndpointTokenConfig;
   balance?: Partial<TCustomConfig['balance']> | null;
   transactions?: Partial<TTransactionsConfig>;
@@ -89,6 +93,10 @@ export interface TxMetadata {
   context: string;
   messageId?: string;
   conversationId: string;
+  // Intelequia - BEGIN
+  agentId?: string;
+  usageSource?: import('@librechat/data-schemas').TransactionData['usageSource'];
+  // Intelequia - END
   balance?: Partial<TCustomConfig['balance']> | null;
   transactions?: Partial<TTransactionsConfig>;
   endpointTokenConfig?: EndpointTokenConfig;

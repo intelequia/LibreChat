@@ -61,6 +61,10 @@ interface InternalTxDoc {
 export interface TxData {
   user: string | Types.ObjectId;
   conversationId?: string;
+  // Intelequia - BEGIN
+  agentId?: string;
+  usageSource?: import('~/types/transaction').TransactionData['usageSource'];
+  // Intelequia - END
   model?: string;
   context?: string;
   tokenType?: 'prompt' | 'completion' | 'credits';

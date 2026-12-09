@@ -828,7 +828,8 @@ export function getAgentPromptTokenEstimate(
 export interface FallbackTokenUsageParams {
   /** Usage the run already recorded for this response, when it recorded any. */
   usage?:
-    (Pick<UsageMetadata, 'input_tokens' | 'output_tokens'> & { reasoning_tokens?: number }) | null;
+    | (Pick<UsageMetadata, 'input_tokens' | 'output_tokens'> & { reasoning_tokens?: number })
+    | null;
   /** Every entry the run collected; a billed call the aggregate hides still suppresses the estimate. */
   collectedUsage?: ReadonlyArray<UsageMetadata | null | undefined> | null;
   promptTokens?: number;
@@ -902,6 +903,10 @@ export async function recordFallbackTokenUsage(
 export interface RecordUsageParams {
   user: string;
   conversationId: string;
+  // Intelequia - BEGIN
+  agentId?: string;
+  usageSource?: TxMetadata['usageSource'];
+  // Intelequia - END
   collectedUsage: UsageMetadata[];
   model?: string;
   context?: string;
@@ -928,6 +933,9 @@ export interface RecordUsageResult {
 export interface DetachedSubagentUsageRecorderParams {
   user: string;
   conversationId: string;
+  // Intelequia - BEGIN
+  usageSource?: TxMetadata['usageSource'];
+  // Intelequia - END
   model?: string;
   messageId?: string;
   balance?: Partial<TCustomConfig['balance']> | null;
@@ -1018,6 +1026,10 @@ export async function recordCollectedUsage(
         messageId,
         transactions,
         conversationId,
+        // Intelequia - BEGIN
+        ...(params.agentId && { agentId: params.agentId }),
+        ...(params.usageSource && { usageSource: params.usageSource }),
+        // Intelequia - END
         /** Price with the producing agent's endpoint config when a resolver is
          *  provided (multi-endpoint graphs); it owns the fallback to the primary
          *  config, so `undefined` here means built-in pricing, not the batch one. */
@@ -1142,6 +1154,9 @@ export function createDetachedSubagentUsageRecorder(
       await recordCollectedUsage(deps, {
         user: billing.user,
         conversationId: billing.conversationId,
+        // Intelequia - BEGIN
+        usageSource: billing.usageSource,
+        // Intelequia - END
         collectedUsage: [usage],
         model: billing.model,
         context: 'subagent',
