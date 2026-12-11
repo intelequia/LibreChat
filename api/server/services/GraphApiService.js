@@ -1,6 +1,8 @@
 const client = require('openid-client');
 const {
   isEnabled,
+  createDirectoryTokenRunner,
+  runDirectoryOperation,
   getTokenCacheTtlMs,
   DEFAULT_OAUTH_TOKEN_TTL_SECONDS,
 } = require('@librechat/api');
@@ -9,9 +11,8 @@ const { CacheKeys } = require('librechat-data-provider');
 const { Client } = require('@microsoft/microsoft-graph-client');
 const { getOpenIdConfig } = require('~/strategies/openidStrategy');
 const getLogStores = require('~/cache/getLogStores');
-const nodeFetch = require('node-fetch');
-const { HttpsProxyAgent } = require('https-proxy-agent');
 const { ProxyAgent } = require('undici');
+const runDirectoryTokenExchange = createDirectoryTokenRunner(client.customFetch);
 
 /**
  * @import { TPrincipalSearchResult, TGraphPerson, TGraphUser, TGraphGroup, TGraphPeopleResponse, TGraphUsersResponse, TGraphGroupsResponse } from 'librechat-data-provider'
@@ -39,11 +40,16 @@ const entraIdPrincipalFeatureEnabled = (user) => {
  * @param {string} sub - Subject identifier from token claims
  * @returns {Promise<Client>} Authenticated Graph API client
  */
-const createGraphClient = async (accessToken, sub) => {
+const createGraphClient = async (accessToken, sub, signal) => {
   try {
     // Reason: Use existing OpenID configuration and token exchange pattern from openidStrategy.js
     const openidConfig = getOpenIdConfig();
-    const exchangedToken = await exchangeTokenForGraphAccess(openidConfig, accessToken, sub);
+    const exchangedToken = await exchangeTokenForGraphAccess(
+      openidConfig,
+      accessToken,
+      sub,
+      signal,
+    );
 
     const fetchOptions = {};
     // Add proxy support if configured
@@ -73,12 +79,12 @@ const createGraphClient = async (accessToken, sub) => {
  * @param {string} sub - Subject identifier
  * @returns {Promise<string>} Graph API access token
  */
-const exchangeTokenForGraphAccess = async (config, accessToken, sub) => {
+const exchangeTokenForGraphAccess = async (config, accessToken, sub, signal) => {
   try {
     const tokensCache = getLogStores(CacheKeys.OPENID_EXCHANGED_TOKENS);
     const cacheKey = `${sub}:graph`;
 
-    const cachedToken = await tokensCache.get(cacheKey);
+    const cachedToken = await runDirectoryOperation(signal, () => tokensCache.get(cacheKey));
     if (cachedToken) {
       return cachedToken.access_token;
     }
@@ -89,31 +95,22 @@ const exchangeTokenForGraphAccess = async (config, accessToken, sub) => {
       .map((scope) => `https://graph.microsoft.com/${scope}`)
       .join(' ');
 
-    const clientOptions = {};
-    if (process.env.PROXY) {
-      let httpsAgent = new HttpsProxyAgent(process.env.PROXY);
-      clientOptions[Symbol.for('openid-client.custom.fetch')] = (url, options = {}) => {
-          return nodeFetch(url, { ...options, agent: httpsAgent });
-      };
-    }
-
-    const grantResponse = await client.genericGrantRequest(
-      config,
-      'urn:ietf:params:oauth:grant-type:jwt-bearer',
-      {
+    const grantResponse = await runDirectoryTokenExchange(config, signal, () =>
+      client.genericGrantRequest(config, 'urn:ietf:params:oauth:grant-type:jwt-bearer', {
         scope: scopeString,
         assertion: accessToken,
         requested_token_use: 'on_behalf_of',
-      },
-      clientOptions,
+      }),
     );
 
-    await tokensCache.set(
-      cacheKey,
-      {
-        access_token: grantResponse.access_token,
-      },
-      getTokenCacheTtlMs(grantResponse.expires_in, DEFAULT_OAUTH_TOKEN_TTL_SECONDS),
+    await runDirectoryOperation(signal, () =>
+      tokensCache.set(
+        cacheKey,
+        {
+          access_token: grantResponse.access_token,
+        },
+        getTokenCacheTtlMs(grantResponse.expires_in, DEFAULT_OAUTH_TOKEN_TTL_SECONDS),
+      ),
     );
 
     return grantResponse.access_token;
@@ -222,8 +219,8 @@ const getUserOwnedEntraGroups = async (accessToken, sub) => {
 
       nextLink = response['@odata.nextLink']
         ? response['@odata.nextLink']
-            .replace(/^https:\/\/graph\.microsoft\.com\/v1\.0/, '')
-            .trim() || null
+          .replace(/^https:\/\/graph\.microsoft\.com\/v1\.0/, '')
+          .trim() || null
         : null;
     }
 
@@ -260,8 +257,8 @@ const getGroupMembers = async (accessToken, sub, groupId) => {
 
       nextLink = membersResponse['@odata.nextLink']
         ? membersResponse['@odata.nextLink']
-            .replace(/^https:\/\/graph\.microsoft\.com\/v1\.0/, '')
-            .trim() || null
+          .replace(/^https:\/\/graph\.microsoft\.com\/v1\.0/, '')
+          .trim() || null
         : null;
     }
 
@@ -517,96 +514,6 @@ const searchGroups = async (graphClient, query, limit = 10) => {
 };
 
 /**
- * Test Graph API connectivity and permissions
- * @param {string} accessToken - OpenID Connect access token
- * @param {string} sub - Subject identifier
- * @returns {Promise<Object>} Test results with available permissions
- */
-const testGraphApiAccess = async (accessToken, sub) => {
-  try {
-    const graphClient = await createGraphClient(accessToken, sub);
-    const results = {
-      userAccess: false,
-      peopleAccess: false,
-      groupsAccess: false,
-      usersEndpointAccess: false,
-      groupsEndpointAccess: false,
-      errors: [],
-    };
-
-    // Test User.Read permission
-    try {
-      await graphClient.api('/me').select('id,displayName').get();
-      results.userAccess = true;
-    } catch (error) {
-      results.errors.push(`User.Read: ${error.message}`);
-    }
-
-    // Test People.Read permission with OrganizationUser filter
-    try {
-      await graphClient
-        .api('/me/people')
-        .filter("personType/subclass eq 'OrganizationUser'")
-        .top(1)
-        .get();
-      results.peopleAccess = true;
-    } catch (error) {
-      results.errors.push(`People.Read (OrganizationUser): ${error.message}`);
-    }
-
-    // Test People.Read permission with UnifiedGroup filter
-    try {
-      await graphClient
-        .api('/me/people')
-        .filter("personType/subclass eq 'UnifiedGroup'")
-        .top(1)
-        .get();
-      results.groupsAccess = true;
-    } catch (error) {
-      results.errors.push(`People.Read (UnifiedGroup): ${error.message}`);
-    }
-
-    // Test /users endpoint access (requires User.Read.All or similar)
-    try {
-      await graphClient
-        .api('/users')
-        .search('"displayName:test"')
-        .select('id,displayName,userPrincipalName')
-        .top(1)
-        .get();
-      results.usersEndpointAccess = true;
-    } catch (error) {
-      results.errors.push(`Users endpoint: ${error.message}`);
-    }
-
-    // Test /groups endpoint access (requires Group.Read.All or similar)
-    try {
-      await graphClient
-        .api('/groups')
-        .search('"displayName:test"')
-        .select('id,displayName,mail')
-        .top(1)
-        .get();
-      results.groupsEndpointAccess = true;
-    } catch (error) {
-      results.errors.push(`Groups endpoint: ${error.message}`);
-    }
-
-    return results;
-  } catch (error) {
-    logger.error('[testGraphApiAccess] Error testing Graph API access:', error);
-    return {
-      userAccess: false,
-      peopleAccess: false,
-      groupsAccess: false,
-      usersEndpointAccess: false,
-      groupsEndpointAccess: false,
-      errors: [error.message],
-    };
-  }
-};
-
-/**
  * Map Graph API user object to TPrincipalSearchResult format
  * @param {TGraphUser} user - Raw user object from Graph API
  * @returns {TPrincipalSearchResult} Mapped user result
@@ -668,7 +575,6 @@ module.exports = {
   getUserEntraGroups,
   getUserOwnedEntraGroups,
   getEntraGroupDetailsBatch,
-  testGraphApiAccess,
   searchEntraIdPrincipals,
   exchangeTokenForGraphAccess,
   entraIdPrincipalFeatureEnabled,

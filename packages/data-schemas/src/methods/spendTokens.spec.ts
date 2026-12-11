@@ -21,6 +21,9 @@ let spendStructuredTokens: ReturnType<typeof createSpendTokensMethods>['spendStr
 let createTransaction: ReturnType<typeof createTransactionMethods>['createTransaction'];
 let updateBalance: ReturnType<typeof createTransactionMethods>['updateBalance'];
 let getCacheMultiplier: ReturnType<typeof createTxMethods>['getCacheMultiplier'];
+// Intelequia - BEGIN
+let bulkInsertTransactions: ReturnType<typeof createTransactionMethods>['bulkInsertTransactions'];
+// Intelequia - END
 
 describe('spendTokens', () => {
   let userId: mongoose.Types.ObjectId;
@@ -46,6 +49,9 @@ describe('spendTokens', () => {
     });
     createTransaction = transactionMethods.createTransaction;
     updateBalance = transactionMethods.updateBalance;
+    // Intelequia - BEGIN
+    bulkInsertTransactions = transactionMethods.bulkInsertTransactions;
+    // Intelequia - END
 
     const spendMethods = createSpendTokensMethods(mongoose, {
       createTransaction: transactionMethods.createTransaction,
@@ -57,7 +63,7 @@ describe('spendTokens', () => {
 
   afterAll(async () => {
     await mongoose.disconnect();
-    await mongoServer.stop();
+    await mongoServer?.stop();
   });
 
   beforeEach(async () => {
@@ -109,6 +115,33 @@ describe('spendTokens', () => {
     expect(balance).toBeDefined();
     expect(balance!.tokenCredits).toBeLessThan(10000); // Balance should be reduced
   });
+
+  // Intelequia - BEGIN
+  it('preserves API, web, and unclassified spend for the same conversation', async () => {
+    const txData = { user: userId, conversationId: 'test-convo', model: 'gpt-3.5-turbo' };
+    const agentId = 'agent_entry';
+    const attributedTx = { ...txData, agentId, usageSource: 'api' as const };
+
+    await spendTokens(attributedTx, { promptTokens: 10, completionTokens: 5 });
+    await spendStructuredTokens(attributedTx, {
+      promptTokens: { input: 8, write: 2, read: 1 },
+      completionTokens: 5,
+    });
+    await bulkInsertTransactions([
+      { ...attributedTx, user: userId.toHexString(), tokenType: 'prompt', rawAmount: -10 },
+    ]);
+    await spendTokens({ ...txData, usageSource: 'web' }, { promptTokens: 10 });
+    await spendTokens(txData, { promptTokens: 10 });
+
+    const filter = { user: userId, conversationId: txData.conversationId };
+    expect(await Transaction.countDocuments(filter)).toBe(7);
+    expect(await Transaction.countDocuments({ ...filter, agentId, usageSource: 'api' })).toBe(5);
+    expect(await Transaction.countDocuments({ ...filter, usageSource: 'web' })).toBe(1);
+    expect(await Transaction.countDocuments({ ...filter, usageSource: { $exists: false } })).toBe(
+      1,
+    );
+  });
+  // Intelequia - END
 
   it('should handle zero completion tokens', async () => {
     // Create a balance for the user
@@ -663,6 +696,57 @@ describe('spendTokens', () => {
     const balance = await Balance.findOne({ user: userId });
     expect(balance).toBeDefined();
     expect(balance!.tokenCredits).toBeLessThan(10000); // Balance should be reduced
+  });
+
+  describe('one-hour cache writes', () => {
+    const model = 'claude-sonnet-5-5';
+    const txData = () => ({
+      user: userId,
+      conversationId: 'convo-1h',
+      model,
+      context: 'message',
+      balance: { enabled: true },
+    });
+
+    beforeEach(async () => {
+      await Balance.create({ user: userId, tokenCredits: 100_000_000 });
+    });
+
+    it('bills the 1-hour share of the writes at the 1-hour rate', async () => {
+      const promptTokens = { input: 100, write: 3000, write1h: 2000, read: 500 };
+      const result = await spendStructuredTokens(txData(), { promptTokens });
+
+      const prompt = tokenValues[model].prompt;
+      const write5m = getCacheMultiplier({ model, cacheType: 'write' })!;
+      const write1h = getCacheMultiplier({ model, cacheType: 'write1h' })!;
+      const read = getCacheMultiplier({ model, cacheType: 'read' })!;
+      const expected = -(100 * prompt + 1000 * write5m + 2000 * write1h + 500 * read);
+      expect(result.prompt?.prompt).toBeCloseTo(expected);
+
+      const [doc] = await Transaction.find({ user: userId, tokenType: 'prompt' }).lean();
+      expect(doc.writeTokens).toBe(-3000);
+      expect(doc.tokenValue).toBeCloseTo(expected);
+    });
+
+    it('keeps 5-minute pricing when no 1-hour writes are reported', async () => {
+      const promptTokens = { input: 100, write: 3000, read: 500 };
+      const result = await spendStructuredTokens(txData(), { promptTokens });
+
+      const expected = -(
+        100 * tokenValues[model].prompt +
+        3000 * getCacheMultiplier({ model, cacheType: 'write' })! +
+        500 * getCacheMultiplier({ model, cacheType: 'read' })!
+      );
+      expect(result.prompt?.prompt).toBeCloseTo(expected);
+    });
+
+    it('never bills more 1-hour writes than writes', async () => {
+      const promptTokens = { input: 0, write: 1000, write1h: 5000, read: 0 };
+      const result = await spendStructuredTokens(txData(), { promptTokens });
+      expect(result.prompt?.prompt).toBeCloseTo(
+        -1000 * getCacheMultiplier({ model, cacheType: 'write1h' })!,
+      );
+    });
   });
 
   describe('premium token pricing', () => {

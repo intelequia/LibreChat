@@ -6,7 +6,7 @@
  * passing pricing and bulkWriteOps deps.
  */
 
-const { EModelEndpoint } = require('librechat-data-provider');
+const { ContentTypes, EModelEndpoint } = require('librechat-data-provider');
 
 const mockSpendTokens = jest.fn().mockResolvedValue();
 const mockSpendStructuredTokens = jest.fn().mockResolvedValue();
@@ -19,6 +19,8 @@ const mockRecordCollectedUsage = jest
   .mockResolvedValue({ input_tokens: 100, output_tokens: 50 });
 
 jest.mock('~/models', () => ({
+  initializeMessageBudget: jest.fn(),
+  initializeChannelStorageConfig: jest.fn(),
   spendTokens: (...args) => mockSpendTokens(...args),
   spendStructuredTokens: (...args) => mockSpendStructuredTokens(...args),
   getMultiplier: mockGetMultiplier,
@@ -77,6 +79,9 @@ describe('AgentClient - recordCollectedUsage', () => {
     mockOptions = {
       req: {
         user: { id: 'user-123' },
+        // Intelequia - BEGIN
+        usageSource: 'web',
+        // Intelequia - END
         body: { model: 'gpt-4', endpoint: EModelEndpoint.openAI },
       },
       res: {},
@@ -91,6 +96,45 @@ describe('AgentClient - recordCollectedUsage', () => {
 
   describe('recordTokenUsage fallback', () => {
     const estimate = { promptTokens: 40, completionTokens: 7 };
+
+    it.each([{ collectedUsage: [] }, { collectedUsage: [{ input_tokens: 0, output_tokens: 0 }] }])(
+      'does not estimate a terminal failure with no reported usage: %j',
+      async ({ collectedUsage }) => {
+        client.collectedUsage = collectedUsage;
+        client.contentParts = [{ type: ContentTypes.ERROR, error: 'Request failed' }];
+
+        await client.recordTokenUsage({ ...estimate, model: 'gpt-4' });
+
+        expect(mockSpendTokens).not.toHaveBeenCalled();
+      },
+    );
+
+    it('does not bill partial text by estimate after a terminal failure', async () => {
+      client.contentParts = [
+        { type: ContentTypes.TEXT, text: 'Partial answer' },
+        { type: ContentTypes.ERROR, error: 'Request failed' },
+      ];
+
+      await client.recordTokenUsage({ ...estimate, model: 'gpt-4' });
+
+      expect(mockSpendTokens).not.toHaveBeenCalled();
+    });
+
+    it('bounds successful missing-usage billing by the context budget', async () => {
+      client.maxContextTokens = 250000;
+      client.contentParts = [{ type: ContentTypes.TEXT, text: 'Answer' }];
+
+      await client.recordTokenUsage({
+        promptTokens: 2277630,
+        completionTokens: 7,
+        model: 'gpt-4',
+      });
+
+      expect(mockSpendTokens).toHaveBeenCalledWith(
+        expect.objectContaining({ context: 'message' }),
+        { promptTokens: 250000, completionTokens: 7 },
+      );
+    });
 
     it('does not bill the estimate when provider usage was already recorded', async () => {
       await client.recordTokenUsage({
@@ -107,7 +151,13 @@ describe('AgentClient - recordCollectedUsage', () => {
 
       expect(mockSpendTokens).toHaveBeenCalledTimes(1);
       expect(mockSpendTokens).toHaveBeenCalledWith(
-        expect.objectContaining({ model: 'gpt-4', context: 'message' }),
+        expect.objectContaining({
+          model: 'gpt-4',
+          context: 'message',
+          // Intelequia - BEGIN
+          usageSource: 'web',
+          // Intelequia - END
+        }),
         estimate,
       );
     });
@@ -186,6 +236,9 @@ describe('AgentClient - recordCollectedUsage', () => {
         expect.objectContaining({
           user: 'user-123',
           conversationId: 'convo-123',
+          // Intelequia - BEGIN
+          usageSource: 'web',
+          // Intelequia - END
           collectedUsage,
           context: 'message',
           balance: { enabled: true },

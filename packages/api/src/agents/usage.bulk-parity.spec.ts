@@ -91,6 +91,43 @@ describe('recordCollectedUsage — bulk path parity', () => {
       expect(completionDoc.rawAmount).toBe(-50);
     });
 
+    // Intelequia - BEGIN
+    it('attributes all billed rows to the entry agent and API without changing the charge', async () => {
+      const collectedUsage: UsageMetadata[] = [
+        { input_tokens: 100, output_tokens: 50, model: 'gpt-4', agentId: 'agent_entry' },
+        {
+          input_tokens: 50,
+          output_tokens: 10,
+          model: 'gpt-4',
+          agentId: 'agent_child',
+          usage_type: 'subagent',
+          provider: 'openAI',
+          input_token_details: { cache_read: 20 },
+        },
+      ];
+      const resolveEndpointTokenConfig = jest.fn().mockReturnValue(undefined);
+      const params = { ...baseParams, collectedUsage, resolveEndpointTokenConfig };
+      const baseline = await recordCollectedUsage(deps, params);
+      const attributedParams = { ...params, agentId: 'agent_entry', usageSource: 'api' as const };
+
+      expect(await recordCollectedUsage(deps, attributedParams)).toEqual(baseline);
+
+      expect(mockInsertMany).toHaveBeenCalledTimes(2);
+      const [baselineDocs] = mockInsertMany.mock.calls[0];
+      expect(baselineDocs).toHaveLength(4);
+      for (const doc of baselineDocs) {
+        expect(doc).not.toHaveProperty('agentId');
+        expect(doc).not.toHaveProperty('usageSource');
+      }
+      expect(mockInsertMany.mock.calls[1][0]).toEqual(
+        baselineDocs.map((doc: object) => ({ ...doc, agentId: 'agent_entry', usageSource: 'api' })),
+      );
+      expect(mockUpdateBalance).toHaveBeenCalledTimes(2);
+      expect(mockUpdateBalance.mock.calls[1]).toEqual(mockUpdateBalance.mock.calls[0]);
+      expect(resolveEndpointTokenConfig).toHaveBeenCalledWith(collectedUsage[1]);
+    });
+    // Intelequia - END
+
     it('should skip null entries — same return value as legacy path', async () => {
       const collectedUsage = [
         { input_tokens: 100, output_tokens: 50, model: 'gpt-4' },
@@ -251,6 +288,33 @@ describe('recordCollectedUsage — bulk path parity', () => {
       expect(promptDoc.writeTokens).toBe(-25);
       expect(promptDoc.readTokens).toBe(-15);
       expect(promptDoc.model).toBe('claude-3');
+    });
+  });
+
+  describe('cache token handling - Anthropic 1-hour writes', () => {
+    it('prices the 1-hour share of the writes at the 1-hour rate in bulk docs', async () => {
+      mockPricing.getMultiplier = jest.fn().mockReturnValue(2);
+      mockPricing.getCacheMultiplier = jest.fn(
+        ({ cacheType }) => ({ write: 2.5, write1h: 4, write12h: null, read: 0.2 })[cacheType],
+      );
+      const collectedUsage: UsageMetadata[] = [
+        {
+          input_tokens: 3600,
+          output_tokens: 50,
+          model: 'claude-sonnet-5-5',
+          provider: 'anthropic',
+          input_token_details: { cache_creation: 3000, cache_creation_1h: 2000, cache_read: 500 },
+        },
+      ];
+
+      await recordCollectedUsage(deps, { ...baseParams, collectedUsage });
+
+      const docs = mockInsertMany.mock.calls[0][0];
+      const promptDoc = docs.find((d: { tokenType: string }) => d.tokenType === 'prompt');
+      expect(promptDoc.writeTokens).toBe(-3000);
+      expect(promptDoc.write1hTokens).toBe(-2000);
+      expect(promptDoc.tokenValue).toBeCloseTo(-(100 * 2 + 1000 * 2.5 + 2000 * 4 + 500 * 0.2));
+      expect(promptDoc.rateDetail).toEqual({ input: 2, write: 2.5, read: 0.2, write1h: 4 });
     });
   });
 
