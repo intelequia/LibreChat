@@ -95,7 +95,15 @@ function buildFileCleanupQuery(cutoffDate, protectedFileIds) {
 
 async function deleteEligibleLocalFiles(
   fileRecords,
-  { uploadsPath, imagesPath, cutoffDate, fileIdsToDelete, protectedFileIds, deleteFileRecord },
+  {
+    uploadsPath,
+    imagesPath,
+    cutoffDate,
+    fileIdsToDelete,
+    protectedFileIds,
+    deleteFileRecord,
+    auditFileDeletion = (_event, remove) => remove(),
+  },
 ) {
   const deletableFileIds = new Set(fileIdsToDelete);
   const protectedIds = new Set(protectedFileIds);
@@ -105,6 +113,18 @@ async function deleteEligibleLocalFiles(
   let missingFileCount = 0;
   let recordsDeletedCount = 0;
   let skippedCount = 0;
+
+  async function removeFileRecord(fileRecord, alreadyMissing) {
+    const result = await auditFileDeletion(
+      { event: 'file_record_deleted', fileRecord, alreadyMissing },
+      () => deleteFileRecord(fileRecord._id),
+      (deletion) => deletion.deletedCount > 0,
+    );
+    recordsDeletedCount += result.deletedCount ?? 0;
+    if (alreadyMissing && result.deletedCount > 0) {
+      missingFileCount++;
+    }
+  }
 
   for (const fileRecord of fileRecords) {
     const updatedAt = fileRecord?.updatedAt ? new Date(fileRecord.updatedAt) : null;
@@ -136,9 +156,7 @@ async function deleteEligibleLocalFiles(
       stats = await fs.lstat(localFile.fullPath);
     } catch (error) {
       if (error.code === 'ENOENT') {
-        const deleteResult = await deleteFileRecord(fileRecord._id);
-        recordsDeletedCount += deleteResult.deletedCount ?? 0;
-        missingFileCount++;
+        await removeFileRecord(fileRecord, true);
         continue;
       }
       skippedCount++;
@@ -164,21 +182,28 @@ async function deleteEligibleLocalFiles(
       continue;
     }
 
-    try {
-      await fs.unlink(localFile.fullPath);
-    } catch (error) {
-      if (error.code === 'ENOENT') {
-        const deleteResult = await deleteFileRecord(fileRecord._id);
-        recordsDeletedCount += deleteResult.deletedCount ?? 0;
-        missingFileCount++;
-        continue;
-      }
+    const outcome = await auditFileDeletion(
+      { event: 'file_deleted', fileRecord, sizeBytes: stats.size },
+      async () => {
+        try {
+          await fs.unlink(localFile.fullPath);
+          return 'deleted';
+        } catch (error) {
+          return error.code === 'ENOENT' ? 'missing' : 'skipped';
+        }
+      },
+      (status) => status === 'deleted',
+    );
+    if (outcome === 'missing') {
+      await removeFileRecord(fileRecord, true);
+      continue;
+    }
+    if (outcome === 'skipped') {
       skippedCount++;
       continue;
     }
 
-    const deleteResult = await deleteFileRecord(fileRecord._id);
-    recordsDeletedCount += deleteResult.deletedCount ?? 0;
+    await removeFileRecord(fileRecord, false);
     deletedFileRecordIds.push(fileRecord._id);
     count++;
     size += stats.size;

@@ -134,6 +134,14 @@ describe('clean-chats file cleanup', () => {
       }
       return { deletedCount: 1 };
     });
+    const audited = [];
+    const auditFileDeletion = async ({ fileRecord, ...details }, remove, confirmed) => {
+      const result = await remove();
+      if (confirmed(result)) {
+        audited.push({ fileId: fileRecord.file_id, ...details });
+      }
+      return result;
+    };
 
     const result = await deleteEligibleLocalFiles(
       storedFiles.map(({ record }) => record),
@@ -154,6 +162,7 @@ describe('clean-chats file cleanup', () => {
         ],
         protectedFileIds: ['archived-file', 'agent-file'],
         deleteFileRecord,
+        auditFileDeletion,
       },
     );
 
@@ -163,6 +172,13 @@ describe('clean-chats file cleanup', () => {
     expect(result.recordsDeletedCount).toBe(3);
     expect(result.skippedCount).toBe(7);
     expect(deleteFileRecord.mock.calls).toEqual([['local'], ['image'], ['missing']]);
+    expect(audited).toEqual([
+      { event: 'file_deleted', fileId: 'local-file', sizeBytes: 10 },
+      { event: 'file_record_deleted', fileId: 'local-file', alreadyMissing: false },
+      { event: 'file_deleted', fileId: 'image-file', sizeBytes: 10 },
+      { event: 'file_record_deleted', fileId: 'image-file', alreadyMissing: false },
+      { event: 'file_record_deleted', fileId: 'missing-file', alreadyMissing: true },
+    ]);
 
     for (const { record, fullPath } of storedFiles) {
       if (!fullPath) {

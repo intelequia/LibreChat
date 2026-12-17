@@ -18,7 +18,7 @@ fi
 echo "✓ Ejecutándose dentro del contenedor LibreChat"
 
 # Verificar que dcron esté instalado (ya debería estar desde el entrypoint)
-if ! command -v crond &> /dev/null; then
+if ! command -v crond >/dev/null 2>&1; then
     echo "ERROR: dcron no está instalado. Se esperaba que estuviera instalado desde el entrypoint."
     exit 1
 fi
@@ -28,7 +28,6 @@ echo "✓ dcron disponible"
 SCRIPT_DIR="/app/config/int-clean-cron"
 CRON_SCRIPT="$SCRIPT_DIR/cron-clean-chats.js"
 LOG_DIR="$SCRIPT_DIR/logs"
-LOG_FILE="$LOG_DIR/intelewriter-cleanup.log"
 
 # Crear directorio de logs si no existe
 mkdir -p "$LOG_DIR"
@@ -40,13 +39,9 @@ if [ ! -f "$CRON_SCRIPT" ]; then
     exit 1
 fi
 
-# Hacer el script ejecutable
-chmod +x "$CRON_SCRIPT"
-echo "✓ Script marcado como ejecutable"
-
 # Verificar Node.js (debe estar disponible en el contenedor)
-if ! command -v node &> /dev/null; then
-    echo "ERROR: Node.js no está disponible en el contenedor"
+if ! command -v node >/dev/null 2>&1 || ! command -v flock >/dev/null 2>&1; then
+    echo "ERROR: Node.js y flock deben estar disponibles en el contenedor"
     exit 1
 fi
 echo "✓ Node.js encontrado en el contenedor"
@@ -129,8 +124,8 @@ echo "El comando se ejecutará INTERNAMENTE dentro del contenedor LibreChat"
 CRON_SCHEDULE="0 6 * * *"
 DESCRIPTION="Diario a las 6:00 AM (interno)"
 
-# Crear la entrada de cron con logging en el directorio local del script
-CRON_ENTRY="$CRON_SCHEDULE /usr/local/bin/node $CRON_SCRIPT >> $LOG_FILE 2>&1"
+CRON_COMMAND="/usr/local/bin/node '$CRON_SCRIPT' >/dev/null 2>/proc/1/fd/2"
+CRON_ENTRY="$CRON_SCHEDULE $CRON_COMMAND"
 
 # Añadir comentario y entrada
 echo "" >> "$TEMP_CRON"
@@ -146,17 +141,15 @@ if crontab "$TEMP_CRON"; then
     echo "- Horario: $DESCRIPTION"
     echo "- Modo: INTERNO del contenedor"
     echo "- Comando: $CRON_ENTRY"
-    echo "- Logs: $LOG_FILE"
+    echo "- Auditoria diaria: $LOG_DIR/intelewriter-cleanup-YYYY-MM-DD.jsonl"
     echo ""
     echo "IMPORTANTE:"
     echo "- El cron se ejecuta DENTRO del contenedor"
     echo "- Se configura automáticamente al iniciar el contenedor"
-    echo "- Los logs están dentro del contenedor en $LOG_FILE"
+    echo "- Los avisos de error se escriben en los logs de Docker"
     echo ""
     echo "Comandos útiles:"
-    echo "- Ver crontab: docker exec LibreChat crontab -l"
-    echo "- Ver logs: docker exec LibreChat tail -f $LOG_FILE"
-    echo "- Probar script: docker exec LibreChat node $CRON_SCRIPT"
+    echo "- Ver crontab: docker compose exec api crontab -l"
     echo ""
     echo "✓ Crontab configurado (crond se inicia desde el entrypoint)"
 else
@@ -167,8 +160,3 @@ fi
 
 # Limpiar archivo temporal
 rm "$TEMP_CRON"
-
-echo ""
-echo "📋 Para probar el script manualmente, ejecuta:"
-echo "   docker exec LibreChat node $CRON_SCRIPT"
-echo ""

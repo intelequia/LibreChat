@@ -1,39 +1,20 @@
 #!/usr/bin/env node
-const { exec } = require('child_process');
+const { spawn } = require('child_process');
+const path = require('path');
 
-/**
- * Intelequia cron script for automatic chat cleanup
- * Executes: npm run clean-chats -- -y
- * Logging is handled directly in clean-chats.js
- */
+const child = spawn(process.execPath, [path.join(__dirname, '..', 'clean-chats.js'), '-y'], {
+  cwd: path.join(__dirname, '..', '..'),
+  stdio: 'ignore',
+});
 
-async function main() {
-    console.log(`[${new Date().toISOString()}] Starting Intelequia cleanup cron job...`);
+child.once('error', () => {
+  console.error('Intelewriter cleanup could not start');
+  process.exitCode = 1;
+});
 
-    const command = 'npm run clean-chats -- -y';
-
-    exec(command, { cwd: '/app' }, (error, stdout, stderr) => {
-        const timestamp = new Date().toISOString();
-
-        if (error) {
-            console.error(`[${timestamp}] ERROR: ${error.message}`);
-            process.exit(1);
-        }
-
-        if (stderr && stderr.trim()) {
-            console.log(`[${timestamp}] STDERR: ${stderr.trim()}`);
-        }
-
-        if (stdout) {
-            console.log(stdout);
-        }
-
-        console.log(`[${timestamp}] Intelequia cleanup cron job completed`);
-        process.exit(0);
-    });
-}
-
-main().catch((error) => {
-    console.error(`[${new Date().toISOString()}] FATAL ERROR: ${error.message}`);
-    process.exit(1);
+child.once('exit', (code) => {
+  if (code !== 0) {
+    console.error('Intelewriter cleanup failed; check the daily audit');
+    process.exitCode = code ?? 1;
+  }
 });

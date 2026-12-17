@@ -1,120 +1,46 @@
-# Intelequia Chat Cleanup Cron Task
+# Intelewriter Chat Cleanup Audit
 
-Automated chat cleanup system for LibreChat with integrated logging.
+Deploy installs the cron entry with `setup-cron.sh` when `api` starts. The job still runs at 06:00 in the container's time zone. The main image includes `flock`, which prevents concurrent cleanup runs using the same audit directory. To install the updated entry, recreate `api` with the new image.
 
-## Simple Operation ✨
+## Daily Files
 
-1. **Cron script**: `cron-clean-chats.js` - Executes cleanup command
-2. **Integrated logging**: `config/clean-chats.js` automatically generates logs
-3. **Automatic statistics**: Captures specific Intelequia metrics
+The audit writes to `logs/intelewriter-cleanup-YYYY-MM-DD.jsonl` by the UTC date on which the run started. Deploy mounts that directory as `./cron-logs`. Runs on the same UTC date append to the same file with different `runId` values. Each event also has its own UTC timestamp.
 
-## Files
+| Event | Information |
+| --- | --- |
+| `chat_deleted` | ID of the chat and its owner, plus the MongoDB record ID. Written only if MongoDB confirms the deletion. |
+| `file_deleted` | Name without path, actual bytes, owner ID and file ID; chat ID when available. Written only after the local file is unlinked. |
+| `file_record_deleted` | Confirmed MongoDB metadata removal. `alreadyMissing: true` means the file was already absent and its size, when known, comes from MongoDB. Otherwise the file details are in the matching `file_deleted` entry. |
+| `run_started` / `run_finished` | Cleanup cutoff and run outcome. A completed run includes counts of chats, messages, links and files. A day with nothing eligible has a `no_data` outcome. |
 
-- `cron-clean-chats.js` - Simplified cron script
-- `setup-cron.sh` - Cron setup script
-- `test-logs.sh` - Log testing script
-- `logs/intelewriter-cleanup.log` - **Main log with Intelequia statistics**
-- `README.md` - This file
+Logs are owner-readable and writable (`0600`). They do not include chat titles, messages, full storage paths or raw errors. Archived chats, files in use and unverified attachments remain protected.
 
-## Cron Setup
+## Retention And Limits
 
-To configure the cron task:
+Set these in the `.env` mounted at `/app/.env`:
 
-```bash
-chmod +x setup-cron.sh
-./setup-cron.sh
+```dotenv
+CLEAN_DATA_INTERVAL=365
+CLEANUP_LOG_MAX_BYTES=1000000000
+# Optional, no greater than the total budget; defaults to the total budget:
+# CLEANUP_LOG_MAX_DAILY_BYTES=1000000000
 ```
 
-This sets up a daily task running at 02:00 AM.
+`CLEAN_DATA_INTERVAL` sets the age of data eligible for deletion (minimum 30 days) and the number of UTC audit dates to retain, including the current date. An explicit day count in the manual CLI overrides both for that run. Expired days are removed when cleanup runs. If the total limit is reached earlier, the oldest audit days are removed first. At 1,000 audit lines/day and 300 bytes/line, 365 days take roughly 110 MB; 1 GB allows about 2.74 MB/day over that period. These estimates depend on line counts and lengths, not on deleted file sizes.
 
-## 📊 Log Statistics
+The quota applies only to the daily JSONL files, not to Docker, Winston or other logs. The old `intelewriter-cleanup.log` and its archives are no longer written or rotated by the job and are left unchanged. If a smaller limit is set below the size of the current daily file, the job preserves that file and can prune it on a later UTC day.
 
-The `logs/intelewriter-cleanup.log` file contains **exactly** the statistics you need:
+Before removing anything, cleanup checks available space for a conservative estimate of the entire batch. If the batch cannot fit in the current day's remaining budget or available disk space, it stops without deleting data. Check for `status: failed` and `reason: audit_capacity`, and adjust the limit or free space before retrying. The scheduled job sends a short failure notice to Docker logs. A missing `run_finished` or an incomplete JSON line indicates an interrupted run. MongoDB, local files and the audit are not one transaction; after an interruption or I/O error, check the confirmed entries and investigate before rerunning.
 
-### ✅ When NO data to delete:
-```
-[2025-09-08T09:12:35.101Z] ========================================
-[2025-09-08T09:12:35.103Z] Intelequia cleanup job completed - no data to delete
-[2025-09-08T09:12:35.103Z] STATS: Chats deleted: 0 | Messages deleted: 0 | Files deleted: 0
-[2025-09-08T09:12:35.104Z] CONFIG: Cleanup interval: 30 days
-[2025-09-08T09:12:35.104Z] DETAILS: Cutoff date: 2025-08-09 | Protected files: 2
-[2025-09-08T09:12:35.104Z] ========================================
-```
+## Inspect An Audit
 
-### ✅ When data IS deleted:
-```
-[YYYY-MM-DDTHH:mm:ss.sssZ] ========================================
-[YYYY-MM-DDTHH:mm:ss.sssZ] Intelequia cleanup job completed successfully
-[YYYY-MM-DDTHH:mm:ss.sssZ] STATS: Chats deleted: 15 | Messages deleted: 120 | Files deleted: 8
-[YYYY-MM-DDTHH:mm:ss.sssZ] CONFIG: Cleanup interval: 30 days
-[YYYY-MM-DDTHH:mm:ss.sssZ] DETAILS: Cutoff date: YYYY-MM-DD | Space freed: 2.5 MB | Protected files: 45
-[YYYY-MM-DDTHH:mm:ss.sssZ] ========================================
+From the Deploy directory, with read permission on the audit files:
+
+```sh
+audit="./cron-logs/intelewriter-cleanup-$(date -u +%F).jsonl"
+jq -c 'select(.event == "chat_deleted") | {chatId, ownerId}' "$audit"
+jq -c 'select(.event == "file_deleted") | {filename, sizeBytes, ownerId}' "$audit"
+jq -c 'select(.event == "run_finished")' "$audit"
 ```
 
-### ❌ On error:
-```
-[YYYY-MM-DDTHH:mm:ss.sssZ] ========================================
-[YYYY-MM-DDTHH:mm:ss.sssZ] Intelequia cleanup job FAILED
-[YYYY-MM-DDTHH:mm:ss.sssZ] ERROR: [error description]
-[YYYY-MM-DDTHH:mm:ss.sssZ] CONFIG: Cleanup interval: 30 days
-[YYYY-MM-DDTHH:mm:ss.sssZ] DETAILS: Attempted cutoff date: YYYY-MM-DD
-[YYYY-MM-DDTHH:mm:ss.sssZ] ========================================
-```
-
-## 🎯 Captured Information
-
-Each execution logs:
-
-- **Chats deleted**: Number of conversations deleted
-- **Messages deleted**: Number of messages deleted
-- **Files deleted**: Number of physical files deleted
-- **Cleanup interval**: Days configured in `.env`
-- **Cutoff date**: Date limit for deletion
-- **Space freed**: Disk space recovered
-- **Protected files**: Agent/assistant files that are preserved
-
-## 🔧 Manual Execution
-
-To test manually:
-
-```bash
-# From host (recommended):
-cd /home/azureuser/LibreChat
-node config/clean-chats.js -y
-
-# From container:
-docker exec -it [container_name] node config/clean-chats.js -y
-```
-
-## 📋 Log Verification
-
-```bash
-# View recent logs
-tail -f /home/azureuser/LibreChat/config/int-clean-cron/logs/intelewriter-cleanup.log
-
-# View only statistics
-grep "STATS" /home/azureuser/LibreChat/config/int-clean-cron/logs/intelewriter-cleanup.log
-
-# View only successful results
-grep "completed successfully" /home/azureuser/LibreChat/config/int-clean-cron/logs/intelewriter-cleanup.log
-```
-
-## ⚙️ Configuration
-
-System reads configuration from `CLEAN_DATA_INTERVAL` in `.env` file:
-
-```bash
-# Example in .env:
-CLEAN_DATA_INTERVAL=30   # Clean data older than 30 days
-```
-
-## 🛡️ Security Features
-
-- **Total protection**: Agent and assistant files are never deleted
-- **Minimum period**: 30-day minimum retention
-- **User data only**: Deletes only user message attachments
-- **Complete logging**: Detailed record of all activity
-- **Daily history**: Records every execution, even with no data to delete
-
----
-*Simplified cleanup system with integrated logging - Intelequia*
+To review a manual cleanup with confirmation, use `docker compose exec api node /app/config/clean-chats.js`. It performs real deletions if confirmed. Outside the container, the CLI requires Node.js and util-linux `flock`.

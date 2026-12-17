@@ -1,6 +1,5 @@
 #!/usr/bin/env node
 const path = require('path');
-const fs = require('fs').promises;
 const mongoose = require('mongoose');
 const { Conversation, Message, File, Agent, Assistant, SharedLink } =
   require('@librechat/data-schemas').createModels(mongoose);
@@ -13,23 +12,36 @@ const {
   getMessageFileIds,
   getToolResourceFileIds,
 } = require('./clean-chats-files');
+const {
+  getChatAuditEntry,
+  getCleanupAuditLimits,
+  getFileAuditEntry,
+  openCleanupAudit,
+} = require('./int-clean-cron/cleanup-audit');
 
-// Intelequia logging configuration
-const INTELEQUIA_LOG_DIR = path.join(__dirname, 'int-clean-cron', 'logs');
-const INTELEQUIA_LOG_FILE = path.join(INTELEQUIA_LOG_DIR, 'intelewriter-cleanup.log');
+const auditDirectory = path.join(__dirname, 'int-clean-cron', 'logs');
+const fileProjection =
+  '_id file_id filepath filename updatedAt source context metadata conversationId bytes type user tenantId';
 
-/**
- * Intelequia logging function
- */
-async function inteleLog(message) {
-  const timestamp = new Date().toISOString();
-  const logEntry = `[${timestamp}] ${message}`;
+function conversationScope({ conversationId, user, tenantId }) {
+  return { conversationId, user: user == null ? null : String(user), tenantId: tenantId ?? null };
+}
 
-  try {
-    await fs.mkdir(INTELEQUIA_LOG_DIR, { recursive: true });
-    await fs.appendFile(INTELEQUIA_LOG_FILE, logEntry + '\n');
-  } catch (error) {
-    console.error(`Error writing to Intelequia log: ${error.message}`);
+function conversationKey(record) {
+  return JSON.stringify(conversationScope(record));
+}
+
+function* getPlannedAuditEntries(conversations, files) {
+  for (const conversation of conversations) {
+    yield getChatAuditEntry(conversation);
+  }
+  for (const fileRecord of files) {
+    yield getFileAuditEntry({
+      event: 'file_deleted',
+      fileRecord,
+      sizeBytes: Number.MAX_SAFE_INTEGER,
+    });
+    yield getFileAuditEntry({ event: 'file_record_deleted', fileRecord, alreadyMissing: true });
   }
 }
 
@@ -257,7 +269,7 @@ function displayDetailedInfo(sampleData) {
       const date = file.updatedAt
         ? new Date(file.updatedAt).toISOString().split('T')[0]
         : 'Unknown';
-      const size = file.size ? formatBytes(file.size) : 'Unknown size';
+      const size = file.bytes == null ? 'Unknown size' : formatBytes(file.bytes);
       console.gray(`   ${index + 1}. ID: ${file.file_id}`);
       console.gray(`      Filename: ${file.filename || 'Unknown'}`);
       console.gray(`      User: ${file.user || 'Unknown'}`);
@@ -297,15 +309,12 @@ function displayDetailedInfo(sampleData) {
  *   node config/clean-chats.js 30 -y     # Clean data older than 30 days (minimum) with auto-confirm
  *   node config/clean-chats.js -y        # Clean using .env value with auto-confirm
  */
-(async () => {
-  await connect();
-
+async function cleanChats(args = process.argv.slice(2)) {
   console.purple('---------------');
   console.purple('LibreChat Chat Cleaner');
   console.purple('---------------');
 
   // Parse command line arguments
-  const args = process.argv.slice(2);
   let days = null; // Will be determined from args or .env
   let autoConfirm = false;
   let daysFromArgs = false;
@@ -333,7 +342,7 @@ function displayDetailedInfo(sampleData) {
       console.yellow('1. Provide days as argument: node config/clean-chats.js 90');
       console.yellow('2. Set CLEAN_DATA_INTERVAL in .env file: CLEAN_DATA_INTERVAL=90');
       console.yellow('');
-      return gracefulExit(0);
+      return 0;
     }
 
     console.green(`✓ Using CLEAN_DATA_INTERVAL from .env: ${days} days`);
@@ -342,9 +351,9 @@ function displayDetailedInfo(sampleData) {
   }
 
   // Safety validation: minimum 30 days to prevent accidental deletion of recent data
-  if (days <= 0) {
+  if (!Number.isSafeInteger(days) || days <= 0) {
     console.red('Error: Days must be a positive number');
-    return gracefulExit(1);
+    return 1;
   }
 
   if (days < 30) {
@@ -358,12 +367,17 @@ function displayDetailedInfo(sampleData) {
     console.yellow('   • 90 days  - Default (3 months)');
     console.yellow('   • 180 days - 6 months');
     console.yellow('   • 365 days - 1 year');
-    return gracefulExit(1);
+    return 1;
   }
 
   // Calculate the cutoff date
-  const cutoffDate = new Date();
+  const startedAt = new Date();
+  const cutoffDate = new Date(startedAt);
   cutoffDate.setDate(cutoffDate.getDate() - days);
+  if (Number.isNaN(cutoffDate.getTime())) {
+    console.red('Error: Cleanup cutoff date is out of range');
+    return 1;
+  }
 
   console.cyan(`Configuration:`);
   console.white(`  • Cutoff date: ${cutoffDate.toISOString().split('T')[0]} (${days} days ago)`);
@@ -371,7 +385,20 @@ function displayDetailedInfo(sampleData) {
   console.white(`  • Auto-confirm: ${autoConfirm ? 'Yes' : 'No'}`);
   console.white('');
 
+  let audit;
   try {
+    audit = await openCleanupAudit({
+      directory: auditDirectory,
+      startedAt,
+      ...getCleanupAuditLimits(days),
+    });
+    await audit.record({
+      event: 'run_started',
+      retentionDays: days,
+      cutoff: cutoffDate.toISOString(),
+    });
+    await connect();
+
     // First, count what will be deleted
     console.cyan('Analyzing data...');
 
@@ -410,11 +437,7 @@ function displayDetailedInfo(sampleData) {
         : 0;
 
     const fileCleanupQuery = buildFileCleanupQuery(cutoffDate, allProtectedFiles);
-    const candidateFileRecords = await File.find(fileCleanupQuery)
-      .select(
-        '_id file_id filepath filename updatedAt source context metadata conversationId size type user',
-      )
-      .lean();
+    const candidateFileRecords = await File.find(fileCleanupQuery).select(fileProjection).lean();
     const candidateFileIds = [...new Set(candidateFileRecords.map((file) => file.file_id))];
     const retainedMessages =
       candidateFileIds.length > 0
@@ -454,26 +477,8 @@ function displayDetailedInfo(sampleData) {
       console.white(`  • Files with unverified paths or non-local storage are kept`);
       console.white(`  • Agent and assistant files are never deleted regardless of age`);
 
-      // Intelequia logging when no data to delete
-      try {
-        await inteleLog('========================================');
-        await inteleLog('Intelequia cleanup job completed - no data to delete');
-        await inteleLog(
-          `STATS: Chats deleted: 0 | Messages deleted: 0 | Shared links deleted: 0 | Files deleted: 0`,
-        );
-        await inteleLog(
-          `PROTECTED: Archived chats: ${archivedCount} | Agent/assistant file IDs: ${filesInUse.size} | Archived file IDs: ${filesInArchivedChats.size}`,
-        );
-        await inteleLog(`CONFIG: Cleanup interval: ${days} days`);
-        await inteleLog(
-          `DETAILS: Cutoff date: ${cutoffDate.toISOString().split('T')[0]} | Files in use by agents/assistants: ${filesInUse.size} | Files in archived chats: ${filesInArchivedChats.size}`,
-        );
-        await inteleLog('========================================');
-      } catch (logError) {
-        console.yellow(`⚠️ Warning: Could not write to Intelequia log: ${logError.message}`);
-      }
-
-      return gracefulExit(0);
+      await audit.finish({ event: 'run_finished', status: 'no_data' });
+      return 0;
     }
 
     console.yellow(`Found data to clean (SAFE USER DATA ONLY):`);
@@ -533,7 +538,8 @@ Continue? (y/N)`;
 
       if (confirmation.toLowerCase() !== 'y' && confirmation.toLowerCase() !== 'yes') {
         console.yellow('Operation cancelled.');
-        return gracefulExit(0);
+        await audit.finish({ event: 'run_finished', status: 'cancelled' });
+        return 0;
       }
     } else {
       console.cyan(
@@ -554,55 +560,65 @@ Continue? (y/N)`;
       ...filesInArchivedChatsForDeletion,
     ]);
 
-    // First, get the conversation IDs that will be deleted
-    // Only delete conversations that are NOT archived
-    const conversationQueryForDeletion = {
-      updatedAt: { $lt: cutoffDate },
-      $or: [{ isArchived: { $exists: false } }, { isArchived: false }],
-    };
-
-    const conversationsForDeletion = await Conversation.find(conversationQueryForDeletion)
-      .select('conversationId')
+    const conversationsForDeletion = await Conversation.find(conversationQuery)
+      .select('conversationId user tenantId')
       .lean();
-
-    const conversationIdsForDeletion = conversationsForDeletion.map((conv) => conv.conversationId);
-    const conversationsBeingDeletedForCleanup = new Set(conversationIdsForDeletion);
-    // Delete messages that belong to old conversations
-    let messageResult = { deletedCount: 0 };
-    if (conversationIdsForDeletion.length > 0) {
-      console.cyan('Deleting messages from old conversations...');
-      messageResult = await Message.deleteMany({
-        conversationId: { $in: conversationIdsForDeletion },
-      });
-      console.green(
-        `✔ Deleted ${messageResult.deletedCount.toLocaleString()} messages from old conversations`,
-      );
-    }
-
-    // Delete conversations older than cutoff date (but NOT archived)
-    console.cyan('Deleting old conversations (excluding archived)...');
-    const conversationResult = await Conversation.deleteMany(conversationQueryForDeletion);
-    console.green(
-      `✔ Deleted ${conversationResult.deletedCount.toLocaleString()} conversations (archived chats protected)`,
+    const plannedChats = new Set(conversationsForDeletion.map(conversationKey));
+    const plannedFileQuery = buildFileCleanupQuery(cutoffDate, allProtectedFilesForDeletion);
+    const plannedFiles = (await File.find(plannedFileQuery).select(fileProjection).lean()).filter(
+      (file) => !file.conversationId || plannedChats.has(conversationKey(file)),
     );
+    await audit.checkCapacity(getPlannedAuditEntries(conversationsForDeletion, plannedFiles));
 
-    // Delete SharedLinks that belong to deleted conversations
-    console.cyan('Deleting shared links from old conversations...');
-    const sharedLinkResult =
-      conversationIdsForDeletion.length > 0
-        ? await SharedLink.deleteMany({
-            conversationId: { $in: conversationIdsForDeletion },
-          })
-        : { deletedCount: 0 };
-    console.green(`✔ Deleted ${sharedLinkResult.deletedCount.toLocaleString()} shared links`);
+    const deletedChatKeys = new Set();
+    let chatsDeleted = 0;
+    let messagesDeleted = 0;
+    let sharedLinksDeleted = 0;
+    const batchSize = 500;
+    for (let offset = 0; offset < conversationsForDeletion.length; offset += batchSize) {
+      const deletedScopes = [];
+      for (const conversation of conversationsForDeletion.slice(offset, offset + batchSize)) {
+        const scope = conversationScope(conversation);
+        const deleted = await audit.recordDeletion(
+          getChatAuditEntry(conversation),
+          () =>
+            Conversation.findOneAndDelete({ ...conversationQuery, _id: conversation._id, ...scope })
+              .select('_id')
+              .lean(),
+          Boolean,
+        );
+        if (deleted) {
+          chatsDeleted++;
+          deletedScopes.push(scope);
+          deletedChatKeys.add(conversationKey(scope));
+        }
+      }
+      if (deletedScopes.length === 0) {
+        continue;
+      }
+      const query = { $or: deletedScopes };
+      messagesDeleted += (await Message.deleteMany(query)).deletedCount;
+      sharedLinksDeleted += (await SharedLink.deleteMany(query)).deletedCount;
+    }
+    console.green(`✔ Deleted ${chatsDeleted.toLocaleString()} conversations`);
+    console.green(
+      `✔ Deleted ${messagesDeleted.toLocaleString()} messages from those conversations`,
+    );
+    console.green(`✔ Deleted ${sharedLinksDeleted.toLocaleString()} shared links`);
 
-    const fileRecordsForDeletion = await File.find(
-      buildFileCleanupQuery(cutoffDate, allProtectedFilesForDeletion),
-    )
-      .select(
-        '_id file_id filepath filename updatedAt source context metadata conversationId size type user',
-      )
-      .lean();
+    const plannedFileVersions = new Map(
+      plannedFiles.map((file) => [String(file._id), file.updatedAt?.getTime()]),
+    );
+    const fileRecordsForDeletion = (
+      await File.find(plannedFileQuery).select(fileProjection).lean()
+    ).filter((file) => {
+      const key = String(file._id);
+      return (
+        plannedFileVersions.has(key) &&
+        plannedFileVersions.get(key) === file.updatedAt?.getTime() &&
+        (!file.conversationId || deletedChatKeys.has(conversationKey(file)))
+      );
+    });
     const fileIdsForDeletion = new Set(fileRecordsForDeletion.map((file) => file.file_id));
 
     const {
@@ -621,10 +637,7 @@ Continue? (y/N)`;
         : [];
     const fileIdsStillInUse = getMessageFileIds(messagesStillUsingFiles);
     const fileRecordsStillEligible = fileRecordsForDeletion.filter(
-      (file) =>
-        !currentProtectedFileIds.has(file.file_id) &&
-        !fileIdsStillInUse.has(file.file_id) &&
-        (!file.conversationId || conversationsBeingDeletedForCleanup.has(file.conversationId)),
+      (file) => !currentProtectedFileIds.has(file.file_id) && !fileIdsStillInUse.has(file.file_id),
     );
     const fileIdsStillEligible = new Set(fileRecordsStillEligible.map((file) => file.file_id));
 
@@ -636,10 +649,23 @@ Continue? (y/N)`;
       fileIdsToDelete: fileIdsStillEligible,
       protectedFileIds: currentProtectedFileIds,
       deleteFileRecord: (fileRecordId) => File.deleteOne({ _id: fileRecordId }),
+      auditFileDeletion: (entry, remove, confirmed) =>
+        audit.recordDeletion(getFileAuditEntry(entry), remove, confirmed),
     });
     const deletedFilesCount = fileCleanupResult.count;
     const deletedFilesSize = fileCleanupResult.size;
     const deletedFileRecordsCount = fileCleanupResult.recordsDeletedCount;
+    await audit.finish({
+      event: 'run_finished',
+      status: 'completed',
+      chatsDeleted,
+      messagesDeleted,
+      sharedLinksDeleted,
+      filesDeleted: deletedFilesCount,
+      fileRecordsDeleted: deletedFileRecordsCount,
+      bytesDeleted: deletedFilesSize,
+      filesSkipped: fileCleanupResult.skippedCount,
+    });
     console.green(
       `✔ Deleted ${deletedFilesCount.toLocaleString()} verified local files (${formatBytes(deletedFilesSize)})`,
     );
@@ -666,11 +692,9 @@ Continue? (y/N)`;
     console.green(`⏰ Cutoff date: ${cutoffDate.toISOString().split('T')[0]} (${days} days ago)`);
     console.white('');
     console.yellow('🗂️  Database Cleanup Results:');
-    console.white(
-      `   • Conversations deleted: ${conversationResult.deletedCount.toLocaleString()}`,
-    );
-    console.white(`   • Messages deleted: ${messageResult.deletedCount.toLocaleString()}`);
-    console.white(`   • Shared links deleted: ${sharedLinkResult.deletedCount.toLocaleString()}`);
+    console.white(`   • Conversations deleted: ${chatsDeleted.toLocaleString()}`);
+    console.white(`   • Messages deleted: ${messagesDeleted.toLocaleString()}`);
+    console.white(`   • Shared links deleted: ${sharedLinksDeleted.toLocaleString()}`);
     console.white(`   • User file records deleted: ${deletedFileRecordsCount.toLocaleString()}`);
     console.white('');
     console.yellow('💾 File System Cleanup Results:');
@@ -698,9 +722,9 @@ Continue? (y/N)`;
     console.white('');
     console.yellow('📈 Total Impact:');
     const totalItems =
-      conversationResult.deletedCount +
-      messageResult.deletedCount +
-      sharedLinkResult.deletedCount +
+      chatsDeleted +
+      messagesDeleted +
+      sharedLinksDeleted +
       deletedFileRecordsCount +
       deletedFilesCount;
     console.white(`   • Total items removed: ${totalItems.toLocaleString()}`);
@@ -711,24 +735,7 @@ Continue? (y/N)`;
     );
     console.white('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
 
-    // Intelequia logging with specific requested statistics
-    try {
-      await inteleLog('========================================');
-      await inteleLog('Intelequia cleanup job completed successfully');
-      await inteleLog(
-        `STATS: Chats deleted: ${conversationResult.deletedCount} | Messages deleted: ${messageResult.deletedCount} | Shared links deleted: ${sharedLinkResult.deletedCount} | Physical files deleted: ${deletedFilesCount} | File records deleted: ${deletedFileRecordsCount}`,
-      );
-      await inteleLog(
-        `PROTECTED: Archived chats: ${archivedCount} | Agent/assistant file IDs: ${currentAgentAndAssistantFileIds.size} | Archived file IDs: ${currentArchivedFileIds.size}`,
-      );
-      await inteleLog(`CONFIG: Cleanup interval: ${days} days`);
-      await inteleLog(
-        `DETAILS: Cutoff date: ${cutoffDate.toISOString().split('T')[0]} | Space freed: ${formatBytes(deletedFilesSize)} | Agent/assistant file IDs: ${currentAgentAndAssistantFileIds.size} | Archived file IDs: ${currentArchivedFileIds.size}`,
-      );
-      await inteleLog('========================================');
-    } catch (logError) {
-      console.yellow(`⚠️ Warning: Could not write to Intelequia log: ${logError.message}`);
-    }
+    return 0;
   } catch (error) {
     console.red('Error during cleanup:');
     console.error(error);
@@ -745,29 +752,30 @@ Continue? (y/N)`;
     );
     console.white('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
 
-    // Intelequia logging for errors
     try {
-      await inteleLog('========================================');
-      await inteleLog('Intelequia cleanup job FAILED');
-      await inteleLog(`ERROR: ${error.message}`);
-      await inteleLog(`CONFIG: Cleanup interval: ${days} days`);
-      await inteleLog(
-        `DETAILS: Attempted cutoff date: ${cutoffDate ? cutoffDate.toISOString().split('T')[0] : 'N/A'}`,
-      );
-      await inteleLog('========================================');
+      await audit?.finish({
+        event: 'run_finished',
+        status: 'failed',
+        reason: error.code === 'CLEANUP_AUDIT_FULL' ? 'audit_capacity' : 'cleanup_error',
+      });
     } catch (logError) {
-      console.yellow(`⚠️ Warning: Could not write to Intelequia log: ${logError.message}`);
+      console.error(`Could not finish cleanup audit: ${logError.message}`);
     }
 
-    return gracefulExit(1);
+    return 1;
+  } finally {
+    await audit?.close();
   }
+}
 
-  return gracefulExit(0);
-})().catch(async (err) => {
-  if (!err.message.includes('fetch failed')) {
-    console.red('There was an uncaught error:');
-    console.error(err);
-    await mongoose.disconnect();
-    process.exit(1);
-  }
-});
+if (require.main === module) {
+  cleanChats()
+    .then(gracefulExit)
+    .catch(async (err) => {
+      console.red('There was an uncaught error:');
+      console.error(err);
+      await gracefulExit(1);
+    });
+}
+
+module.exports = { cleanChats };
