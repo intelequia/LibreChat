@@ -68,13 +68,14 @@ export const createMaintenanceMiddleware = ({
       req.path === '/oauth' ||
       req.path.startsWith('/oauth/')
     ) {
-      return res.status(503).json({
+      res.status(503).json({
         code: 'SERVICE_MAINTENANCE',
         message: 'Service temporarily unavailable for maintenance.',
       });
+      return;
     }
 
     res.set('Content-Security-Policy', MAINTENANCE_CSP);
-    return res.status(503).type('html').send(readMaintenanceHtml());
+    res.status(503).type('html').send(readMaintenanceHtml());
   };
 };

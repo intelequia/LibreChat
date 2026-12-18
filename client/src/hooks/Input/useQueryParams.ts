@@ -1,6 +1,7 @@
 import { useEffect, useCallback, useRef, useState, useMemo } from 'react';
 import isEqual from 'lodash/isEqual';
 import { useRecoilValue } from 'recoil';
+import { isRetiredEndpoint } from 'librechat-data-provider';
 import { useLocation, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -38,9 +39,11 @@ import {
   setAgentListQueryData,
 } from '~/data-provider';
 import { useAuthContext, useAgentsMap, useDefaultConvo, useSubmitMessage } from '~/hooks';
+import { EDITOR_PARAMS } from '~/components/Workspace/Editor/params';
 import { useChatContext, useChatFormContext } from '~/Providers';
 import { isHistoryRevalidating } from '~/hooks/Chat/ask/guards';
 import { consumeComposerQuery } from '~/utils/drafts';
+import { consumeQueuedPrompt } from './queuedPrompt';
 import store from '~/store';
 
 const PROJECT_ID_SEARCH_PARAM = 'projectId';
@@ -74,12 +77,18 @@ const injectAgentIntoAgentsMap = (
 /** Stages URL prompts, then auto-submits once normalized conversation settings match. */
 export default function useQueryParams({
   textAreaRef,
+  routed = true,
   routePending = false,
   targetReady = true,
   onBeforePrompt,
   onPromptSettled,
 }: {
   textAreaRef: React.RefObject<HTMLTextAreaElement>;
+  /**
+   * Whether this composer is the one the route's query addresses. One beside it holds another
+   * conversation, which the route never names, so it does not watch the query at all.
+   */
+  routed?: boolean;
   routePending?: boolean;
   targetReady?: boolean;
   onBeforePrompt?: () => void;
@@ -168,6 +177,14 @@ export default function useQueryParams({
     const projectId = routeRef.current.projectId;
     if (projectId) {
       preservedParams.set(PROJECT_ID_SEARCH_PARAM, projectId);
+    }
+    /* The editor dialog is not a chat setting: consuming the chat's query must not close it. */
+    const current = new URLSearchParams(window.location.search);
+    for (const key of EDITOR_PARAMS) {
+      const value = current.get(key);
+      if (value != null) {
+        preservedParams.set(key, value);
+      }
     }
     return preservedParams;
   }, []);
@@ -317,14 +334,15 @@ export default function useQueryParams({
 
   const areSettingsApplied = useCallback(() => {
     const convo = conversationRef.current;
-    if (!convo) return false;
+    if (!convo || isRetiredEndpoint(convo.endpoint) || isRetiredEndpoint(convo.endpointType))
+      return false;
     if (!validSettingsRef.current) return true;
 
     const endpointsConfig = queryClient.getQueryData<TEndpointsConfig>([QueryKeys.endpoints]) ?? {};
     const normalizedSettings = convo.endpoint
       ? parseConvo({
-          endpoint: convo.endpoint,
-          endpointType: convo.endpointType,
+          endpoint: convo.endpoint as EModelEndpoint,
+          endpointType: convo.endpointType as EModelEndpoint | null | undefined,
           conversation: validSettingsRef.current,
           defaultParamsEndpoint: getDefaultParamsEndpoint(endpointsConfig, convo.endpoint),
         })
@@ -645,6 +663,9 @@ export default function useQueryParams({
   ]);
 
   useEffect(() => {
+    if (!routed) {
+      return;
+    }
     const processQueryParams = () => {
       const queryParams: Record<string, string> = {};
       searchParams.forEach((value, key) => {
@@ -711,7 +732,11 @@ export default function useQueryParams({
       }
       const hasSettings = Object.keys(validSettings).length > 0;
 
-      const autoSubmitAllowed = startupConfig.interface?.autoSubmitFromUrl !== false;
+      const queuedSend =
+        shouldAutoSubmit &&
+        location.pathname === '/c/new' &&
+        consumeQueuedPrompt(location.state?.queuedPromptId, decodedPrompt);
+      const autoSubmitAllowed = queuedSend || startupConfig.autoSubmitFromUrlOptIn === true;
       const willAutoSubmit = shouldAutoSubmit && autoSubmitAllowed;
 
       if (!willAutoSubmit) {
@@ -758,6 +783,9 @@ export default function useQueryParams({
     };
   }, [
     searchParams,
+    location.pathname,
+    location.state,
+    routed,
     requestIdentity,
     methods,
     textAreaRef,

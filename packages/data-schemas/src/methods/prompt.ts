@@ -2,6 +2,7 @@ import { randomUUID } from 'crypto';
 import {
   CacheKeys,
   PermissionBits,
+  PrincipalType,
   ResourceType,
   SystemCategories,
   PromptGroupSources,
@@ -27,7 +28,7 @@ export interface PromptDeps {
   /** Returns resource IDs solely owned by the given user. From createAclEntryMethods. */
   getSoleOwnedResourceIds: (
     userObjectId: Types.ObjectId,
-    resourceTypes: string | string[],
+    resourceTypes: ResourceType | ResourceType[],
   ) => Promise<Types.ObjectId[]>;
   /** Returns a cache store for the given key. Injected from getLogStores. */
   getCache?: (key: string) => CacheStore | undefined;
@@ -35,18 +36,18 @@ export interface PromptDeps {
   getUserPrincipals: (params: {
     userId: string | Types.ObjectId;
     role?: string | null;
-  }) => Promise<Array<{ principalType: string; principalId?: string | Types.ObjectId }>>;
+  }) => Promise<Array<{ principalType: PrincipalType; principalId?: string | Types.ObjectId }>>;
   /** Finds resource IDs accessible to a set of principals. From createAclEntryMethods. */
   findAccessibleResources: (
-    principalsList: Array<{ principalType: string; principalId?: string | Types.ObjectId }>,
-    resourceType: string,
+    principalsList: Array<{ principalType: PrincipalType; principalId?: string | Types.ObjectId }>,
+    resourceType: ResourceType,
     requiredPermBit: number,
     resourceIds?: Types.ObjectId[],
     readPrimary?: boolean,
   ) => Promise<Types.ObjectId[]>;
   /** Finds publicly accessible resource IDs. From createAclEntryMethods. */
   findPublicResourceIds: (
-    resourceType: string,
+    resourceType: ResourceType,
     requiredPermissions: number,
     resourceIds?: Types.ObjectId[],
     readPrimary?: boolean,
@@ -515,7 +516,7 @@ export function createPromptMethods(
     const result = await PromptGroup.findByIdAndUpdate(
       groupId,
       { $inc: { numberOfGenerations: 1 } },
-      { new: true, select: 'numberOfGenerations' },
+      { returnDocument: 'after', select: 'numberOfGenerations' },
     ).lean();
 
     if (!result) {
@@ -552,7 +553,7 @@ export function createPromptMethods(
           source: { $in: [PromptGroupSources.native, null] },
         },
         { $setOnInsert: { ...group, author, authorName, productionId: null } },
-        { new: true, upsert: true },
+        { returnDocument: 'after', upsert: true },
       )
         .lean()
         .select('-__v')
@@ -561,16 +562,16 @@ export function createPromptMethods(
       const newPrompt = await Prompt.findOneAndUpdate(
         { ...prompt, author, groupId: newPromptGroup!._id },
         { $setOnInsert: { ...prompt, author, groupId: newPromptGroup!._id } },
-        { new: true, upsert: true },
+        { returnDocument: 'after', upsert: true },
       )
-        .lean()
+        .lean<IPrompt & { _id: Types.ObjectId } & Record<string, unknown>>()
         .select('-__v')
         .exec();
 
       newPromptGroup = (await PromptGroup.findByIdAndUpdate(
         newPromptGroup!._id,
         { productionId: newPrompt!._id },
-        { new: true },
+        { returnDocument: 'after' },
       )
         .lean()
         .select('-__v')
@@ -1092,7 +1093,7 @@ export function createPromptMethods(
   ): Promise<IPromptGroup> {
     const PromptGroup = mongoose.models.PromptGroup as Model<IPromptGroupDocument>;
     const updatedDoc = await PromptGroup.findOneAndUpdate(filter, data, {
-      new: true,
+      returnDocument: 'after',
       upsert: false,
     }).lean();
 
@@ -1116,7 +1117,11 @@ export function createPromptMethods(
       throw new Error('Prompt not found');
     }
 
-    await PromptGroup.findByIdAndUpdate(prompt.groupId, { productionId: prompt._id }, { new: true })
+    await PromptGroup.findByIdAndUpdate(
+      prompt.groupId,
+      { productionId: prompt._id },
+      { returnDocument: 'after' },
+    )
       .lean()
       .exec();
 

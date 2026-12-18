@@ -262,7 +262,11 @@ export function createChannelRunStorage(
       const run = await owned(tenantId, fence, now, session);
       const patch = await change(run, session);
       const result = await runs()
-        .findOneAndUpdate(predicate(tenantId, fence, now), { $set: patch }, { new: true, session })
+        .findOneAndUpdate(
+          predicate(tenantId, fence, now),
+          { $set: patch },
+          { returnDocument: 'after', session },
+        )
         .lean();
       if (!result) throw new ChannelRunConflict('stale_fence');
       return result;
@@ -378,7 +382,7 @@ export function createChannelRunStorage(
               },
               $inc: { leaseEpoch: 1 },
             },
-            { new: true, session },
+            { returnDocument: 'after', session },
           )
           .lean();
       });
@@ -461,7 +465,7 @@ export function createChannelRunStorage(
                   userId: input.principal.userId,
                 },
               },
-              { upsert: true, new: true, session },
+              { upsert: true, returnDocument: 'after', session },
             )
             .lean();
           if (!lane) throw new Error('Channel lane unavailable');
@@ -586,7 +590,7 @@ export function createChannelRunStorage(
                 },
                 $inc: { leaseEpoch: 1 },
               },
-              { new: true, session },
+              { returnDocument: 'after', session },
             )
             .lean();
         }
@@ -717,7 +721,7 @@ export function createChannelRunStorage(
           .findOneAndUpdate(
             { ...predicate(tenantId, fence, now), cancellationRequested: true },
             { $set: patch },
-            { new: true, session },
+            { returnDocument: 'after', session },
           )
           .lean();
         if (!recovered) throw new ChannelRunConflict('stale_fence');
@@ -1017,7 +1021,7 @@ export function createChannelRunStorage(
               },
               $unset: terminalUnset,
             },
-            { new: true, session },
+            { returnDocument: 'after', session },
           )
           .lean();
         if (!result) throw new ChannelRunConflict('stale_fence');

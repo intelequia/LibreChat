@@ -7,7 +7,6 @@ import {
   ReasoningParameterFormat,
   getEndpointField,
   isAgentsEndpoint,
-  isAssistantsEndpoint,
   reasoningOverrideSchema,
   isReasoningOverrideSupported,
   resolveReasoningSettingForTarget,
@@ -139,6 +138,7 @@ export function useComposerReasoning({
       paramDefinitions: getReasoningParamDefinitions(endpointsConfig[provider], model),
       blockedReasoningKeys,
       modelReasoning,
+      responsesApiRouting: endpointsConfig[provider]?.responsesApiRouting,
     });
   }, [
     blockedReasoningKeys,
@@ -165,7 +165,6 @@ export function useComposerReasoning({
   const explicitlyUnavailable =
     enabled === false ||
     hasAddedConversation ||
-    isAssistantsEndpoint(endpoint) ||
     endpointsConfig[provider]?.customParams?.reasoningFormat === ReasoningParameterFormat.disabled;
   const available =
     enabled === true &&

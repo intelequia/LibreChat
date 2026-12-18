@@ -38,14 +38,20 @@ export const SystemCapabilities = {
   READ_SHARED_LINKS: 'read:sharedlinks',
   MANAGE_SHARED_LINKS: 'manage:sharedlinks',
   /** Reserved — not yet enforced by any middleware. */
-  READ_ASSISTANTS: 'read:assistants',
-  MANAGE_ASSISTANTS: 'manage:assistants',
   /**
    * Required to list, view, and CSV-export the SystemGrant audit log. Append-only
    * by design, so there is no MANAGE counterpart — modifying historical entries
    * would defeat the forensic guarantee.
    */
   READ_AUDIT_LOG: 'read:audit_log',
+  /**
+   * Setting agent events up: the provider installs connected to a tenant, and the dead letters
+   * of the agent trigger queue. Connecting or removing an install decides which accounts can
+   * start runs, and a delivery carries its owner's identity, so requeueing one runs an agent
+   * as that user: reading and acting are granted separately.
+   */
+  READ_EVENTS: 'read:events',
+  MANAGE_EVENTS: 'manage:events',
 } as const;
 
 /** Base capabilities derived from the SystemCapabilities constant. */
@@ -95,7 +101,7 @@ export const CapabilityImplications: Partial<Record<BaseSystemCapability, BaseSy
     [SystemCapabilities.MANAGE_PROMPTS]: [SystemCapabilities.READ_PROMPTS],
     [SystemCapabilities.MANAGE_SKILLS]: [SystemCapabilities.READ_SKILLS],
     [SystemCapabilities.MANAGE_SHARED_LINKS]: [SystemCapabilities.READ_SHARED_LINKS],
-    [SystemCapabilities.MANAGE_ASSISTANTS]: [SystemCapabilities.READ_ASSISTANTS],
+    [SystemCapabilities.MANAGE_EVENTS]: [SystemCapabilities.READ_EVENTS],
   };
 
 // ---------------------------------------------------------------------------
@@ -110,7 +116,7 @@ const assignCapPattern = /^assign:configs:(?:user|group|role)$/;
  * Runtime validator for the full `SystemCapability` union:
  * base capabilities, section-level config capabilities, and config assignment capabilities.
  */
-export function isValidCapability(value: string): boolean {
+export function isValidCapability(value: string): value is SystemCapability {
   return (
     baseCapabilitySet.has(value) || sectionCapPattern.test(value) || assignCapPattern.test(value)
   );
@@ -186,6 +192,7 @@ export const ResourceCapabilityMap: Record<ResourceType, SystemCapability> = {
   [ResourceType.SKILL]: SystemCapabilities.MANAGE_SKILLS,
   [ResourceType.SHARED_LINK]: SystemCapabilities.MANAGE_SHARED_LINKS,
   [ResourceType.SLACK_BOT]: SystemCapabilities.MANAGE_AGENTS,
+  [ResourceType.EVENT_CONNECTION]: SystemCapabilities.MANAGE_EVENTS,
 };
 
 /**
@@ -253,8 +260,6 @@ export const CAPABILITY_CATEGORIES: CapabilityCategory[] = [
       SystemCapabilities.READ_PROMPTS,
       SystemCapabilities.MANAGE_SKILLS,
       SystemCapabilities.READ_SKILLS,
-      SystemCapabilities.MANAGE_ASSISTANTS,
-      SystemCapabilities.READ_ASSISTANTS,
       SystemCapabilities.MANAGE_MCP_SERVERS,
       SystemCapabilities.MANAGE_CODE_ENVIRONMENTS,
       SystemCapabilities.MANAGE_SHARED_LINKS,
@@ -269,6 +274,8 @@ export const CAPABILITY_CATEGORIES: CapabilityCategory[] = [
       SystemCapabilities.READ_USAGE,
       SystemCapabilities.READ_INSIGHTS,
       SystemCapabilities.READ_AUDIT_LOG,
+      SystemCapabilities.MANAGE_EVENTS,
+      SystemCapabilities.READ_EVENTS,
     ],
   },
 ];

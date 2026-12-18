@@ -2,6 +2,7 @@ import { EModelEndpoint } from 'librechat-data-provider';
 import {
   cacheTokenValues,
   defaultRate,
+  getEndpointTokenConfigEntry,
   premiumCacheTokenValues,
   premiumTokenValues,
   tokenValues,
@@ -125,7 +126,7 @@ export function buildTokenConfigMap(
       }
 
       if (includePricing) {
-        const overrideRates = override?.[model];
+        const overrideRates = getEndpointTokenConfigEntry(override, model);
         if (overrideRates?.prompt != null || overrideRates?.completion != null) {
           tokenomics.prompt = overrideRates.prompt;
           tokenomics.completion = overrideRates.completion;

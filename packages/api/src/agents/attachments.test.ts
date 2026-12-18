@@ -14,11 +14,19 @@ import {
   createAgentMemoryCallback,
   collectAgentAttachmentStats,
   collectFileIds,
+  collectTurnHistoricalIds,
+  partitionRequestAttachments,
+  splitCarriedAttachments,
+  withoutFilesIn,
   collectHistoricalAttachmentIds,
   admitSteerAttachmentHistory,
   rollbackSteerAttachmentHistory,
   buildAgentScopedContext,
+  assertTurnScopeLimits,
+  captureAgentTurnScope,
+  getTurnScopeEndpoint,
   getAgentContextAttachments,
+  buildTurnScopedAttachmentMap,
   buildAgentContextAttachmentsByAgentId,
   isModelBoundAttachmentFile,
   isToolOwnedAttachment,
@@ -164,6 +172,103 @@ describe('agent attachment helpers', () => {
         fileConfig: { endpoints: { agents: { fileLimit: 1 } } },
       }),
     ).toThrow(expect.objectContaining({ limitType: 'count', observed: 2, limit: 1 }));
+  });
+
+  it('reads only the files the request named as new, not those primed again beside them', () => {
+    const fresh = { file_id: 'fresh' };
+    const earlier = Array.from({ length: 10 }, (_, index) => ({ file_id: `earlier-${index}` }));
+    const handed = [fresh, ...earlier];
+
+    const { named, primed } = partitionRequestAttachments(handed, [fresh]);
+    /** The replay skips what the turn was already handed, so it names none of them itself. */
+    const historicalFileIds = collectHistoricalAttachmentIds([...primed], named);
+
+    expect(named).toEqual([fresh]);
+    expect(primed).toEqual(earlier);
+    expect(historicalFileIds.size).toBe(10);
+    expect(
+      assertAgentAttachmentLimits({
+        attachments: handed,
+        historicalFileIds,
+        fileConfig: { endpoints: { agents: { fileLimit: 10 } } },
+      }).attachmentCount,
+    ).toBe(1);
+  });
+
+  it('keeps an earlier file the request names again as new', () => {
+    const first = { file_id: 'first' };
+    const second = { file_id: 'second' };
+
+    const { named, primed } = partitionRequestAttachments(
+      [first, second, null, {}],
+      [second, { file_id: 'gone' }],
+    );
+
+    expect(named).toEqual([second]);
+    expect(primed).toEqual([first]);
+    expect(collectHistoricalAttachmentIds([first, second, ...primed], named)).toEqual(
+      new Set(['first']),
+    );
+  });
+
+  it('works out the earlier files the same way wherever a turn asks', () => {
+    const fresh = { file_id: 'fresh' };
+    const earlier = [{ file_id: 'earlier-0' }, { file_id: 'earlier-1' }];
+    const handed = [fresh, ...earlier];
+    const ids = new Set(['earlier-0', 'earlier-1']);
+
+    /** The replay knows none of them: it skips what the turn was already handed. */
+    expect(
+      collectTurnHistoricalIds({ historical: [], attachments: handed, requested: [fresh] }),
+    ).toEqual(ids);
+    /** The final admission and a resume know all of them from the stored history. */
+    expect(
+      collectTurnHistoricalIds({ historical: earlier, attachments: handed, requested: [fresh] }),
+    ).toEqual(ids);
+    expect(
+      collectTurnHistoricalIds({ historical: earlier, attachments: earlier, requested: [] }),
+    ).toEqual(ids);
+    /** A request that names an earlier file again makes it new, and a caller that reports
+     *  nothing has every attachment read as named. */
+    expect(
+      collectTurnHistoricalIds({
+        historical: earlier,
+        attachments: handed,
+        requested: [fresh, earlier[0]],
+      }),
+    ).toEqual(new Set(['earlier-1']));
+    expect(
+      collectTurnHistoricalIds({ historical: earlier, attachments: handed, requested: undefined }),
+    ).toEqual(new Set());
+  });
+
+  it('leaves a file an earlier message carries to that message', () => {
+    const doc = { file_id: 'doc' };
+    const own = { file_id: 'own' };
+    const fresh = { file_id: 'fresh' };
+
+    expect(
+      splitCarriedAttachments({
+        attachments: [doc, own, fresh],
+        modelBound: [doc, fresh],
+        messageFiles: { m1: [doc], m3: [own] },
+        latestMessageId: 'm3',
+      }),
+    ).toEqual({ turn: [own, fresh], turnModelBound: [fresh], carried: [doc] });
+    expect(withoutFilesIn([doc, fresh, null], [doc])).toEqual([fresh, null]);
+  });
+
+  it('reads a request that named no file as bringing none', () => {
+    const handed = [{ file_id: 'first' }, { file_id: 'second' }];
+
+    expect(partitionRequestAttachments(handed, [])).toEqual({ named: [], primed: handed });
+  });
+
+  it('reads every attachment as named for a caller that does not say which were', () => {
+    const handed = [{ file_id: 'first' }, null, {}];
+
+    expect(partitionRequestAttachments(handed, undefined)).toEqual({ named: handed, primed: [] });
+    expect(partitionRequestAttachments(handed, null)).toEqual({ named: handed, primed: [] });
   });
 
   it('rolls back repeated historical occurrences without excluding a retained current file', () => {
@@ -792,6 +897,68 @@ describe('agent attachment helpers', () => {
         req,
       }),
     ).resolves.toEqual(new Map());
+  });
+});
+
+describe('agent turn scope', () => {
+  const req = { user: { id: 'user-1' }, config: {} } as unknown as ServerRequest;
+  const primary = { id: 'primary', endpoint: EModelEndpoint.openAI };
+
+  it('keeps the captured request and agent after the source options are cleared', () => {
+    const options: Record<string, unknown> | null = {
+      req,
+      agent: primary,
+      endpoint: EModelEndpoint.agents,
+      endpointType: EModelEndpoint.custom,
+      attachments: [],
+    };
+    const scope = captureAgentTurnScope(options);
+    options.req = null;
+    options.agent = null;
+
+    expect(scope).toEqual({
+      req,
+      agent: primary,
+      endpoint: EModelEndpoint.agents,
+      endpointType: EModelEndpoint.custom,
+    });
+    expect(getTurnScopeEndpoint(scope)).toBe(EModelEndpoint.openAI);
+    expect(getTurnScopeEndpoint({ endpoint: EModelEndpoint.agents })).toBe(EModelEndpoint.agents);
+  });
+
+  it('scopes context files to identified agents and leaves shared files out', () => {
+    const own = makeTextFile('own', 'own.txt', 'child only');
+    const shared = makeTextFile('shared', 'shared.txt', 'shared');
+    const map = buildTurnScopedAttachmentMap({
+      scope: { req, agent: primary, endpointType: EModelEndpoint.custom },
+      agents: [primary, { id: 'child', endpoint: 'Moonshot' }, { endpoint: 'nameless' }, null],
+      attachmentsByAgentId: new Map([
+        ['primary', [shared]],
+        ['child', [own, shared]],
+      ]),
+      sharedRunAttachmentIds: new Set(['shared']),
+    });
+
+    expect([...map.keys()]).toEqual(['primary', 'child']);
+    expect(map.get('primary')).toEqual([]);
+    expect(map.get('child')).toEqual([own]);
+  });
+
+  it('checks the turn budget against the captured request config', () => {
+    const scope = captureAgentTurnScope({
+      req: { config: { fileConfig: { fileContextCharLimit: 5 } } } as unknown as ServerRequest,
+      agent: primary,
+    });
+
+    expect(() =>
+      assertTurnScopeLimits({
+        scope,
+        attachments: [makeTextFile('long', 'long.txt', 'more than five characters')],
+      }),
+    ).toThrow(AgentAttachmentLimitError);
+    expect(
+      assertTurnScopeLimits({ scope, attachments: [makeTextFile('short', 'a.txt', 'tiny')] }),
+    ).toEqual(expect.objectContaining({ extractedTextChars: 4 }));
   });
 });
 

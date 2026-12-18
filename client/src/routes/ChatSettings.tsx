@@ -1,7 +1,8 @@
 import { useMemo } from 'react';
 import { useAtom } from 'jotai';
+import { useResetAtom } from 'jotai/utils';
+import { useRecoilState, useRecoilValue, useRecoilCallback } from 'recoil';
 import { supportsConversationTitleOwnership } from 'librechat-data-provider';
-import { useRecoilState, useRecoilValue, useRecoilCallback, useResetRecoilState } from 'recoil';
 import type { ReactNode } from 'react';
 import type {
   ChatAuth,
@@ -12,6 +13,7 @@ import type {
 } from '~/hooks/Chat/contract';
 import { ChatTransportContext, defaultChatTransport } from '~/Providers/ChatTransportContext';
 import { ChatSettingsContext } from '~/Providers/ChatSettingsContext';
+import { resolveClientLocales } from '~/hooks/useLocalizedConfig';
 import { duringRunActionAtom } from '~/store/duringRun';
 import { useGetStartupConfig } from '~/data-provider';
 import store, { useGetEphemeralAgent } from '~/store';
@@ -50,8 +52,10 @@ export function usePaneConversationState(index: string | number): PaneConversati
  *  config and signed-in account from the app's queries, and the transport its turns run over. */
 export default function ChatSettingsProvider({ children }: { children: ReactNode }) {
   const [duringRunDefaultAction, setDuringRunDefaultAction] = useAtom(duringRunActionAtom);
-  const resetVisibleArtifacts = useResetRecoilState(store.visibleArtifacts);
+  const resetVisibleArtifacts = useResetAtom(store.visibleArtifacts);
   const saveDrafts = useRecoilValue<boolean>(store.saveDrafts);
+  const rawLang = useRecoilValue(store.lang);
+  const lang = useMemo(() => resolveClientLocales(rawLang), [rawLang]);
   const [isTemporary, setIsTemporary] = useRecoilState<boolean>(store.isTemporary);
   const getEphemeralAgent = useGetEphemeralAgent();
   const addedConversation = useRecoilValue(store.conversationByKeySelector(1));
@@ -70,6 +74,7 @@ export default function ChatSettingsProvider({ children }: { children: ReactNode
       steerArmConfirmationTimeoutMs: ui?.steerArmConfirmationTimeoutMs,
       loaded: startupConfigLoaded,
       balanceEnabled: startupConfig?.balance?.enabled ?? false,
+      sideChat: startupConfig != null && ui?.sideChat !== false,
     };
   }, [startupConfig, startupConfigLoaded]);
   const auth = useMemo<ChatAuth>(
@@ -84,6 +89,7 @@ export default function ChatSettingsProvider({ children }: { children: ReactNode
       setDuringRunDefaultAction,
       resetVisibleArtifacts,
       saveDrafts,
+      lang,
       isTemporary,
       setIsTemporary,
       getEphemeralAgent,
@@ -99,6 +105,7 @@ export default function ChatSettingsProvider({ children }: { children: ReactNode
       setDuringRunDefaultAction,
       resetVisibleArtifacts,
       saveDrafts,
+      lang,
       isTemporary,
       setIsTemporary,
       getEphemeralAgent,

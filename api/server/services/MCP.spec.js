@@ -526,7 +526,7 @@ describe('tests for the new helper functions used by the MCP connection status e
         [
           mockServerName,
           {
-            connectionState: 'connected',
+            getConnectionState: () => 'connected',
             isStale: jest.fn(() => false),
           },
         ],
@@ -544,6 +544,7 @@ describe('tests for the new helper functions used by the MCP connection status e
       );
 
       expect(result).toEqual({
+        connectionStateSource: expect.any(String),
         requiresOAuth: false,
         connectionState: 'connected',
         authorizationState: 'not_required',
@@ -556,7 +557,7 @@ describe('tests for the new helper functions used by the MCP connection status e
         [
           mockServerName,
           {
-            connectionState: 'connecting',
+            getConnectionState: () => 'connecting',
             isStale: jest.fn(() => false),
           },
         ],
@@ -573,6 +574,7 @@ describe('tests for the new helper functions used by the MCP connection status e
       );
 
       expect(result).toEqual({
+        connectionStateSource: expect.any(String),
         requiresOAuth: false,
         connectionState: 'connecting',
         authorizationState: 'not_required',
@@ -594,6 +596,7 @@ describe('tests for the new helper functions used by the MCP connection status e
       );
 
       expect(result).toEqual({
+        connectionStateSource: expect.any(String),
         requiresOAuth: false,
         connectionState: 'disconnected',
         authorizationState: 'not_required',
@@ -615,6 +618,7 @@ describe('tests for the new helper functions used by the MCP connection status e
       );
 
       expect(result).toEqual({
+        connectionStateSource: expect.any(String),
         requiresOAuth: false,
         requestScoped: true,
         connectionState: 'disconnected',
@@ -659,7 +663,7 @@ describe('tests for the new helper functions used by the MCP connection status e
         [
           mockServerName,
           {
-            connectionState: 'connected',
+            getConnectionState: () => 'connected',
             isStale: jest.fn(() => false),
           },
         ],
@@ -668,7 +672,7 @@ describe('tests for the new helper functions used by the MCP connection status e
         [
           mockServerName,
           {
-            connectionState: 'disconnected',
+            getConnectionState: () => 'disconnected',
             isStale: jest.fn(() => false),
           },
         ],
@@ -685,6 +689,7 @@ describe('tests for the new helper functions used by the MCP connection status e
       );
 
       expect(result).toEqual({
+        connectionStateSource: expect.any(String),
         requiresOAuth: false,
         connectionState: 'connected',
         authorizationState: 'not_required',
@@ -747,6 +752,7 @@ describe('tests for the new helper functions used by the MCP connection status e
       );
 
       expect(result).toEqual({
+        connectionStateSource: expect.any(String),
         requiresOAuth: true,
         connectionState: 'error',
         authorizationState: 'error',
@@ -786,6 +792,7 @@ describe('tests for the new helper functions used by the MCP connection status e
       );
 
       expect(result).toEqual({
+        connectionStateSource: expect.any(String),
         requiresOAuth: true,
         connectionState: 'connecting',
         authorizationState: 'authorizing',
@@ -818,6 +825,7 @@ describe('tests for the new helper functions used by the MCP connection status e
       );
 
       expect(result).toEqual({
+        connectionStateSource: expect.any(String),
         requiresOAuth: true,
         connectionState: 'disconnected',
         authorizationState: 'needs_authorization',
@@ -860,6 +868,7 @@ describe('tests for the new helper functions used by the MCP connection status e
       );
 
       expect(result).toEqual({
+        connectionStateSource: expect.any(String),
         requiresOAuth: true,
         connectionState: 'connected',
         authorizationState: 'authorized',
@@ -902,6 +911,7 @@ describe('tests for the new helper functions used by the MCP connection status e
       );
 
       expect(result).toEqual({
+        connectionStateSource: expect.any(String),
         requiresOAuth: true,
         connectionState: 'disconnected',
         authorizationState: 'needs_authorization',
@@ -949,6 +959,7 @@ describe('tests for the new helper functions used by the MCP connection status e
       );
 
       expect(result).toEqual({
+        connectionStateSource: expect.any(String),
         requiresOAuth: true,
         connectionState: 'connected',
         authorizationState: 'authorized',
@@ -962,7 +973,7 @@ describe('tests for the new helper functions used by the MCP connection status e
         [
           mockServerName,
           {
-            connectionState: 'connected',
+            getConnectionState: () => 'connected',
             isStale: jest.fn(() => false),
             usesOAuth: jest.fn(() => true),
           },
@@ -983,6 +994,7 @@ describe('tests for the new helper functions used by the MCP connection status e
       );
 
       expect(result).toEqual({
+        connectionStateSource: expect.any(String),
         requiresOAuth: true,
         connectionState: 'connected',
         authorizationState: 'authorized',
@@ -1020,6 +1032,7 @@ describe('tests for the new helper functions used by the MCP connection status e
       );
 
       expect(result).toEqual({
+        connectionStateSource: expect.any(String),
         requiresOAuth: true,
         requestScoped: true,
         connectionState: 'connecting',
@@ -1051,6 +1064,7 @@ describe('tests for the new helper functions used by the MCP connection status e
       );
 
       expect(result).toEqual({
+        connectionStateSource: expect.any(String),
         requiresOAuth: false,
         connectionState: 'disconnected',
         authorizationState: 'not_required',
@@ -1086,6 +1100,7 @@ describe('tests for the new helper functions used by the MCP connection status e
       );
 
       expect(result).toEqual({
+        connectionStateSource: expect.any(String),
         requiresOAuth: true,
         connectionState: 'disconnected',
         authorizationState: 'needs_authorization',
@@ -1143,6 +1158,7 @@ describe('tests for the new helper functions used by the MCP connection status e
       );
 
       expect(result).toEqual({
+        connectionStateSource: expect.any(String),
         requiresOAuth: true,
         connectionState: 'connected',
         authorizationState: 'authorized',
@@ -1206,6 +1222,7 @@ describe('tests for the new helper functions used by the MCP connection status e
       );
 
       expect(result).toEqual({
+        connectionStateSource: expect.any(String),
         requiresOAuth: true,
         connectionState: 'connected',
         authorizationState: 'authorized',
@@ -1259,9 +1276,11 @@ describe('tests for the new helper functions used by the MCP connection status e
       );
 
       expect(result).toEqual({
+        connectionStateSource: expect.any(String),
         requiresOAuth: true,
         connectionState: 'disconnected',
         authorizationState: 'needs_authorization',
+        configurationState: 'needs_configuration',
       });
       expect(findToken).not.toHaveBeenCalled();
     });
@@ -1311,6 +1330,7 @@ describe('tests for the new helper functions used by the MCP connection status e
       );
 
       expect(result).toEqual({
+        connectionStateSource: expect.any(String),
         requiresOAuth: true,
         connectionState: 'disconnected',
         authorizationState: 'needs_authorization',
@@ -1346,6 +1366,7 @@ describe('tests for the new helper functions used by the MCP connection status e
       );
 
       expect(result).toEqual({
+        connectionStateSource: expect.any(String),
         requiresOAuth: true,
         connectionState: 'disconnected',
         authorizationState: 'needs_authorization',
@@ -1373,6 +1394,7 @@ describe('tests for the new helper functions used by the MCP connection status e
       );
 
       expect(result).toEqual({
+        connectionStateSource: expect.any(String),
         requiresOAuth: true,
         connectionState: 'connecting',
         authorizationState: 'authorizing',
@@ -1394,7 +1416,7 @@ describe('tests for the new helper functions used by the MCP connection status e
         [
           mockServerName,
           {
-            connectionState: 'connected',
+            getConnectionState: () => 'connected',
             isStale: jest.fn(() => false),
           },
         ],
@@ -1412,6 +1434,7 @@ describe('tests for the new helper functions used by the MCP connection status e
       );
 
       expect(result).toEqual({
+        connectionStateSource: expect.any(String),
         requiresOAuth: true,
         connectionState: 'connected',
         authorizationState: 'authorized',
@@ -1442,6 +1465,7 @@ describe('tests for the new helper functions used by the MCP connection status e
       );
 
       expect(result).toEqual({
+        connectionStateSource: expect.any(String),
         requiresOAuth: false,
         connectionState: 'disconnected',
         authorizationState: 'not_required',
@@ -1522,6 +1546,40 @@ describe('User parameter passing tests', () => {
         }),
       );
       expect(mockReinitMCPServer.mock.calls[0][0].user).toBe(mockUser);
+    });
+
+    it("forwards the endpoint's accepted image input types from createMCPTools to callTool", async () => {
+      const imageInputMimeTypes = ['image/png', 'image/webp'];
+      const callTool = jest.fn().mockResolvedValue(['ok', undefined]);
+      const { getRoleByName } = require('~/models');
+      getRoleByName.mockResolvedValue({
+        permissions: { [PermissionTypes.MCP_SERVERS]: { [Permissions.USE]: true } },
+      });
+      mockGetMCPManager.mockReturnValue({ callTool });
+      mockReinitMCPServer.mockResolvedValue({
+        tools: [{ name: 'take-shot' }],
+        availableTools: {
+          [`take-shot${D}vision-server`]: {
+            function: {
+              description: 'Take screenshot',
+              parameters: { type: 'object', properties: {} },
+            },
+          },
+        },
+      });
+
+      const tools = await createMCPTools({
+        res: { write: jest.fn(), flush: jest.fn() },
+        user: { id: 'custom-endpoint-bulk-user', role: 'USER' },
+        serverName: 'vision-server',
+        provider: 'My Gateway',
+        imageInputMimeTypes,
+        userMCPAuthMap: {},
+      });
+
+      expect(tools).toHaveLength(1);
+      await tools[0]._call({});
+      expect(callTool).toHaveBeenCalledWith(expect.objectContaining({ imageInputMimeTypes }));
     });
 
     it.each(['success', 'legacy', 'failure', 'cancelled', 'none', 'retirement_failure'])(
@@ -1643,29 +1701,22 @@ describe('User parameter passing tests', () => {
   });
 
   describe('createMCPTool', () => {
-    it('preserves the full MCP tuple for the Assistants required-action sink', async () => {
-      const mockUser = { id: 'assistants-app-user', role: 'USER' };
-      const mockRes = { write: jest.fn(), flush: jest.fn() };
-      const mcpApps = { enabled: true, legacyHtmlEnabled: true };
-      const artifact = { ui_resources: { data: [{ uri: 'ui://app' }] } };
-      const callTool = jest.fn().mockResolvedValue(['ordinary output', artifact]);
+    it("passes the endpoint's accepted image input types to the MCP call", async () => {
+      const imageInputMimeTypes = ['image/png', 'image/jpeg'];
+      const callTool = jest.fn().mockResolvedValue(['ok', undefined]);
       const { getRoleByName } = require('~/models');
       getRoleByName.mockResolvedValue({
-        permissions: {
-          [PermissionTypes.MCP_SERVERS]: {
-            [Permissions.USE]: true,
-          },
-        },
+        permissions: { [PermissionTypes.MCP_SERVERS]: { [Permissions.USE]: true } },
       });
       mockGetMCPManager.mockReturnValue({ callTool });
 
       const mcpTool = await createMCPTool({
-        res: mockRes,
-        user: mockUser,
-        config: { url: 'https://assistants.example.com/mcp' },
+        res: { write: jest.fn(), flush: jest.fn() },
+        user: { id: 'custom-endpoint-user', role: 'USER' },
+        config: { url: 'https://images.example.com/mcp' },
         toolKey: `test-tool${D}test-server`,
-        provider: 'assistants',
-        mcpApps,
+        provider: 'My Gateway',
+        imageInputMimeTypes,
         userMCPAuthMap: {},
         availableTools: {
           [`test-tool${D}test-server`]: {
@@ -1677,8 +1728,8 @@ describe('User parameter passing tests', () => {
         },
       });
 
-      await expect(mcpTool._call({})).resolves.toEqual(['ordinary output', artifact]);
-      expect(callTool).toHaveBeenCalledWith(expect.objectContaining({ mcpApps }));
+      await mcpTool._call({});
+      expect(callTool).toHaveBeenCalledWith(expect.objectContaining({ imageInputMimeTypes }));
     });
 
     it('preserves a completed tool result when optional App enrichment observes cancellation', async () => {
@@ -1771,9 +1822,9 @@ describe('User parameter passing tests', () => {
 
     it('carries captured schedule identity into the transport failure receipt', async () => {
       const {
-        createScheduleMCPExecution,
+        createRunGrantExecution,
         createMCPRequestContext,
-        ScheduledMCPPolicyError,
+        RunGrantPolicyError,
       } = require('@librechat/api');
       const user = { id: 'scheduled-owner', tenantId: 'tenant', role: 'USER' };
       const identity = {
@@ -1784,9 +1835,9 @@ describe('User parameter passing tests', () => {
         invocationMode: 'delegated',
       };
       const context = createMCPRequestContext();
-      const execution = createScheduleMCPExecution({
+      const execution = createRunGrantExecution({
         storage: {
-          readScheduleMCPConsent: async () => ({
+          readRunGrant: async () => ({
             agentId: 'root',
             enabled: true,
             configRevision: 0,
@@ -1799,7 +1850,7 @@ describe('User parameter passing tests', () => {
         },
       });
       await execution.attach(context, identity, 'invoke');
-      const error = new ScheduledMCPPolicyError('consent_revoked', 'test-server', 'child');
+      const error = new RunGrantPolicyError('consent_revoked', 'test-server', 'child');
       const receipt = require('~/server/services/Schedules').recordMCPToolAuthFailure;
       let durable = false;
       let completed = false;
@@ -3620,6 +3671,71 @@ describe('User parameter passing tests', () => {
       // Should not call getAppConfig or isMCPDomainAllowed for stdio transport (no URL)
       expect(mockGetAppConfig).not.toHaveBeenCalled();
       expect(mockIsMCPDomainAllowed).not.toHaveBeenCalled();
+    });
+
+    it('checks the server domain once per createMCPTools call, not once per tool', async () => {
+      const mockUser = { id: 'domain-test-user', role: 'user' };
+      const mockRes = { write: jest.fn(), flush: jest.fn() };
+      const serverConfig = { url: 'https://mcp.example.com/mcp' };
+      mockRegistryInstance.getServerConfig.mockResolvedValue(serverConfig);
+      mockGetAppConfig.mockResolvedValue({
+        mcpSettings: { allowedDomains: ['mcp.example.com'] },
+      });
+      mockIsMCPDomainAllowed.mockClear();
+      const names = ['tool-a', 'tool-b', 'tool-c'];
+      mockReinitMCPServer.mockResolvedValue({
+        tools: names.map((name) => ({ name })),
+        availableTools: Object.fromEntries(
+          names.map((name) => [
+            `${name}${D}test-server`,
+            {
+              function: {
+                description: name,
+                parameters: { type: 'object', properties: {} },
+              },
+            },
+          ]),
+        ),
+      });
+
+      const tools = await createMCPTools({
+        res: mockRes,
+        user: mockUser,
+        serverName: 'test-server',
+        provider: 'openai',
+        userMCPAuthMap: {},
+        config: serverConfig,
+      });
+
+      expect(tools).toHaveLength(3);
+      expect(mockIsMCPDomainAllowed).toHaveBeenCalledTimes(1);
+    });
+
+    it('still checks the domain on each direct createMCPTool call', async () => {
+      const mockUser = { id: 'domain-test-user', role: 'user' };
+      const mockRes = { write: jest.fn(), flush: jest.fn() };
+      mockRegistryInstance.getServerConfig.mockResolvedValue({
+        url: 'https://mcp.example.com/mcp',
+      });
+      mockGetAppConfig.mockResolvedValue({
+        mcpSettings: { allowedDomains: ['mcp.example.com'] },
+      });
+      mockIsMCPDomainAllowed.mockClear();
+
+      await createMCPTool({
+        res: mockRes,
+        user: mockUser,
+        toolKey: `tool-a${D}test-server`,
+        provider: 'openai',
+        userMCPAuthMap: {},
+        availableTools: {
+          [`tool-a${D}test-server`]: {
+            function: { description: 'a', parameters: { type: 'object', properties: {} } },
+          },
+        },
+      });
+
+      expect(mockIsMCPDomainAllowed).toHaveBeenCalledTimes(1);
     });
 
     it('should return empty array from createMCPTools when domain is not allowed', async () => {

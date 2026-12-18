@@ -12,6 +12,7 @@ const {
   assertRemoteFileURL,
   getSafeErrorMetadata,
   getAzureContainerClient,
+  stripAzureBlobURL,
   getRemoteFileFetchMaxBytes,
   getRemoteFileFetchTimeoutMs,
   assertRemoteFileContentLength,
@@ -48,7 +49,7 @@ async function saveBufferToAzure({
     const blobPath = `${basePath}/${userId}/${fileName}`;
     const blockBlobClient = containerClient.getBlockBlobClient(blobPath);
     await blockBlobClient.uploadData(buffer);
-    return blockBlobClient.url;
+    return stripAzureBlobURL(blockBlobClient.url);
   } catch (error) {
     logger.error('[saveBufferToAzure] Error uploading buffer:', error);
     throw error;
@@ -110,7 +111,7 @@ async function getAzureURL({ fileName, basePath = defaultBasePath, userId, conta
     const containerClient = await getAzureContainerClient(containerName);
     const blobPath = userId ? `${basePath}/${userId}/${fileName}` : `${basePath}/${fileName}`;
     const blockBlobClient = containerClient.getBlockBlobClient(blobPath);
-    return blockBlobClient.url;
+    return stripAzureBlobURL(blockBlobClient.url);
   } catch (error) {
     logger.error('[getAzureURL] Error retrieving blob URL:', error);
     throw error;
@@ -189,7 +190,7 @@ async function streamFileToAzure({
       },
     );
 
-    return blockBlobClient.url;
+    return stripAzureBlobURL(blockBlobClient.url);
   } catch (error) {
     logger.error('[streamFileToAzure] Error streaming file:', error);
     throw error;

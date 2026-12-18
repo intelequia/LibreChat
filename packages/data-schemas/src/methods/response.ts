@@ -7,6 +7,7 @@ import type {
   ResponseResumeIntent,
   ResponseTerminalReceipt,
 } from '~/models/response';
+import type { FixedScheduleWrites } from './fixedSchedule';
 import type { ResponseTurnWrites } from './responseTurn';
 import {
   responseScopeKeys,
@@ -21,6 +22,7 @@ import { getTransactionSupport } from '~/utils/transactions';
 import { activeExpirationFilter } from '~/utils/retention';
 import { materializeResponseTurn } from './responseTurn';
 import { createIndexesWithRetry } from '~/utils/retry';
+import { fixedScheduleClaim } from './fixedSchedule';
 
 export type {
   ResponseOwner,
@@ -226,6 +228,8 @@ export interface ResponseStorage {
     revision: number,
     update: { status: StoredResponseStatus; responseJSON: string; generationCreatedAt?: number },
   ): Promise<ResponseMutationResult>;
+  /** Publish an explicitly stopped, unreviewed generation only after its runtime is proven gone. */
+  cancelOrphan(record: StoredResponseRecord, responseJSON: string): Promise<ResponseMutationResult>;
   requestCancellation(
     owner: ResponseOwner,
     responseId: string,
@@ -233,7 +237,7 @@ export interface ResponseStorage {
   ): Promise<StoredResponseRecord | null>;
 }
 
-const active = ['queued', 'in_progress', 'requires_action'];
+const active: StoredResponseRecord['status'][] = ['queued', 'in_progress', 'requires_action'];
 
 export function sameResponseTerminalReceipt(
   a: ResponseTerminalReceipt,
@@ -291,9 +295,12 @@ function terminalFilter(prefix: string, receipt: ResponseTerminalReceipt): Recor
 function terminalProviderFilter(receipt: ResponseTerminalReceipt) {
   return {
     $or: [
-      { 'resume.state': 'admitted', 'resume.providerExecutionId': receipt.providerExecutionId },
       {
-        'resume.state': { $ne: 'admitted' },
+        'resume.state': 'admitted' as const,
+        'resume.providerExecutionId': receipt.providerExecutionId,
+      },
+      {
+        'resume.state': { $ne: 'admitted' as const },
         'review.providerExecutionId': receipt.providerExecutionId,
       },
       { review: { $exists: false }, resume: { $exists: false } },
@@ -304,7 +311,7 @@ function terminalProviderFilter(receipt: ResponseTerminalReceipt) {
 /** Authorization precedes this storage boundary; every read/write remains owner- and tenant-scoped. */
 export function createResponseStorage(
   mongoose: typeof import('mongoose'),
-  options?: { getMCPAppMessageBudget?: () => Promise<number | undefined> },
+  options?: FixedScheduleWrites & { getMCPAppMessageBudget?: () => Promise<number | undefined> },
 ): ResponseStorage {
   const model = createStoredResponseModel(mongoose);
   let indexPromise: Promise<void> | undefined;
@@ -356,7 +363,11 @@ export function createResponseStorage(
         const scopes = createResponseScopeModel(mongoose);
         for (const key of keys) {
           const touched = await scopes.updateOne(
-            { _id: key, closed: false, $and: [activeExpirationFilter()] },
+            {
+              _id: key,
+              closed: false,
+              $and: [activeExpirationFilter<{ _id: string; expiredAt?: Date }>()],
+            },
             { $inc: { revision: 1 } },
             { session },
           );
@@ -401,7 +412,7 @@ export function createResponseStorage(
                 },
                 $inc: { revision: 1 },
               },
-              { new: true, runValidators: true, session },
+              { returnDocument: 'after', runValidators: true, session },
             )
             .lean();
           if (record) return { ok: true, record };
@@ -470,7 +481,7 @@ export function createResponseStorage(
                 $unset: { preparedTerminal: 1 },
                 $inc: { revision: 1 },
               },
-              { new: true, runValidators: true, session },
+              { returnDocument: 'after', runValidators: true, session },
             )
             .lean();
           if (record) return { ok: true, record };
@@ -537,6 +548,7 @@ export function createResponseStorage(
                 },
               },
               async () => budget,
+              fixedScheduleClaim(options),
             );
           }
           const record = await model
@@ -552,7 +564,7 @@ export function createResponseStorage(
                 $unset: { pendingTerminal: 1, preparedTerminal: 1 },
                 $inc: { revision: 1 },
               },
-              { new: true, session },
+              { returnDocument: 'after', session },
             )
             .lean();
           if (!record) throw new Error('Response publication changed during materialization');
@@ -573,7 +585,7 @@ export function createResponseStorage(
         sourceKeyId: guard.execution.sourceKeyId ?? { $exists: false },
         conversationId: guard.execution.conversationId,
         ...responseReviewFilter(review),
-        status: 'requires_action',
+        status: 'requires_action' as const,
         resume: { $exists: false },
         pendingTerminal: { $exists: false },
         preparedTerminal: { $exists: false },
@@ -636,7 +648,7 @@ export function createResponseStorage(
             $unset: { resume: 1 },
             $inc: { revision: 1 },
           },
-          { new: true, runValidators: true },
+          { returnDocument: 'after', runValidators: true },
         )
         .lean();
       if (record) return { ok: true, record };
@@ -680,7 +692,7 @@ export function createResponseStorage(
             },
             $inc: { revision: 1 },
           },
-          { new: true, runValidators: true },
+          { returnDocument: 'after', runValidators: true },
         )
         .lean();
       if (record) return { ok: true, record, replayed: false };
@@ -731,7 +743,7 @@ export function createResponseStorage(
             },
             $inc: { revision: 1 },
           },
-          { new: true },
+          { returnDocument: 'after' },
         )
         .lean();
       if (record) return { ok: true, record };
@@ -788,7 +800,7 @@ export function createResponseStorage(
                 $inc: { revision: 1 },
                 ...(input.expiredAt ? { $min: { expiredAt: input.expiredAt } } : {}),
               },
-              { session, new: true },
+              { session, returnDocument: 'after' },
             )
             .lean();
           if (!conversation) {
@@ -1035,7 +1047,7 @@ export function createResponseStorage(
             $or: [{ deliveryKey: { $exists: false } }, { deliveryKey }],
           },
           { $set: { deliveryKey } },
-          { new: true },
+          { returnDocument: 'after' },
         )
         .lean();
       return record ? { ok: true, record } : { ok: false, code: 'response_conflict' };
@@ -1086,10 +1098,49 @@ export function createResponseStorage(
                 }),
           },
           { $set: update, $inc: { revision: 1 } },
-          { new: true },
+          { returnDocument: 'after' },
         )
         .lean();
       return record ? { ok: true, record } : { ok: false, code: 'response_conflict' };
+    },
+    async cancelOrphan(expected, responseJSON) {
+      const conflict = { ok: false, code: 'response_conflict' } as const;
+      if (
+        (expected.status !== 'in_progress' && expected.status !== 'queued') ||
+        expected.generationCreatedAt == null ||
+        expected.cancellationRequestedAt == null ||
+        expected.review ||
+        expected.resume ||
+        expected.pendingTerminal ||
+        expected.preparedTerminal
+      )
+        return conflict;
+      return commitInOpenScope<ResponseMutationResult>(
+        expected,
+        expected.responseId,
+        async (session) => {
+          const record = await model
+            .findOneAndUpdate(
+              {
+                ...scope(expected),
+                ...responseExecutionFilter({ execution: expected }),
+                responseId: expected.responseId,
+                requestKey: expected.requestKey,
+                parentMessageId: expected.parentMessageId,
+                revision: expected.revision,
+                status: expected.status,
+                cancellationRequestedAt: expected.cancellationRequestedAt,
+                pendingTerminal: { $exists: false },
+                preparedTerminal: { $exists: false },
+              },
+              { $set: { status: 'cancelled', responseJSON }, $inc: { revision: 1 } },
+              { returnDocument: 'after', session },
+            )
+            .lean();
+          return record ? { ok: true, record } : conflict;
+        },
+        conflict,
+      );
     },
     async requestCancellation(owner, responseId, now) {
       if (!Number.isFinite(now) || now <= 0) throw new TypeError('Invalid cancellation time');

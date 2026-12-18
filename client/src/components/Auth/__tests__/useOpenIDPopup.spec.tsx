@@ -21,18 +21,10 @@ describe('OpenID popup client', () => {
   });
   afterEach(() => {
     jest.useRealTimers();
-    document.querySelectorAll('iframe[data-openid-test]').forEach((frame) => frame.remove());
   });
 
   const createPopup = () => {
-    const frame = document.createElement('iframe');
-    frame.dataset.openidTest = 'true';
-    document.body.appendChild(frame);
-    const popup = frame.contentWindow;
-    if (!popup) {
-      throw new Error('Test popup window could not be created');
-    }
-    jest.spyOn(popup, 'close').mockImplementation(() => {});
+    const popup = { closed: false, close: jest.fn() } as unknown as Window;
     jest.spyOn(window, 'open').mockReturnValue(popup);
     return popup;
   };

@@ -6,6 +6,8 @@
  * In the future, this will be extended to support the Responses API.
  */
 
+import type { ScheduleMCPOutcome } from 'librechat-data-provider';
+
 /**
  * Content part types for OpenAI format
  */
@@ -51,6 +53,8 @@ export interface ChatMessage {
  * OpenAI chat completion request
  */
 export interface ChatCompletionRequest {
+  /** LibreChat extension: observe completed server tools without requesting client execution. */
+  include?: 'server_tool_results'[];
   /** Agent ID to invoke (maps to model in OpenAI spec) */
   model: string;
   /** Conversation messages */
@@ -100,6 +104,20 @@ export interface CompletionUsage {
   subagent?: CompletionUsageTotals;
 }
 
+/** A completed server execution, distinct from an actionable client tool_call. */
+export interface ServerToolResult {
+  call_id: string;
+  name: string;
+  arguments: string;
+  output: string;
+}
+
+export interface ServerToolResultFields {
+  tool_results: ServerToolResult[];
+  /** Projection budget exhausted: these records are not a complete audit log. */
+  tool_results_incomplete?: true;
+}
+
 /**
  * Non-streaming choice
  */
@@ -110,6 +128,8 @@ export interface ChatCompletionChoice {
     content: string | null;
     /** Reasoning/thinking content (OpenRouter convention) */
     reasoning?: string | null;
+    tool_results?: ServerToolResult[];
+    tool_results_incomplete?: true;
     tool_calls?: ToolCall[];
   };
   finish_reason: 'stop' | 'length' | 'tool_calls' | 'content_filter' | null;
@@ -125,6 +145,8 @@ export interface ChatCompletionResponse {
   model: string;
   choices: ChatCompletionChoice[];
   usage?: CompletionUsage;
+  /** MCP servers the agent selected that did not load, which the run went without. */
+  mcp?: ScheduleMCPOutcome[];
 }
 
 /**
@@ -138,6 +160,8 @@ export interface ChatCompletionChunkChoice {
     content?: string | null;
     /** Reasoning/thinking content (OpenRouter convention) */
     reasoning?: string | null;
+    tool_results?: Array<ServerToolResult & { index: number }>;
+    tool_results_incomplete?: true;
     tool_calls?: Array<{
       index: number;
       id?: string;
@@ -162,6 +186,8 @@ export interface ChatCompletionChunk {
   choices: ChatCompletionChunkChoice[];
   /** Final chunk may include usage */
   usage?: CompletionUsage;
+  /** On the first chunk: MCP servers the agent selected that did not load. */
+  mcp?: ScheduleMCPOutcome[];
 }
 
 /**
@@ -174,6 +200,8 @@ export interface OpenAIResponseContext {
   model: string;
   /** Created timestamp */
   created: number;
+  /** MCP servers the run went without, reported on its first chunk or its response. */
+  mcp?: ScheduleMCPOutcome[];
 }
 
 /**
@@ -186,4 +214,6 @@ export interface OpenAIErrorResponse {
     param: string | null;
     code: string | null;
   };
+  /** For a run refused because an MCP server it needs did not load: each server's state. */
+  mcp?: ScheduleMCPOutcome[];
 }

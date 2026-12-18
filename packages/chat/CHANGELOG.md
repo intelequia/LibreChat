@@ -1,0 +1,42 @@
+# Changelog
+
+## 0.1.0-next.5
+
+- `ChatPanel` now shows LibreChat's scroll-to-bottom button while the reader is scrolled up from the newest message. It scrolls the message column only, never the host page. It is on by default; `showScrollButton={false}` removes it.
+- `ChatPanel` follows a running reply with the same logic as LibreChat's chat view. Sending a message takes a reader who had scrolled up to the new turn, and scrolling up by any amount with the wheel stops the follow.
+- `ChatTranscript` tells its children whether a reply is `running`, beside `recovering`, which also covers reloading the saved messages.
+- `ChatPanel` names a reply as LibreChat's chat view does: by its agent's current name and avatar, from the agent list the panel already loads. A reply shows them from its first frame instead of a generic "Agent" until it is saved. Outside the loaded list, a reply goes by the name stored with that agent's earlier ones.
+- `ChatPanel` streams as smoothly as LibreChat's chat view: a reply draws at most once per frame however fast its words arrive, and the messages above it no longer re-render while it does.
+- `ChatTranscript` hands its children the same `send`, `regenerate`, `continue`, `update` and `stop` functions on every render, and the same object for a message that has not changed.
+
+## 0.1.0-next.4
+
+- `ChatPanel` replies now offer LibreChat's Continue when the last reply ended early, such as at the model's output limit. It replays the reply's prompt as a continuation and stores the answer as a branch beside the one that was cut off. It is on by default; `messageActions={{ continue: false }}` turns it off.
+- `ChatTranscript` hands its children an optional `continue(messageId)` beside `regenerate`, for hosts that draw their own rows.
+
+## 0.1.0-next.3
+
+- `ChatPanel` rows now carry LibreChat's message toolbar: copy a prompt or a reply, edit a prompt (save, or update and rerun it as a new branch), regenerate a reply, rate a reply when the deployment's `interface.feedback` allows it, and step between branches. All are on by default; the new `messageActions` prop turns them off together (`false`) or one by one (`{ edit: false }`). Editing and feedback call `PUT /api/messages/:conversationId/:messageId` and its `/feedback` route, which LibreChat's own view already uses.
+- `ChatBackend` gains two optional methods, `updateMessage` and `updateFeedback`. A host's own backend without them keeps compiling and working: its prompts edit and rerun without a Save button, and its replies offer no rating.
+- Not yet available in the panel: read aloud, fork, delete, continue, editing a reply's parts, and removing a file from an edited prompt.
+
+## 0.1.0-next.2
+
+- `headers` may return a promise. `createChatBackend`, `ChatPanel` and `createSSETransport` await it before every request and every stream connection and reconnection, so a host can fetch a fresh short-lived token each time. A callback that throws or rejects fails that request with the code `ERR_HEADERS`; an abort or unmount while it is pending sends nothing. Synchronous callbacks work as before.
+- Add `toolInfo` to the part renderers: a host draws its own body for one tool by name, inside the package's tool card. The card keeps its header, status, expand and attachments; other tools keep the package's parameters and output. `ToolCall` takes the same body as `info`. The body is a component and may hold state. Without either, nothing changes.
+- `ChatPanel` now draws as LibreChat's chat view: a header with a new-chat button and an agent menu, LibreChat's message rows (author icon and name, user bubble, markdown, tables, tool cards), a scrolling message column, and the composer, whose send button becomes Stop while a turn runs.
+- **Layout change:** `ChatPanel` fills its container instead of growing with its content. Give the element it renders in a height; the message column scrolls inside it. The `.librechat` element `ChatRoot` renders now takes its parent's full height, which changes nothing under a parent whose height comes from its content.
+- Add `mode` (`'light' | 'dark' | 'system'`) to `ChatPanel` and `ChatRoot`. The default stays `'system'`; pass `'light'` to keep the chat light on a light page whatever the OS prefers.
+- The panel keeps its scrollbar measurement on its own element and writes nothing to the host page.
+
+## 0.1.0-next.1
+
+- Add `ChatPanel` to `@librechat/chat/host`: one component for conversation history, agent selection, the composer, transcript recovery, and stock tool and attachment rendering. The host supplies the backend URL, current request headers and a non-secret session key.
+- Export the building blocks for hosts that compose their own layout: `ChatHistory` for paginated conversation history, `ChatComposer` for drafts and sends, and `ChatTranscript` for loading saved messages and reattaching to a running generation.
+- Hydrate stored tool output previews through the stock tool card when `ChatRoot` is given a backend and session key.
+- No new routes or peer dependencies. Uploads, rich file previews, approval requests and default MCP UI rendering are not included yet.
+
+## 0.1.0-next.0
+
+- Package chat for an external React host without requiring other LibreChat packages or Tailwind.
+- Add a scoped standalone stylesheet and generation transport for authenticated LibreChat servers.

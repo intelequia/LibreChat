@@ -293,7 +293,7 @@ describe('Structured Token Spending Tests', () => {
     expect(result?.completion?.completion).toBe(expectedCompletionTokenValue);
   });
 
-  test('should handle zero completion tokens in structured spending', async () => {
+  test('should record a zero completion row in structured spending', async () => {
     // Arrange
     const userId = new mongoose.Types.ObjectId();
     const initialBalance = 17613154.55;
@@ -322,7 +322,7 @@ describe('Structured Token Spending Tests', () => {
 
     // Assert
     expect(result.prompt).toBeDefined();
-    expect(result.completion).toBeUndefined();
+    expect(result.completion?.completion).toBe(0);
     expect(result?.prompt?.prompt).toBeLessThan(0);
   });
 
@@ -864,8 +864,12 @@ describe('Premium Token Pricing Integration Tests', () => {
       tokenType: 'prompt',
       inputTokenCount: totalInput,
     });
-    const writeMultiplier = getCacheMultiplier({ model, cacheType: 'write' }) ?? promptMultiplier;
-    const readMultiplier = getCacheMultiplier({ model, cacheType: 'read' }) ?? promptMultiplier;
+    const writeMultiplier =
+      getCacheMultiplier({ model, cacheType: 'write', inputTokenCount: totalInput }) ??
+      promptMultiplier;
+    const readMultiplier =
+      getCacheMultiplier({ model, cacheType: 'read', inputTokenCount: totalInput }) ??
+      promptMultiplier;
 
     const expectedPromptCost =
       tokenUsage.promptTokens.input * premiumPromptRate +
@@ -1053,8 +1057,12 @@ describe('Premium Token Pricing Integration Tests', () => {
       tokenType: 'prompt',
       inputTokenCount: totalInput,
     });
-    const writeMultiplier = getCacheMultiplier({ model, cacheType: 'write' }) ?? promptMultiplier;
-    const readMultiplier = getCacheMultiplier({ model, cacheType: 'read' }) ?? promptMultiplier;
+    const writeMultiplier =
+      getCacheMultiplier({ model, cacheType: 'write', inputTokenCount: totalInput }) ??
+      promptMultiplier;
+    const readMultiplier =
+      getCacheMultiplier({ model, cacheType: 'read', inputTokenCount: totalInput }) ??
+      promptMultiplier;
 
     const expectedPromptCost =
       tokenUsage.promptTokens.input * premiumPromptRate +
@@ -1665,6 +1673,42 @@ describe('Balance Reservations', () => {
         const resets = await Transaction.find({ user, context: 'balanceReset' }).lean();
         expect(resets).toHaveLength(1);
         expect(resets[0].rawAmount).toBe(-500);
+      });
+
+      test('resets at an anchored boundary before a full interval has passed', async () => {
+        const user = new mongoose.Types.ObjectId();
+        const anchor = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+        await Balance.create({
+          user,
+          ...resettable,
+          refillIntervalValue: 1,
+          refillIntervalUnit: 'weeks',
+          lastRefill: new Date(Date.now() - 2 * 24 * 60 * 60 * 1000),
+          tokenCredits: 300,
+        });
+
+        expect((await findBalanceByUser(user.toString()))?.tokenCredits).toBe(300);
+        const synced = await reserveBalance({
+          user: user.toString(),
+          reservationId: newId(),
+          amount: 100,
+          expiresAt: inFuture(),
+          refillPolicy: {
+            autoRefillEnabled: true,
+            refillMode: 'reset',
+            refillAmount: 1000,
+            refillIntervalValue: 1,
+            refillIntervalUnit: 'weeks',
+            refillAnchor: anchor,
+          },
+        });
+
+        expect(synced).toEqual({ reserved: true, balance: 1000 });
+        const state = await readState(user);
+        expect(state?.refillAnchor).toBe(anchor);
+        expect(state?.tokenCredits).toBe(1000);
+        expect(await findBalanceByUser(user.toString())).toMatchObject({ tokenCredits: 1000 });
+        expect(await Transaction.countDocuments({ user, context: 'balanceReset' })).toBe(1);
       });
 
       test('synchronizes a changed allowance before applying a due reset', async () => {

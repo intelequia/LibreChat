@@ -1,12 +1,19 @@
 import { EModelEndpoint } from 'librechat-data-provider';
 import type { EndpointTokenConfig } from '~/types';
-import { getModelMaxTokens, findMatchingPattern } from './tokens';
+import {
+  matchModelName,
+  getModelMaxTokens,
+  getModelTokenValue,
+  findMatchingPattern,
+} from './tokens';
 
 describe('Bedrock OpenAI context windows', () => {
   const models = [
     'gpt-6-sol',
     'gpt-6-luna',
     'gpt-6-astra',
+    'gpt-6.2-astra',
+    'gpt-6.3-astra',
     'gpt-5.6-sol',
     'gpt-5.6-terra',
     'gpt-5.6-luna',
@@ -221,6 +228,58 @@ describe('GPT point releases', () => {
   });
 });
 
+describe('GPT vendor variants', () => {
+  it.each([
+    ['gpt-daybreak-blue-6-sol', 'gpt-6-sol'],
+    ['gpt-daybreak-blue-6-luna', 'gpt-6-luna'],
+    ['gpt-daybreak-blue-5.6-sol', 'gpt-5.6'],
+    ['gpt-daybreak-blue-6.2-sol', 'gpt-6-sol'],
+    ['gpt-daybreak-blue-6.1-terra', 'gpt-6.1-terra'],
+  ])('resolve %s through its base release to %s', (model, key) => {
+    expect(matchModelName(model, EModelEndpoint.custom)).toBe(key);
+    expect(getModelMaxTokens(model, EModelEndpoint.custom)).toBe(1050000);
+    expect(getModelMaxTokens(model, EModelEndpoint.agents)).toBe(1050000);
+  });
+
+  it('resolve vendor-prefixed and snapshot ids', () => {
+    for (const model of [
+      'openai/gpt-daybreak-blue-6-sol',
+      'daybreak/gpt-daybreak-blue-6-sol',
+      'gpt-daybreak-blue-6-sol-2026-11-01',
+    ]) {
+      expect(getModelMaxTokens(model, EModelEndpoint.custom)).toBe(1050000);
+    }
+    expect(getModelMaxTokens('us.openai.gpt-daybreak-blue-6-sol', EModelEndpoint.bedrock)).toBe(
+      950000,
+    );
+  });
+
+  it('prefer an explicit entry for the variant over its base release', () => {
+    expect(findMatchingPattern('gpt-daybreak-blue-6-sol', { 'gpt-6-sol': 1 })).toBe('gpt-6-sol');
+    expect(
+      findMatchingPattern('gpt-daybreak-blue-6-sol', {
+        'gpt-6-sol': 1,
+        'gpt-daybreak-blue-6-sol': 2,
+      }),
+    ).toBe('gpt-daybreak-blue-6-sol');
+    const override: EndpointTokenConfig = {
+      'gpt-daybreak-blue-6-sol': { context: 64000, prompt: 1, completion: 1 },
+    };
+    expect(getModelMaxTokens('gpt-daybreak-blue-6-sol', EModelEndpoint.custom, override)).toBe(
+      64000,
+    );
+  });
+
+  it('use the base release from an endpoint token config and leave unknown ids on its default', () => {
+    const config: Record<string, number> = { system_default: 8000, 'gpt-6-sol': 900000 };
+    expect(getModelTokenValue('gpt-daybreak-blue-6-sol', config)).toBe(900000);
+    for (const model of ['daybreak-blue-6-sol', 'gpt-daybreak-blue-7-sol', 'chatgpt-blue-6-sol']) {
+      expect(getModelTokenValue(model, config)).toBe(8000);
+    }
+    expect(getModelMaxTokens('gpt-daybreak-blue-7-sol', EModelEndpoint.custom)).toBeUndefined();
+  });
+});
+
 describe('GPT-6 Astra', () => {
   it('resolves 1.05M context', () => {
     expect(getModelMaxTokens('gpt-6-astra', EModelEndpoint.openAI)).toBe(1050000);
@@ -306,6 +365,7 @@ describe('newer windows for existing families', () => {
     ['grok-4.6', 500000],
     ['x-ai/grok-4-5', 500000],
     ['deepseek-v3.2', 163840],
+    ['deepseek-flash', 1048576],
     ['deepseek-v4-flash', 1048576],
     ['glm-4.7', 204800],
     ['z-ai/glm-5.2', 1048576],
@@ -351,6 +411,12 @@ describe('vendor-prefixed model ids', () => {
   it('leaves dot-separated bedrock ids alone', () => {
     expect(getModelMaxTokens('moonshot.kimi-k2-thinking', EModelEndpoint.bedrock)).toBe(262144);
     expect(getModelMaxTokens('us.anthropic.claude-3-5-sonnet-20241022-v2:0')).toBe(200000);
+  });
+});
+
+describe('Grok 4.20 context window', () => {
+  it('resolves dated grok-4.20 models to the 1M window instead of Grok 4', () => {
+    expect(getModelMaxTokens('grok-4.20-0309-non-reasoning', EModelEndpoint.custom)).toBe(1000000);
   });
 });
 
@@ -415,7 +481,14 @@ describe('Sonnet 5.5 token limits', () => {
   });
 });
 
-describe.each(['gpt-6-sol', 'gpt-6.1-terra', 'gpt-6-luna'])('%s token limits', (model) => {
+describe.each([
+  'gpt-6-sol',
+  'gpt-6.2-sol',
+  'gpt-6.1-terra',
+  'gpt-6-luna',
+  'gpt-6.2-astra',
+  'gpt-6.3-astra',
+])('%s token limits', (model) => {
   it('resolves exact, snapshot, and provider-prefixed IDs', () => {
     for (const name of [model, `${model}-2026-09-22`, `openai/${model}`]) {
       expect(getModelMaxTokens(name, EModelEndpoint.openAI)).toBe(1050000);
@@ -502,5 +575,53 @@ describe('Claude Mythos version boundaries', () => {
 describe('GPT-6 Cyber', () => {
   it('resolves the published context window for configured models', () => {
     expect(getModelMaxTokens('gpt-6-cyber', EModelEndpoint.openAI)).toBe(1050000);
+  });
+
+  /** https://developers.openai.com/api/docs/models/gpt-5.6-cyber */
+  it('resolves the smaller GPT-5.6 Cyber context window', () => {
+    expect(getModelMaxTokens('gpt-5.6-cyber', EModelEndpoint.openAI)).toBe(400000);
+    expect(getModelMaxTokens('gpt-5.6-sol', EModelEndpoint.openAI)).toBe(1050000);
+  });
+});
+
+describe('GPT-6 and Gemini 4 context defaults', () => {
+  it.each([
+    ['gemini-4-carbon', EModelEndpoint.google, 1048576],
+    ['gemini-4-neon', EModelEndpoint.google, 1048576],
+    ['models/gemini-4-carbon', EModelEndpoint.google, 1048576],
+    ['gemini-4-carbon-cyber-permissive', EModelEndpoint.google, 1048576],
+    ['gemini-4-neon-2026-11-01', EModelEndpoint.google, 1048576],
+    ['google/gemini-4-neon', EModelEndpoint.custom, 1048576],
+    ['gemini-4', EModelEndpoint.agents, 1048576],
+    ['gemini-4-new-variant', EModelEndpoint.google, 1048576],
+    ['gpt-6', EModelEndpoint.openAI, 1050000],
+    ['openai/gpt-6-new-variant', EModelEndpoint.custom, 1050000],
+    ['gpt-6.2-new-variant', EModelEndpoint.azureOpenAI, 1050000],
+  ])('resolves %s on %s to %i tokens', (model, endpoint, expected) => {
+    expect(getModelMaxTokens(model, endpoint)).toBe(expected);
+  });
+
+  it('preserves configured context limits and falls back for unlisted models', () => {
+    const overrides: EndpointTokenConfig = {
+      'gemini-4-carbon': { context: 64000, prompt: 1, completion: 1 },
+      'gpt-6': { context: 128000, prompt: 1, completion: 1 },
+    };
+    expect(getModelMaxTokens('models/gemini-4-carbon', EModelEndpoint.google, overrides)).toBe(
+      64000,
+    );
+    expect(getModelMaxTokens('gpt-6-sol', EModelEndpoint.openAI, overrides)).toBe(128000);
+    expect(getModelMaxTokens('gemini-4-neon', EModelEndpoint.google, overrides)).toBe(1048576);
+  });
+
+  it('keeps specific keys and unrelated generations distinct', () => {
+    expect(getModelMaxTokens('gpt-60-sol', EModelEndpoint.openAI)).toBeUndefined();
+    expect(getModelMaxTokens('gpt-6', EModelEndpoint.bedrock)).toBeUndefined();
+    expect(getModelMaxTokens('gpt-6', EModelEndpoint.google)).toBeUndefined();
+    expect(matchModelName('gpt-6.1-sol', EModelEndpoint.openAI)).toBe('gpt-6-sol');
+    expect(getModelMaxTokens('gemini-40-neon', EModelEndpoint.google)).toBe(30720);
+    expect(getModelMaxTokens('gemini-3', EModelEndpoint.google)).toBe(1000000);
+    expect(
+      findMatchingPattern('gemini-4-neon', { 'gemini-4': 1048576, 'gemini-4-neon': 64000 }),
+    ).toBe('gemini-4-neon');
   });
 });

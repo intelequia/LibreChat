@@ -46,9 +46,9 @@ function createApp(mode?: string, registration?: { openidLoginMode?: 'redirect' 
       authFailedError: 'auth_failed',
     }),
   );
-  app.use((error: Error, _req: Request, res: Response, _next: NextFunction) =>
-    res.status(400).json({ message: error.message }),
-  );
+  app.use((error: Error, _req: Request, res: Response, _next: NextFunction) => {
+    res.status(400).json({ message: error.message });
+  });
   return { app, passport, getAppConfig };
 }
 

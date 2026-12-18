@@ -1,6 +1,7 @@
 const mongoose = require('mongoose');
 const {
   createMethods,
+  createFixedScheduleHold,
   createToolFavoriteMethods,
   createPostgresFavoriteBackend,
 } = require('@librechat/data-schemas');
@@ -8,6 +9,7 @@ const {
   matchModelName,
   findMatchingPattern,
   isDeploymentSkillId,
+  isSharedLinksEnabled,
   createMessageBudgetReader,
   createFavoriteRuntime,
   getPersistenceConfig,
@@ -24,6 +26,9 @@ const {
 
 const messageBudget = createMessageBudgetReader();
 const channelStorageConfig = createChannelStorageConfigReader();
+const fixedScheduleWrites = {
+  claimFixedScheduleWrite: createFixedScheduleHold(mongoose).claim,
+};
 
 const favorites = createFavoriteRuntime(
   createToolFavoriteMethods(mongoose),
@@ -32,6 +37,7 @@ const favorites = createFavoriteRuntime(
 );
 
 const methods = createMethods(mongoose, {
+  ...fixedScheduleWrites,
   toolFavorites: favorites.methods,
   matchModelName,
   findMatchingPattern,
@@ -39,6 +45,7 @@ const methods = createMethods(mongoose, {
   getCache: getLogStores,
   getChannelStorageConfig: channelStorageConfig.getConfig,
   getMCPAppMessageBudget: messageBudget.getBudget,
+  allowSharedLinks: isSharedLinksEnabled(),
 });
 
 configureAppInsights({ pricing: methods, findUser: methods.findUser });
@@ -56,6 +63,7 @@ module.exports = {
   spendStructuredTokens: createGlobalTrackingSpendStructuredTokens(methods.spendStructuredTokens),
   trackQueryEvent,
   trackStartEvent,
+  fixedScheduleWrites,
   initializeFavorites: (config) => favorites.initialize(getPersistenceConfig(config)),
   closeFavorites: favorites.close,
   initializeMessageBudget: messageBudget.initialize,

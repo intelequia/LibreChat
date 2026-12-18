@@ -1,0 +1,720 @@
+# @librechat/chat
+
+`@librechat/chat` contains LibreChat's chat state, transport and message components. For the
+supported install and upgrade contract, see [External React host](#external-react-host).
+The implementation reference below is for LibreChat maintainers and is not a public API promise.
+
+## Entries
+
+| Import                           | What it holds                                                        |
+| -------------------------------- | -------------------------------------------------------------------- |
+| `@librechat/chat`                | The core: chat state and the generation transport. No React.         |
+| `@librechat/chat/react`          | Hooks, contexts and the host providers an app fills in.              |
+| `@librechat/chat/host`           | Scoped theme and portal primitives for an external React host.       |
+| `@librechat/chat/components`     | The message, part, composer and side-chat components.                |
+| `@librechat/chat/locales/*`      | The strings the components show, one JSON file per language.         |
+| `@librechat/chat/style.css`      | The package's own hand-written rules, for an app that runs Tailwind. |
+| `@librechat/chat/standalone.css` | Everything, compiled, for an app that does not.                      |
+
+The strings and the compiled stylesheet are written by their own steps, `npm run build:locales` and
+`npm run build:css`, which `prepack` runs after building the bundled distribution.
+
+## Styles
+
+The components are drawn with Tailwind utilities and the client package's color roles. Pick one of
+the two ways to load them.
+
+### An app without Tailwind
+
+Import one file and put the `librechat` class on the element the chat renders in:
+
+```css
+@import '@librechat/chat/standalone.css';
+```
+
+```tsx
+<div className="librechat">{/* the chat */}</div>
+```
+
+The file holds the utilities both packages use, the tokens with their stock values, and both
+packages' stylesheets. Two things keep it out of the rest of the page:
+
+- Every rule that paints applies only inside `.librechat`, at no added specificity. Tailwind's
+  reset does not reach the page around the chat, and neither do class names such as `.table` or
+  `.collapse`.
+- All of it sits in one cascade layer, `librechat`. A rule of the app's that is in no layer wins
+  over it without having to outrank a selector. That includes a reset: if the app's own reset is
+  unlayered and should lose to the chat, import it into a layer and sort it first.
+
+  ```css
+  @import './reset.css' layer(reset);
+  @layer reset, librechat;
+  ```
+
+  Styles the app keeps in layers of its own are the exception, for components it draws inside the
+  chat, such as a tool body in `slots`: between layers the one named later wins, whatever the
+  selectors. Load `standalone.css` before those styles, or, where the chat's stylesheet arrives
+  later (a panel loaded on demand), name its layer ahead of them:
+
+  ```css
+  @layer librechat; /* first, above the app's own @layer rules and imports */
+  ```
+
+Theme defaults are scoped to `.librechat`. Pass that element as the `target` of
+`ThemeProvider` from `@librechat/chat/host` to keep theme updates off the document root.
+
+### LibreChat workspace build with Tailwind 4
+
+This is for the LibreChat workspace build only. External React hosts, including hosts using
+Tailwind, should import `standalone.css` for the complete packaged styles and math fonts.
+
+Follow the client package's [Tailwind setup](../client/src/theme/README.md): its preset, its
+`theme.css`, its `style.css` and class-based dark mode. Then add this package's build to the
+content Tailwind reads, and its stylesheet to the imports:
+
+```js
+content: [
+  './src/**/*.{js,jsx,ts,tsx}',
+  './node_modules/@librechat/client/dist/**/*.{js,mjs,cjs}',
+  './node_modules/@librechat/chat/dist/**/*.{js,mjs,cjs}',
+],
+```
+
+```css
+@import 'tailwindcss';
+@import '@librechat/client/theme.css';
+@import '@librechat/client/style.css';
+@import '@librechat/chat/style.css';
+@config '../tailwind.config.js';
+```
+
+The typography of a reply (`.prose`, `.markdown`, `.message-content`) is in
+`@librechat/client/style.css`.
+
+## Menus, dialogs and tooltips
+
+A menu, a dialog, a popover or a tooltip renders at the end of `<body>`, outside the element the
+chat is in. With `standalone.css` that is outside the `librechat` class, so name the element they
+render into with `PortalProvider`:
+
+```tsx
+import { PortalProvider } from '@librechat/client';
+
+<PortalProvider className="librechat">
+  <div className="librechat">{/* the chat */}</div>
+</PortalProvider>;
+```
+
+Given a `className`, the provider keeps an element of its own at the end of `<body>` with that
+class. Pass `container` to use an element of the app's. An app that owns its whole page can skip
+the provider and put `librechat` on `<html>`.
+
+## Strings
+
+The components name their copy by key and read it through `react-i18next`. Each language file
+holds the keys the chat UI can show, with the copy LibreChat ships, and `index.json` lists the
+languages:
+
+```tsx
+import { createInstance } from 'i18next';
+import { I18nextProvider, initReactI18next } from 'react-i18next';
+import en from '@librechat/chat/locales/en.json';
+import de from '@librechat/chat/locales/de.json';
+
+const i18n = createInstance();
+await i18n.use(initReactI18next).init({
+  lng: 'de',
+  fallbackLng: 'en',
+  resources: { en: { translation: en }, de: { translation: de } },
+  interpolation: { escapeValue: false },
+});
+
+<I18nextProvider i18n={i18n}>{/* the chat */}</I18nextProvider>;
+```
+
+The app owns the i18next instance, so it decides the language and can add or replace any key.
+
+## Theme
+
+Wrap the chat in `ThemeProvider` from `@librechat/client`. It applies the stock theme, or a
+`ThemeDefinition` of the app's, by setting custom properties, and it toggles the `dark` class the
+dark styles follow. The client package's [theme guide](../client/src/theme/README.md) covers the
+roles a theme can set.
+
+## Code loaded on demand
+
+The package loads some code on first need instead of with the page: the code highlighter's
+grammars, and the math and code plugins a markdown renderer runs.
+
+```tsx
+import ReactMarkdown from 'react-markdown';
+import { toRehypePlugins, useRehypeModules } from '@librechat/chat/react';
+
+function Reply({ text }: { text: string }) {
+  /* Null until KaTeX and the highlighter have loaded, and never loaded for text with no math or
+     fenced code. The text renders at once and gains its formatting when they arrive. */
+  const modules = useRehypeModules(text);
+  return <ReactMarkdown rehypePlugins={toRehypePlugins(modules)}>{text}</ReactMarkdown>;
+}
+```
+
+The loader imports KaTeX's stylesheet (`katex/dist/katex.min.css`) with the plugins, so the app's
+bundler has to accept a stylesheet import, as Vite and webpack do. `rehype-katex` and
+`rehype-highlight` are typed against the `unified` they were published with; cast the list where
+your `react-markdown` is on another major.
+
+To decide what a failed plugin load means, wrap the chat in `LazyImportProvider`. It receives the
+load as a function and returns its promise. LibreChat uses it to reload a page whose files a newer
+deploy has replaced:
+
+```tsx
+import { LazyImportProvider } from '@librechat/chat/react';
+
+const load = <M,>(run: () => Promise<M>) =>
+  run().catch((error) => {
+    reportFailedLoad(error);
+    throw error;
+  });
+
+<LazyImportProvider value={load}>{/* the chat */}</LazyImportProvider>;
+```
+
+Without the provider the load runs as written; the highlighter's grammars always do.
+
+The remark plugins LibreChat's markdown uses are in the core entry: `remarkApproxTilde`,
+`remarkSingleDollarMath` and the `langSubset` of languages a message highlights.
+
+## Markdown
+
+`Markdown` draws a reply the way LibreChat does: block by block while it streams, so only the
+last block re-parses; newly arrived words fading in where the reader has smooth streaming on;
+math and highlighted code once their plugins have loaded; and an error boundary that redraws the
+text with fewer plugins if the tree throws. `MarkdownLite` is the lighter renderer a card uses
+for text it shows whole.
+
+```tsx
+import { Markdown, MarkdownLite } from '@librechat/chat/components';
+
+<Markdown content={reply} isLatestMessage={true} />
+<MarkdownLite content={toolOutput} codeExecution={false} />
+```
+
+A part draws its text with these two unless the host names a `renderMarkdown` of its own, and an
+attached image with the package's `Image` unless the host names a `renderImage`.
+
+Both renderers read the message parts host. These members are optional and change what a reply
+can do:
+
+| Host member          | With it                                                     | Without it                          |
+| -------------------- | ----------------------------------------------------------- | ----------------------------------- |
+| `markdownExtensions` | A reply parses the host's own syntax and draws its elements | The package's markdown alone        |
+| `renderCodeBlock`    | The host draws each fence, say with a run button and output | The package's `CodeBlock`           |
+| `renderMermaid`      | The host draws a `mermaid` fence as a diagram               | The fence is an ordinary code block |
+| `useFileDownload`    | A link to the user's own file downloads it                  | The link is an ordinary link        |
+| `onBoundaryError`    | The host hears when a reply's tree threw                    | The fallback is drawn silently      |
+
+`markdownExtensions` returns remark plugins, run after the package's own, and elements by node
+name. LibreChat adds its artifacts, citations and embedded MCP resources this way:
+
+```tsx
+const extensions = {
+  remarkPlugins: [mentions],
+  elements: { mention: ({ name }) => <Mention name={name} /> },
+};
+
+const host = createMessagePartsHost({ markdownExtensions: () => extensions });
+```
+
+Return the same object until the additions change. A host that runs code composes the package's
+block: `CodeBlock` takes the run button as `renderRun` and what the runs printed as `output`.
+
+To build a renderer of your own, the pieces are exported: `markdownElements` and
+`markdownPreviewElements` (the elements, in the shape `react-markdown` takes), `MarkdownBlocks`,
+`MarkdownErrorBoundary`, the plugin lists `BASE_REMARK`, `MATH_REMARK` and `replyRemark`, and
+`CodeBlockProvider`, which numbers a tree's code blocks. Wrap a tree in `MediaContext.Provider`
+to let an image a reply names by filename resolve to the attachment its run produced.
+
+LibreChat parses math with `micromark-extension-llm-math` in place of `micromark-extension-math`,
+by a bundler alias. Add the same alias to parse `\(...\)` and `\[...\]` exactly as it does.
+
+## Message parts
+
+A message is a list of parts: text, reasoning, tool calls, files. `Part` draws one of them with
+the package's own cards:
+
+```tsx
+import { Part } from '@librechat/chat/components';
+
+<Part part={part} isSubmitting={false} showCursor={false} isCreatedByUser={false} />;
+```
+
+Which card draws which part is a table, `partRenderers()`: parts by content type, agent tool
+calls by tool name, and a generic card for any other tool. A host lays its own entries over it
+with `extendPartRenderers`, the way an AI SDK app switches on `tool-<name>` parts:
+
+```tsx
+import { Part, partRenderers, extendPartRenderers } from '@librechat/chat/components';
+
+const renderers = extendPartRenderers({
+  tools: { get_weather: ({ toolCall }) => <Weather args={toolCall.args} /> },
+  parts: { error: ({ part }) => <MyError text={part.error} /> },
+  wrapTool: (card, props) => (
+    <>
+      {partRenderers().wrapTool?.(card, props)}
+      <Approval call={props.toolCall} />
+    </>
+  ),
+});
+
+<Part
+  part={part}
+  renderers={renderers}
+  isSubmitting={false}
+  showCursor={false}
+  isCreatedByUser={false}
+/>;
+```
+
+To keep the package's tool card and change only what it shows when expanded, give a body by tool
+name in `toolInfo` instead of a whole card in `tools`. The card keeps its header, status, expand,
+attachments and sign-in prompt, and draws the body in place of its parameters and output:
+
+```tsx
+import { ChatPanel } from '@librechat/chat/host';
+import { extendPartRenderers } from '@librechat/chat/components';
+import type { ToolInfoProps } from '@librechat/chat/components';
+
+function QueryTabs({ args, output }: ToolInfoProps) {
+  /* `args` is the call's arguments as JSON text; `output` is the tool's result. */
+  return <Tabs query={JSON.parse(args || '{}').query} results={output} />;
+}
+
+/* Built once, outside render: `slots` must stay the same object. */
+const slots = { renderers: extendPartRenderers({ toolInfo: { run_select_query: QueryTabs } }) };
+
+<ChatPanel baseUrl={url} headers={headers} sessionKey={account} slots={slots} />;
+```
+
+Each body mounts as a component of its own, so it may hold state such as the open tab; keep each
+entry the same component, or that state resets. A name is looked up as the table's own entry, so
+message data cannot reach an inherited member. A
+tool with an entry in `tools` draws that card and ignores its `toolInfo`. With no `toolInfo`, every
+card draws as before.
+
+An error part draws the package's `ErrorMessage`; see [Errors](#errors). A web search draws the
+package's card, with the message's streaming results from `SearchContext` and the image, shopping
+and place strips under it. A subagent call draws the package's card: it finds the agent it runs as
+through the messages host's `useAgentsMap`, and the share, strings and run's files through the
+parts host's `useShare` and `useToolCallChrome`. A paused question and the approval controls are
+the package's too; see [Paused runs](#paused-runs).
+
+### Paused runs
+
+A run that pauses for the reader draws its own controls: a paused question claims its part and is
+answered in its card, and a tool call paused for approval gets approve, reject, edit and respond
+controls under whatever card draws it. The answer resumes the run through an
+`ApprovalResumeHost`: the conversation's fields and the requests that send a decision or an answer.
+A host supplies it with the optional `useApprovalResumeHost` member of its parts host, or with an
+`ApprovalResumeHostProvider` above the messages:
+
+```tsx
+const host = createMessagePartsHost({ useApprovalResumeHost: () => resumeHost });
+```
+
+Without either, the controls still draw, disabled, and say the request cannot be answered from
+there. A host whose composer can take a question over adds `useAskAnswerMode(conversationId)`;
+without it a question is answered in its card. `ToolApproval` and `PausedQuestion` are exported
+for a host that draws a pause elsewhere, such as a review panel.
+
+### A whole message
+
+`ContentParts` draws all of a message's parts in order. It folds runs of tool calls into groups
+and finished work into activity phases, lays agents that ran side by side out in columns, keeps
+each file beside the call that wrote it, and holds the streaming cursor on the last thing shown:
+
+```tsx
+import { ContentParts } from '@librechat/chat/components';
+
+<ContentParts
+  content={message.content}
+  messageId={message.messageId}
+  conversationId={conversationId}
+  attachments={attachments}
+  isCreatedByUser={false}
+  isLast
+  isSubmitting={isStreaming}
+  isLatestMessage
+  showThinking={false}
+/>;
+```
+
+That is enough to draw a message. What a host adds goes in `slots`, one object that must stay the
+same for the life of the tree (two of its members are hooks):
+
+| Slot                         | What it adds                                                       | Without it                                  |
+| ---------------------------- | ------------------------------------------------------------------ | ------------------------------------------- |
+| `renderers`                  | The host's part table, from `extendPartRenderers`                  | The package's cards                         |
+| `renderApp`                  | One MCP App as a row after the part whose call returned it         | No App rows                                 |
+| `useAppsEnabled`             | A hook: whether the reader may run MCP Apps                        | `renderApp` alone decides                   |
+| `renderAppViews`             | The MCP Apps among the files of a tool group or a phase            | Those files draw as files only              |
+| `renderWorkspaceChanges`     | The files an agent changed in a stateful workspace, once a message | They stay beside the calls that wrote them  |
+| `renderEdit`                 | The message in edit mode                                           | A message asked to edit draws read-only     |
+| `renderSources`              | Web search sources above a reply that splits into columns          | No sources row                              |
+| `renderColumnHeader`         | The header of one column, in place of the package's                | `ColumnHeader`: agent icon, name and time   |
+| `useColumnBranch`            | A hook that branches the conversation from one agent's column      | The column header has no branch button      |
+| `useSubagentAttachmentCalls` | A hook that asks which subagent transcript holds a late file       | The file stays with the call matching by id |
+
+The package's own surfaces that nest a message, such as a subagent's transcript, draw it through
+the host's `renderContentParts`. A host that leaves it out gets `ContentParts` with no slots
+there. To give those surfaces the same slots, build the member from them:
+
+```tsx
+import { createMessagePartsHost } from '@librechat/chat/react';
+import { contentPartsRenderer } from '@librechat/chat/components';
+
+const host = createMessagePartsHost({ renderContentParts: contentPartsRenderer(slots) });
+```
+
+### A message with no content parts
+
+A prompt, and a reply stored as plain text, have no content parts: the row draws their text with
+`MessageBody`. A prompt keeps its line breaks, or renders as light markdown when the reader turned
+that on (`useUserTextPreferences`), and collapses when long if the reader asked for that; a
+reply's text is markdown, with any thinking it carries drawn apart. A failed message draws its
+error card, and a reply that stopped early says so once it is no longer generating.
+
+A host with a body of its own names it with `renderMessageBody` on the messages host. Editing a
+message needs the host's editor, `renderMessageEditor`; without one a message asked to edit reads
+as it is. `ContentRow` draws a message with no content parts this way too, read-only, so an app
+can draw any message with it.
+
+### Files on a prompt
+
+The files a user attached to a prompt sit above its text, drawn by the package's `MessageFiles`:
+images inline, through the parts host's `renderImage`, and every other file as a card that opens
+`renderFilePreview` (which draws nothing when left out, so a card then opens nothing). A host with a
+renderer of its own names it with `renderFiles` on the messages host.
+
+### Author icons
+
+A row's author icon is the package's `MessageIcon`: the image a message names by URL, the agent's
+or assistant's avatar, the endpoint's configured image, or the provider's own icon; on a prompt,
+the signed-in user's avatar (`useUser().avatar`) or their initials, and a plain glyph where no one
+is signed in. The icons a deployment configured per endpoint come from the endpoints config, which
+a host supplies with the optional `useEndpointsConfig` member of its messages host. A host with
+icons of its own names them with `renderMessageIcon`.
+
+### Wake-up turns
+
+When a background tool or a detached subagent finishes, the server posts a turn that wakes the
+agent with the task's result. A row draws such a turn as the package's `Wakeup` card rather than
+the prompt the model reads: a header naming the outcome and the tools that ran, which opens on
+each task's result. A subagent's result also offers "View activity" where a `ChatSurfaceProvider`
+can open the activity panel. A host with a card of its own names it with `renderWakeup` on the
+messages host.
+
+### An app outside LibreChat, checked
+
+[`e2e/outside-host`](../../e2e/outside-host) is such an app: a page built with plain Vite that
+draws recorded conversations with this package, `@librechat/client`, `standalone.css` and the
+shipped strings, and no LibreChat code. Its `host.tsx` names the two members of the parts host
+that page has something for, where an MCP App goes and how a paused run resumes, and takes the
+package's own for the rest. The mock browser lane draws each of its conversations in
+LibreChat's chat view and on that page and compares the two element by element
+(`outside-host.spec.ts`). What the package cannot draw the same way yet is listed there, each
+with the change that closes it.
+
+## Errors
+
+A failed reply draws as `ErrorMessage`: the box, the card for the failure's persisted text
+(`ErrorText`), and under it whatever the host offers a reader to do about it. Every error the
+server persists has a sentence of its own, so a host that supplies nothing still shows the right
+copy; what only the host knows comes from five optional members of `MessagePartsHost`:
+
+| Member                  | What it adds                                                                             | Without it                                                                     |
+| ----------------------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| `useErrorEnvironment`   | The chat's conversation, the transcript's agents, the endpoint configuration, compaction | The error names its row only; key ownership is unknown, so the copy is generic |
+| `useAgentBuilderAccess` | Whether the reader may open the agent builder                                            | An agent error never claims the reader can edit the agent                      |
+| `useBalanceDisplay`     | How balances are shown: credits, a currency, or a share                                  | Balances read in credits                                                       |
+| `renderSetKeyDialog`    | The dialog for the reader's own key, opened from a key error                             | A key error offers no button                                                   |
+| `renderErrorActions`    | What a reader can do about the failure, drawn in the box under its text                  | The error stands alone                                                         |
+
+## What the app supplies
+
+- **The renderers the package does not have.** A part asks the host providers in
+  `@librechat/chat/react` (`MessagePartsHostProvider`, `MessagesHostProvider`) to draw file
+  previews and audio; LibreChat's are still in its app. Markdown and images are the package's
+  unless the host names its own. A code highlighting theme comes from the app; KaTeX's
+  stylesheet is loaded by `useRehypeModules`. No member of either host is required: see
+  [The hosts](#the-hosts).
+- **The backend.** The transport speaks LibreChat's routes and payloads; the app supplies the
+  request functions and the session.
+- **The font files.** The client package's stylesheet names its fonts by package path
+  (`@librechat/client/fonts/*`) for the app's bundler to resolve.
+- **Peer dependencies.** React, `@librechat/client`, `librechat-data-provider` and the rest of the
+  `peerDependencies` in `package.json`.
+
+### The hosts
+
+The parts and the rows read what only an app knows from two hosts, `MessagePartsHost` and
+`MessagesHost`. An app supplies neither to draw a transcript: with no provider and nothing
+registered, both are the package's own, and `ContentParts` and `ContentRow` draw text, reasoning,
+tool calls and code calls as they are.
+
+An app names the members it has something for and takes the rest from the package:
+
+```tsx
+import {
+  createMessagesHost,
+  MessagesHostProvider,
+  createMessagePartsHost,
+  MessagePartsHostProvider,
+} from '@librechat/chat/react';
+
+const parts = createMessagePartsHost({
+  useUser: () => useSession().user,
+  renderFilePreview: (props) => <FilePreview {...props} />,
+});
+const messages = createMessagesHost({ useHour12: () => true });
+
+<MessagesHostProvider host={messages}>
+  <MessagePartsHostProvider host={parts}>{rows}</MessagePartsHostProvider>
+</MessagesHostProvider>;
+```
+
+Build a host once, outside render: it must stay the same object for the life of the tree it wraps,
+and its `use*` members are hooks the parts call on every render. `setDefaultMessagePartsHost` and
+`setDefaultMessagesHost` register one for trees with no provider.
+
+What the parts host is when a member is left out:
+
+| Member                                                                                | Left out                                                                                                             |
+| ------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `useMessage`                                                                          | The message the row put the part in, from `MessageContext`                                                           |
+| `useSmoothStreaming`                                                                  | Streamed text fades in, unless the reader asked for reduced motion                                                   |
+| `useFontSize`, `useChatDirection`, `useLaTeXParsing`                                  | `text-base`, `auto`, math on                                                                                         |
+| `useShowThinking`, `useAutoExpandTools`                                               | Reasoning and tool cards start collapsed                                                                             |
+| `useUserTextPreferences`                                                              | Prompts as light markdown, long ones collapsed, the turn labelled "You" rather than by name                          |
+| `useUser`, `useFileMap`, `useAgent`, `useLoadedSkill`                                 | No user, files, agents or skill library                                                                              |
+| `useShare`, `usePaneConversationId`                                                   | Not a share link; no panes                                                                                           |
+| `renderFilePreview`, `renderAgentIcon`, `renderAgentAvatar`                           | Draw nothing                                                                                                         |
+| `useToast`                                                                            | Nothing is shown; name `() => useToastContext().showToast` to use `@librechat/client`'s toasts                       |
+| `useSandboxStarting`, `usePtcTrace`, `useSteerEscalating`, `useLiveAppliedSteer`      | The package's own stores, which its stream handlers write                                                            |
+| `useToolArtifactClaim`                                                                | No card claims an artifact                                                                                           |
+| `useToolCallChrome`                                                                   | The shipped strings, no MCP catalog, no sign-in to bind; a link opens in a new tab and a failure goes to the console |
+| `renderMarkdown`, `renderImage`, `renderContentParts`, `renderCodeBlock` and the rest | Optional on the contract; each section above says what draws without it                                              |
+
+`ToolCallChrome.renderAttachments` is optional as well: without it a tool, subagent or background
+task card draws its files with the package's `AttachmentGroup`.
+
+## RELEASING
+
+A maintainer publishes the first version from their npm account. From the approved commit:
+
+```sh
+npm ci
+npm run build:data-provider
+npm run build:client-package
+cd packages/chat
+npm pack
+npm publish ./librechat-chat-0.1.0-next.5.tgz --access public --tag next
+```
+
+After the first publish, add a GitHub Actions trusted publisher in the npm package settings:
+repository `LibreChat-AI/LibreChat`, workflow `chat.yml`, environment `publish`. Subsequent
+prereleases publish through OIDC with npm provenance from `main`. Add the version section to
+[CHANGELOG.md](./CHANGELOG.md); the workflow generates release notes from that section.
+Use `next`, not `latest`, until the stable release.
+
+## External React host
+
+Install `@librechat/chat@next` and import `@librechat/chat/standalone.css` once. The tarball
+includes the UI primitives, protocol code, styles, and fonts. It needs no Tailwind or other
+LibreChat packages. React and React DOM are the only peers.
+
+```tsx
+import { createChatBackend } from '@librechat/chat';
+import { ChatRoot } from '@librechat/chat/host';
+import { Markdown } from '@librechat/chat/markdown';
+import '@librechat/chat/standalone.css';
+
+const backend = createChatBackend({ baseUrl, headers });
+
+<ChatRoot backend={backend}>
+  <Markdown content="**Assistant reply**" isLatestMessage={false} />
+</ChatRoot>;
+```
+
+`ChatRoot` scopes stores, translations, drag and drop, theme and portals to its `.librechat` root.
+
+To try a change before it reaches `next`, run `npm install --save-exact @librechat/chat@dev`. Each
+version bump merged to the `dev` branch is published there within minutes: `X.Y.Z-dev.N` is an
+early build of `X.Y.Z-next.N`, with the same changelog section and compatibility row. It passes
+the same packaging checks, but it can still break or change before `next`, which stays the tested
+prerelease line. Keep the version exact, because a range such as `^X.Y.Z-dev.N` also matches
+`next` releases.
+
+### Supported public API
+
+| Entry                            | Supported exports                                          |
+| -------------------------------- | ---------------------------------------------------------- |
+| `@librechat/chat`                | `createChatBackend`, `ChatBackend`, `ChatBackendOptions`   |
+| `@librechat/chat/host`           | `ChatRoot`, `ChatRootProps`, `ChatMode`, `ThemeDefinition` |
+| `@librechat/chat/markdown`       | `Markdown`, `MarkdownProps`                                |
+| `@librechat/chat/standalone.css` | Scoped styles and font declarations                        |
+
+Other exports are internal to LibreChat, even when importable. Within a `0.x` minor line, patch
+and `next` updates keep this API compatible. Make breaking changes on a minor bump and include a
+migration note in [CHANGELOG.md](./CHANGELOG.md). CI typechecks the same public API before and
+after installing the candidate over the previous published `next`, when one exists.
+
+### Compatibility
+
+| Chat           | LibreChat server                                                 | React / React DOM          | TypeScript                                         |
+| -------------- | ---------------------------------------------------------------- | -------------------------- | -------------------------------------------------- |
+| `0.1.0-next.5` | Servers implementing generation protocol v2 and the routes below | 18.3.x, verified on 18.3.1 | 6.0.x with `bundler` resolution, verified on 6.0.3 |
+| `0.1.0-next.4` | Servers implementing generation protocol v2 and the routes below | 18.3.x, verified on 18.3.1 | 6.0.x with `bundler` resolution, verified on 6.0.3 |
+| `0.1.0-next.3` | Servers implementing generation protocol v2 and the routes below | 18.3.x, verified on 18.3.1 | 6.0.x with `bundler` resolution, verified on 6.0.3 |
+| `0.1.0-next.2` | Servers implementing generation protocol v2 and the routes below | 18.3.x, verified on 18.3.1 | 6.0.x with `bundler` resolution, verified on 6.0.3 |
+| `0.1.0-next.1` | Servers implementing generation protocol v2 and the routes below | 18.3.x, verified on 18.3.1 | 6.0.x with `bundler` resolution, verified on 6.0.3 |
+| `0.1.0-next.0` | Servers implementing generation protocol v2 and the routes below | 18.3.x, verified on 18.3.1 | 6.0.x with `bundler` resolution, verified on 6.0.3 |
+
+Server compatibility is based on capabilities, not the server's version label. No other server
+release or protocol version has been certified. The fixture uses a mock server, not a live release.
+The adapter reads `/api/convos`, `/api/messages/:id`, `/api/agents`, and `/api/models`, and uses `/api/agents/chat`
+for generation start, SSE, status, resume, and abort. Message actions write through
+`PUT /api/messages/:conversationId/:messageId` and `PUT /api/messages/:conversationId/:messageId/feedback`. Pass the server URL, including any deployment
+path but not `/api`, and a `headers` callback that returns the current request headers. A server on
+another origin must allow these requests and headers from the host origin.
+
+### Request headers
+
+`headers` is called before every request and before every stream connection and reconnection; the
+package never caches what it returns. It may return the headers or a promise of them, so a host
+that signs requests with short-lived tokens can fetch a fresh one each time:
+
+```tsx
+/* Synchronous: the current headers. */
+const headers = () => ({ Authorization: `Bearer ${session.token}` });
+
+/* Asynchronous: awaited before each request and each stream (re)connection. */
+const headers = async () => ({ Authorization: `Bearer ${await session.freshToken()}` });
+
+<ChatPanel baseUrl={url} headers={headers} sessionKey={account} />;
+```
+
+A callback that throws or rejects fails that request with an error whose `code` is
+`ERR_HEADERS`, reported where any other failed request is, and a stream connection fails the
+same way instead of waiting. Aborting a request, or unmounting the panel, while the promise is
+pending sends nothing.
+
+### Deployment themes
+
+Set `interface.theme` in `librechat.yaml` to a bundled name such as `clickhouse`, or supply a
+versioned definition using semantic roles:
+
+```yaml
+interface:
+  theme:
+    version: 1
+    name: custom
+    modes:
+      light:
+        colors:
+          rgb-surface-primary: '243 247 250'
+```
+
+Omitted roles inherit the defaults. `ChatRoot` reads the deployment theme from the backend startup
+config and applies it inside `.librechat`. Bundled fonts ship with `standalone.css`. No host CSS is
+needed. A valid `ThemeDefinition` passed to `ChatRoot` overrides deployment data.
+
+### Host theme and mode
+
+`ChatPanel` and `ChatRoot` take the same two props:
+
+```tsx
+import { ChatPanel } from '@librechat/chat/host';
+import type { ThemeDefinition } from '@librechat/chat/host';
+
+const brand: ThemeDefinition = {
+  version: 1,
+  name: 'brand',
+  modes: {
+    light: {
+      colors: { 'rgb-surface-canvas': '241 247 242' },
+      appearance: { radiusLg: '0.125rem' },
+    },
+    dark: { colors: { 'rgb-surface-canvas': '12 26 17' } },
+  },
+};
+
+<div style={{ height: '100%' }}>
+  <ChatPanel baseUrl={url} headers={headers} sessionKey={account} theme={brand} mode="light" />
+</div>;
+```
+
+- `theme` is data: the color roles (`R G B` channel triplets) and appearance roles of the client
+  package's [theme registry](../client/src/theme/README.md), per mode. Roles it leaves out keep
+  LibreChat's values for that mode. An invalid definition is ignored whole.
+- `mode` is `'light'`, `'dark'` or `'system'` (the default, which follows the OS). A light host page
+  passes `'light'` so the chat stays light on a dark OS.
+- A `theme` prop wins over the deployment's `interface.theme`, which wins over LibreChat's stock
+  theme. Changing either prop restyles the chat in place.
+- The theme's properties and the `dark`/`light` class are set on the `.librechat` element only.
+  Nothing is written to `<html>` or to `localStorage`, so the host's own theme is untouched.
+
+`ChatPanel` fills the element it renders in: give that element a height, and the message column
+scrolls inside it.
+
+### `ChatPanel` props
+
+| Prop               | What it does                                                                           | Without it                          |
+| ------------------ | -------------------------------------------------------------------------------------- | ----------------------------------- |
+| `baseUrl`          | The server origin and any deployment path, without `/api`                              | Required                            |
+| `headers`          | The current request headers, or a promise of them, before every request                | Required                            |
+| `sessionKey`       | A non-secret account or tenant identity; change it on account switches                 | Required                            |
+| `extendPayload`    | Adds JSON fields to a send; chat-owned fields win                                      | The package's payload alone         |
+| `theme`, `mode`    | The host's colors and light or dark mode, as above                                     | The deployment theme, following OS  |
+| `slots`            | The host's own part bodies, such as `toolInfo`; keep the same object                   | The package's cards                 |
+| `enterToSend`      | Enter sends and Shift+Enter breaks the line                                            | On                                  |
+| `messageActions`   | Which actions each message offers: `true`, `false`, or one flag per action below       | Every action LibreChat's view shows |
+| `showScrollButton` | `false` removes the button that returns a reader who scrolled up to the newest message | On                                  |
+
+### Message actions
+
+Each row has LibreChat's message toolbar, with the same keyboard and screen-reader behavior:
+
+- `copy`: copies a prompt or a reply as text.
+- `edit`: edits a prompt in place. Save stores the new text; Update & rerun (Ctrl/Cmd+Enter) sends
+  it again under the same parent with the prompt's files, as a new branch; Escape cancels.
+- `regenerate`: asks the reply's agent for a new answer to the same prompt, as a new branch.
+- `continue`: offered on the last reply when it ended early, such as at the model's output limit.
+  It sends the reply's prompt again as a continuation, and the new answer is stored as a branch
+  beside the reply that was cut off.
+- `feedback`: thumbs up or down with a reason, unless the deployment sets `interface.feedback: false`.
+- `siblings`: steps between the branches that a rerun, a regeneration or a continuation made.
+
+```tsx
+/* Everything but editing; `messageActions={false}` draws read-only rows. */
+<ChatPanel baseUrl={url} headers={headers} sessionKey={account} messageActions={{ edit: false }} />
+```
+
+Not yet in the panel: read aloud, fork, delete, editing a reply, and removing a file from an edited
+prompt.
+
+### Full chat migration
+
+- **Session and requests:** wire the package's authenticated reads into a standalone session, and move the
+  app adapters for selection, history cache, files, attachments, approvals and follow-up actions behind the package's
+  authenticated backend and per-instance state.
+- **Composer:** compose the package's field, frame and actions with the app's `ChatForm` turn and
+  draft handling. Move the required providers, target readiness and keyboard behavior with it.
+- **History and agent picker:** extract the chat-owned parts of `ConversationsSection` and
+  `ModelSelectorContext`. Keep app navigation and account chrome outside the package.
+- **Tool and result display:** make the built-in message and content renderers own the app-backed
+  file previews, tool-result hydration, approvals and supported result cards. Use the same event
+  applier in both surfaces. The host does not register or run tools.
+
+The full embed will take only a backend URL, a request header hook, and theme mapping. Tool
+calls, results, and UI resources come from the backend and use the same package renderers as
+LibreChat. The low-level components above are not a substitute for that full surface.

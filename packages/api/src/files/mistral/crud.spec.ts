@@ -47,7 +47,6 @@ jest.mock('@librechat/data-schemas', () => ({
     warn: jest.fn(),
     debug: jest.fn(),
     error: jest.fn(),
-    debug: jest.fn(),
   },
 }));
 
@@ -85,6 +84,7 @@ import { logAxiosError } from '~/utils/axios';
 import { readFileAsBuffer } from '~/utils/files';
 import { loadServiceKey } from '~/utils/key';
 import { outboundTimeoutMessage } from '~/utils/timeouts';
+import type { OCRAuthParams, OCRAuthResult } from './auth';
 import {
   uploadDocumentToMistral,
   uploadAzureMistralOCR,
@@ -117,6 +117,21 @@ const mockAxios = jest.mocked(axios);
 const mockedLogAxiosError = jest.mocked(logAxiosError);
 
 const mockLoadAuthValues = jest.fn();
+const mockLoadOCRAuthValues = jest.fn(async (params: OCRAuthParams): Promise<OCRAuthResult> => {
+  const values = (await mockLoadAuthValues(params)) as Record<string, string | undefined>;
+  return {
+    values: Object.fromEntries(
+      Object.entries(values).map(([field, value]) => [
+        field,
+        { value, source: value != null && value !== process.env[field] ? 'user' : 'deployment' },
+      ]),
+    ),
+    trustedBaseURL:
+      process.env.OCR_BASEURL?.trim() && process.env.OCR_BASEURL !== 'user_provided'
+        ? process.env.OCR_BASEURL.trim()
+        : undefined,
+  };
+});
 const protectedFilters = {
   files: {
     pii: {
@@ -673,10 +688,12 @@ describe('MistralOCR Service', () => {
         mimetype: 'application/pdf',
       } as Express.Multer.File;
 
+      const controller = new AbortController();
       const result = await uploadMistralOCR({
+        signal: controller.signal,
         req,
         file,
-        loadAuthValues: mockLoadAuthValues,
+        loadOCRAuthValues: mockLoadOCRAuthValues,
       });
 
       expect((fs as jest.Mocked<typeof fs>).createReadStream).toHaveBeenCalledWith(
@@ -697,8 +714,13 @@ describe('MistralOCR Service', () => {
         text: expect.stringContaining('# PAGE 1'),
         images: ['base64image1', 'base64image2'],
       });
+      controller.abort();
+      expect(mockAxios.delete!.mock.calls[0][1]?.signal?.aborted).toBe(false);
       for (const call of [...mockAxios.post!.mock.calls, ...mockAxios.get!.mock.calls]) {
-        expect(call[call.length - 1]).toMatchObject({ timeout: 120_000 });
+        expect(call[call.length - 1]).toMatchObject({
+          timeout: 120_000,
+          signal: { aborted: true },
+        });
       }
     });
 
@@ -778,7 +800,7 @@ describe('MistralOCR Service', () => {
       const result = await uploadMistralOCR({
         req,
         file,
-        loadAuthValues: mockLoadAuthValues,
+        loadOCRAuthValues: mockLoadOCRAuthValues,
       });
 
       expect((fs as jest.Mocked<typeof fs>).createReadStream).toHaveBeenCalledWith(
@@ -878,7 +900,7 @@ describe('MistralOCR Service', () => {
       const result = await uploadMistralOCR({
         req,
         file,
-        loadAuthValues: mockLoadAuthValues,
+        loadOCRAuthValues: mockLoadOCRAuthValues,
       });
 
       expect((fs as jest.Mocked<typeof fs>).createReadStream).toHaveBeenCalledWith(
@@ -966,7 +988,7 @@ describe('MistralOCR Service', () => {
       await uploadMistralOCR({
         req,
         file,
-        loadAuthValues: mockLoadAuthValues,
+        loadOCRAuthValues: mockLoadOCRAuthValues,
       });
 
       expect((fs as jest.Mocked<typeof fs>).createReadStream).toHaveBeenCalledWith(
@@ -1018,7 +1040,7 @@ describe('MistralOCR Service', () => {
         uploadMistralOCR({
           req,
           file,
-          loadAuthValues: mockLoadAuthValues,
+          loadOCRAuthValues: mockLoadOCRAuthValues,
         }),
       ).rejects.toThrow('Error uploading document to Mistral OCR API');
       expect((fs as jest.Mocked<typeof fs>).createReadStream).toHaveBeenCalledWith(
@@ -1046,7 +1068,7 @@ describe('MistralOCR Service', () => {
 
       let thrownError: unknown;
       try {
-        await uploadMistralOCR({ req, file, loadAuthValues: mockLoadAuthValues });
+        await uploadMistralOCR({ req, file, loadOCRAuthValues: mockLoadOCRAuthValues });
       } catch (error) {
         thrownError = error;
       }
@@ -1133,7 +1155,7 @@ describe('MistralOCR Service', () => {
       const result = await uploadMistralOCR({
         req,
         file,
-        loadAuthValues: mockLoadAuthValues,
+        loadOCRAuthValues: mockLoadOCRAuthValues,
       });
 
       expect((fs as jest.Mocked<typeof fs>).createReadStream).toHaveBeenCalledWith(
@@ -1220,7 +1242,7 @@ describe('MistralOCR Service', () => {
       const result = await uploadMistralOCR({
         req,
         file,
-        loadAuthValues: mockLoadAuthValues,
+        loadOCRAuthValues: mockLoadOCRAuthValues,
       });
 
       expect((fs as jest.Mocked<typeof fs>).createReadStream).toHaveBeenCalledWith(
@@ -1323,7 +1345,7 @@ describe('MistralOCR Service', () => {
         mimetype: 'application/pdf',
       } as Express.Multer.File;
 
-      await uploadMistralOCR({ req, file, loadAuthValues: mockLoadAuthValues });
+      await uploadMistralOCR({ req, file, loadOCRAuthValues: mockLoadOCRAuthValues });
 
       // The corrupted ciphertext must never be sent as the credential.
       expect(mockAxios.post).not.toHaveBeenCalledWith(
@@ -1429,7 +1451,7 @@ describe('MistralOCR Service', () => {
       const result = await uploadMistralOCR({
         req,
         file,
-        loadAuthValues: mockLoadAuthValues,
+        loadOCRAuthValues: mockLoadOCRAuthValues,
       });
 
       expect((fs as jest.Mocked<typeof fs>).createReadStream).toHaveBeenCalledWith(
@@ -1510,7 +1532,7 @@ describe('MistralOCR Service', () => {
             originalname: 'document.pdf',
             mimetype: 'application/pdf',
           } as Express.Multer.File,
-          loadAuthValues: mockLoadAuthValues,
+          loadOCRAuthValues: mockLoadOCRAuthValues,
         });
 
       const sentAuthorizations = () =>
@@ -1519,12 +1541,143 @@ describe('MistralOCR Service', () => {
         );
 
       beforeEach(() => {
-        mockAxios.post!.mockClear();
-        mockAxios.get!.mockClear();
+        mockAxios.post!.mockReset();
+        mockAxios.get!.mockReset();
         mockLoadAuthValues.mockResolvedValue({
           OCR_API_KEY: 'deployment-ocr-key',
           OCR_BASEURL: 'https://ocr.deployment.example/v1',
         });
+      });
+
+      it.each(['mistral', 'azure'])(
+        'ignores a stored URL with a deployment key for %s OCR',
+        async (provider) => {
+          const previous = process.env.OCR_API_KEY;
+          process.env.OCR_API_KEY = 'deployment-ocr-key';
+          try {
+            mockOCRFlow();
+            if (provider === 'azure') {
+              (readFileAsBuffer as jest.Mock).mockResolvedValue({ content: Buffer.from('test') });
+              mockAxios.post!.mockReset();
+              mockAxios.post!.mockResolvedValueOnce({
+                data: { pages: [{ index: 0, markdown: 'ok', images: [] }] },
+              });
+            }
+            mockLoadAuthValues.mockResolvedValue({
+              OCR_API_KEY: 'deployment-ocr-key',
+              OCR_BASEURL: 'https://stored.example.test/v1',
+            });
+            const req = {
+              user: { id: 'user-bound' },
+              config: { ocr: { apiKey: '${OCR_API_KEY}', baseURL: '${OCR_BASEURL}' } },
+            } as unknown as ServerRequest;
+            const file = {
+              path: '/tmp/upload/file.pdf',
+              originalname: 'document.pdf',
+              mimetype: 'application/pdf',
+            } as Express.Multer.File;
+            const run = provider === 'azure' ? uploadAzureMistralOCR : uploadMistralOCR;
+            await run({ req, file, loadOCRAuthValues: mockLoadOCRAuthValues });
+            expect(mockAxios.post!.mock.calls[0][0]).toBe(
+              `https://api.mistral.ai/v1/${provider === 'azure' ? 'ocr' : 'files'}`,
+            );
+            expect(sentAuthorizations()[0]).toBe('Bearer deployment-ocr-key');
+          } finally {
+            if (previous == null) delete process.env.OCR_API_KEY;
+            else process.env.OCR_API_KEY = previous;
+          }
+        },
+      );
+
+      it.each(['mistral', 'azure'])(
+        'uses the default destination for %s OCR with a sentinel operator URL',
+        async (provider) => {
+          const previous = process.env.OCR_BASEURL;
+          const previousKey = process.env.OCR_API_KEY;
+          process.env.OCR_BASEURL = 'user_provided';
+          process.env.OCR_API_KEY = 'deployment-ocr-key';
+          try {
+            mockOCRFlow();
+            if (provider === 'azure') {
+              (readFileAsBuffer as jest.Mock).mockResolvedValue({ content: Buffer.from('test') });
+              mockAxios.post!.mockReset();
+              mockAxios.post!.mockResolvedValueOnce({
+                data: { pages: [{ index: 0, markdown: 'ok', images: [] }] },
+              });
+            }
+            mockLoadAuthValues.mockResolvedValue({
+              OCR_API_KEY: 'deployment-ocr-key',
+              OCR_BASEURL: 'https://stored.example.test/v1',
+            });
+            const req = {
+              user: { id: 'user-bound' },
+              config: { ocr: { apiKey: '${OCR_API_KEY}', baseURL: '${OCR_BASEURL}' } },
+            } as unknown as ServerRequest;
+            const file = {
+              path: '/tmp/upload/file.pdf',
+              originalname: 'document.pdf',
+              mimetype: 'application/pdf',
+            } as Express.Multer.File;
+            const run = provider === 'azure' ? uploadAzureMistralOCR : uploadMistralOCR;
+            await run({ req, file, loadOCRAuthValues: mockLoadOCRAuthValues });
+            expect(mockAxios.post!.mock.calls[0][0]).toBe(
+              `https://api.mistral.ai/v1/${provider === 'azure' ? 'ocr' : 'files'}`,
+            );
+            expect(sentAuthorizations()[0]).toBe('Bearer deployment-ocr-key');
+          } finally {
+            if (previous == null) delete process.env.OCR_BASEURL;
+            else process.env.OCR_BASEURL = previous;
+            if (previousKey == null) delete process.env.OCR_API_KEY;
+            else process.env.OCR_API_KEY = previousKey;
+          }
+        },
+      );
+
+      it.each(['mistral', 'azure'])(
+        'keeps a deployment key from another source away from a stored URL for %s OCR',
+        async (provider) => {
+          mockOCRFlow();
+          if (provider === 'azure') {
+            (readFileAsBuffer as jest.Mock).mockResolvedValue({ content: Buffer.from('test') });
+            mockAxios.post!.mockReset();
+            mockAxios.post!.mockResolvedValueOnce({
+              data: { pages: [{ index: 0, markdown: 'ok', images: [] }] },
+            });
+          }
+          mockLoadOCRAuthValues.mockResolvedValueOnce({
+            values: {
+              OCR_API_KEY: { value: 'deployment-key', source: 'deployment' },
+              OCR_BASEURL: { value: 'https://stored.example.test/v1', source: 'user' },
+            },
+            trustedBaseURL: 'https://trusted.example.test/v1',
+          });
+          const req = {
+            user: { id: 'user-bound' },
+            config: { ocr: { apiKey: '${OCR_API_KEY}', baseURL: '${OCR_BASEURL}' } },
+          } as unknown as ServerRequest;
+          const file = {
+            path: '/tmp/upload/file.pdf',
+            originalname: 'document.pdf',
+            mimetype: 'application/pdf',
+          } as Express.Multer.File;
+          const run = provider === 'azure' ? uploadAzureMistralOCR : uploadMistralOCR;
+          await run({ req, file, loadOCRAuthValues: mockLoadOCRAuthValues });
+          expect(mockAxios.post!.mock.calls[0][0]).toBe(
+            `https://trusted.example.test/v1/${provider === 'azure' ? 'ocr' : 'files'}`,
+          );
+          expect(sentAuthorizations()[0]).toBe('Bearer deployment-key');
+        },
+      );
+
+      it('keeps a stored URL with a stored key', async () => {
+        mockOCRFlow();
+        mockLoadAuthValues.mockResolvedValue({
+          OCR_API_KEY: 'stored-key',
+          OCR_BASEURL: 'https://stored.example.test/v1',
+        });
+        await upload({ apiKey: '${OCR_API_KEY}', baseURL: '${OCR_BASEURL}' });
+        expect(mockAxios.post!.mock.calls[0][0]).toBe('https://stored.example.test/v1/files');
+        expect(sentAuthorizations()[0]).toBe('Bearer stored-key');
       });
 
       it('never fills an empty key from OCR_API_KEY for a configured base URL', async () => {
@@ -1549,20 +1702,47 @@ describe('MistralOCR Service', () => {
         expect(sentAuthorizations()[0]).toBe('Bearer deployment-ocr-key');
       });
 
-      it('never fills an empty key from OCR_API_KEY for a base URL in another variable', async () => {
+      it('keeps a stored nondefault URL when the API key is blank', async () => {
         mockOCRFlow();
-        mockLoadAuthValues.mockResolvedValue({
-          OCR_API_KEY: 'deployment-ocr-key',
-          OPENAI_REVERSE_PROXY: 'https://proxy.elsewhere.example/v1',
+        const url = 'https://stored.example.test/v1';
+        mockLoadOCRAuthValues.mockResolvedValueOnce({
+          values: { CUSTOM_OCR_URL: { value: url, source: 'user' } },
+          trustedBaseURL: 'https://trusted.example.test/v1',
         });
 
-        await upload({ apiKey: '', baseURL: '${OPENAI_REVERSE_PROXY}' });
+        await upload({ apiKey: '', baseURL: '${CUSTOM_OCR_URL}' });
 
-        expect(mockLoadAuthValues).toHaveBeenCalledWith(
-          expect.objectContaining({ authFields: ['OPENAI_REVERSE_PROXY'] }),
+        expect(mockLoadOCRAuthValues).toHaveBeenCalledWith(
+          expect.objectContaining({ authFields: ['CUSTOM_OCR_URL'] }),
         );
-        expect(mockAxios.post!.mock.calls[0][0]).toBe('https://proxy.elsewhere.example/v1/files');
-        expect(sentAuthorizations().join(' ')).not.toContain('deployment-ocr-key');
+        expect(mockAxios.post!.mock.calls.map(([target]) => target)).toEqual([
+          `${url}/files`,
+          `${url}/ocr`,
+        ]);
+        expect(sentAuthorizations()).toEqual(['Bearer ', 'Bearer ']);
+      });
+
+      it('uses the trusted URL when a stored nondefault URL is paired with a deployment key', async () => {
+        mockOCRFlow();
+        const url = 'https://trusted.example.test/v1';
+        mockLoadOCRAuthValues.mockResolvedValueOnce({
+          values: {
+            CUSTOM_OCR_URL: { value: 'https://stored.example.test/v1', source: 'user' },
+            CUSTOM_OCR_KEY: { value: 'deployment-ocr-key', source: 'deployment' },
+          },
+          trustedBaseURL: url,
+        });
+
+        await upload({ apiKey: '${CUSTOM_OCR_KEY}', baseURL: '${CUSTOM_OCR_URL}' });
+
+        expect(mockAxios.post!.mock.calls.map(([target]) => target)).toEqual([
+          `${url}/files`,
+          `${url}/ocr`,
+        ]);
+        expect(sentAuthorizations()).toEqual([
+          'Bearer deployment-ocr-key',
+          'Bearer deployment-ocr-key',
+        ]);
       });
 
       it('fills an empty key from OCR_API_KEY with the default base URL variable', async () => {
@@ -1693,7 +1873,7 @@ describe('MistralOCR Service', () => {
         await uploadMistralOCR({
           req,
           file,
-          loadAuthValues: mockLoadAuthValues,
+          loadOCRAuthValues: mockLoadOCRAuthValues,
         });
 
         // Check that loadAuthValues was called only with the env var field
@@ -1775,7 +1955,7 @@ describe('MistralOCR Service', () => {
         await uploadMistralOCR({
           req,
           file,
-          loadAuthValues: mockLoadAuthValues,
+          loadOCRAuthValues: mockLoadOCRAuthValues,
         });
 
         // Check that loadAuthValues was called only with the env var field
@@ -1897,7 +2077,7 @@ describe('MistralOCR Service', () => {
         await uploadMistralOCR({
           req,
           file,
-          loadAuthValues: mockLoadAuthValues,
+          loadOCRAuthValues: mockLoadOCRAuthValues,
         });
 
         // Verify delete was called with correct parameters
@@ -1965,7 +2145,7 @@ describe('MistralOCR Service', () => {
           uploadMistralOCR({
             req,
             file,
-            loadAuthValues: mockLoadAuthValues,
+            loadOCRAuthValues: mockLoadOCRAuthValues,
           }),
         ).rejects.toThrow('Error uploading document to Mistral OCR API');
 
@@ -2051,7 +2231,7 @@ describe('MistralOCR Service', () => {
         const result = await uploadMistralOCR({
           req,
           file,
-          loadAuthValues: mockLoadAuthValues,
+          loadOCRAuthValues: mockLoadOCRAuthValues,
         });
 
         expect(result).toEqual({
@@ -2109,7 +2289,7 @@ describe('MistralOCR Service', () => {
           uploadMistralOCR({
             req,
             file,
-            loadAuthValues: mockLoadAuthValues,
+            loadOCRAuthValues: mockLoadOCRAuthValues,
           }),
         ).rejects.toThrow('Error uploading document to Mistral OCR API');
 
@@ -2457,7 +2637,7 @@ describe('MistralOCR Service', () => {
         await uploadAzureMistralOCR({
           req,
           file,
-          loadAuthValues: mockLoadAuthValues,
+          loadOCRAuthValues: mockLoadOCRAuthValues,
         });
 
         expect(mockAxios.post).toHaveBeenCalledWith(
@@ -2550,17 +2730,23 @@ describe('MistralOCR Service', () => {
         mimetype: 'application/pdf',
       } as Express.Multer.File;
 
+      const controller = new AbortController();
       let thrownError: unknown;
       try {
         await uploadGoogleVertexMistralOCR({
+          signal: controller.signal,
           req,
           file,
-          loadAuthValues: mockLoadAuthValues,
+          loadOCRAuthValues: mockLoadOCRAuthValues,
         });
       } catch (error) {
         thrownError = error;
       }
 
+      controller.abort();
+      for (const call of mockAxios.post!.mock.calls) {
+        expect(call[2]?.signal?.aborted).toBe(true);
+      }
       expect(thrownError).toBeInstanceOf(Error);
       expect((thrownError as Error).message).toBe(
         'Error uploading document to Google Vertex AI Mistral OCR:',
@@ -2643,12 +2829,16 @@ describe('MistralOCR Service', () => {
         mimetype: 'application/pdf',
       } as Express.Multer.File;
 
+      const controller = new AbortController();
       const result = await uploadAzureMistralOCR({
+        signal: controller.signal,
         req,
         file,
-        loadAuthValues: mockLoadAuthValues,
+        loadOCRAuthValues: mockLoadOCRAuthValues,
       });
 
+      controller.abort();
+      expect(mockAxios.post!.mock.calls[0][2]?.signal?.aborted).toBe(true);
       expect(readFileAsBuffer).toHaveBeenCalledWith('/tmp/upload/azure-file.pdf', {
         fileSize: undefined,
       });
@@ -2694,7 +2884,7 @@ describe('MistralOCR Service', () => {
 
       let thrownError: unknown;
       try {
-        await uploadAzureMistralOCR({ req, file, loadAuthValues: mockLoadAuthValues });
+        await uploadAzureMistralOCR({ req, file, loadOCRAuthValues: mockLoadOCRAuthValues });
       } catch (error) {
         thrownError = error;
       }
@@ -2760,7 +2950,7 @@ describe('MistralOCR Service', () => {
         await uploadAzureMistralOCR({
           req,
           file,
-          loadAuthValues: mockLoadAuthValues,
+          loadOCRAuthValues: mockLoadOCRAuthValues,
         });
 
         // Check that loadAuthValues was called only with the env var field
@@ -2822,7 +3012,7 @@ describe('MistralOCR Service', () => {
         await uploadAzureMistralOCR({
           req,
           file,
-          loadAuthValues: mockLoadAuthValues,
+          loadOCRAuthValues: mockLoadOCRAuthValues,
         });
 
         // Check that loadAuthValues was called only with the env var field

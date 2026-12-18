@@ -1,9 +1,11 @@
 const client = require('openid-client');
 const {
   isEnabled,
+  createGraphClientOptions,
   createDirectoryTokenRunner,
   runDirectoryOperation,
   getTokenCacheTtlMs,
+  getOpenIdProxyDispatcher,
   DEFAULT_OAUTH_TOKEN_TTL_SECONDS,
 } = require('@librechat/api');
 const { logger } = require('@librechat/data-schemas');
@@ -11,7 +13,6 @@ const { CacheKeys } = require('librechat-data-provider');
 const { Client } = require('@microsoft/microsoft-graph-client');
 const { getOpenIdConfig } = require('~/strategies/openidStrategy');
 const getLogStores = require('~/cache/getLogStores');
-const { ProxyAgent } = require('undici');
 const runDirectoryTokenExchange = createDirectoryTokenRunner(client.customFetch);
 
 /**
@@ -51,20 +52,7 @@ const createGraphClient = async (accessToken, sub, signal) => {
       signal,
     );
 
-    const fetchOptions = {};
-    // Add proxy support if configured
-    if (process.env.PROXY) {
-      fetchOptions.dispatcher = new ProxyAgent(process.env.PROXY);
-    }
-
-    const graphClient = Client.init({
-      authProvider: (done) => {
-        done(null, exchangedToken);
-      },
-      fetchOptions,
-    });
-
-    return graphClient;
+    return Client.init(createGraphClientOptions(exchangedToken, getOpenIdProxyDispatcher()));
   } catch (error) {
     logger.error('[createGraphClient] Error creating Graph client:', error);
     throw error;

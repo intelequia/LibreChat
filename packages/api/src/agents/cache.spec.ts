@@ -18,12 +18,13 @@ async function getSDKUsage(
   write: number,
   twelveHour: number,
   read = 0,
+  name = model,
 ) {
   const response = {
     id: 'resp_cache',
     object: 'response',
     status: 'completed',
-    model,
+    model: name,
     output: [],
     usage: {
       input_tokens: input,
@@ -57,7 +58,7 @@ async function getSDKUsage(
   const llm = initializeModel({
     provider: Providers.OPENAI,
     clientOptions: {
-      model,
+      model: name,
       apiKey: 'test-key',
       streaming,
       useResponsesApi: true,
@@ -93,7 +94,7 @@ async function getSDKUsage(
     cache_creation_12h: twelveHour,
   });
   expect(usage.input_token_details?.cache_creation_12h).toBe(twelveHour);
-  return { ...usage, model, provider: Providers.OPENAI };
+  return { ...usage, model: name, provider: Providers.OPENAI };
 }
 
 describe.each([false, true])('SDK cache accounting (streaming=%s)', (streaming) => {
@@ -101,7 +102,7 @@ describe.each([false, true])('SDK cache accounting (streaming=%s)', (streaming) 
     { input: 10000, write: 10000, twelveHour: 10000, read: 0, debit: 500000 },
     { input: 12000, write: 7000, twelveHour: 4000, read: 4000, debit: 303000 },
     { input: 272000, write: 7000, twelveHour: 4000, read: 4000, debit: 5503000 },
-    { input: 272001, write: 7000, twelveHour: 4000, read: 4000, debit: 10736040 },
+    { input: 272001, write: 7000, twelveHour: 4000, read: 4000, debit: 11006040 },
     { input: 10000, write: 10000, twelveHour: 0, read: 0, debit: 250000 },
   ])(
     'bills SDK-reported 12-hour writes once: %j',
@@ -136,6 +137,7 @@ describe.each([false, true])('SDK cache accounting (streaming=%s)', (streaming) 
       expect(insertMany).toHaveBeenCalledTimes(1);
       expect(insertMany).toHaveBeenCalledWith([
         expect.objectContaining({ rawAmount: -input, writeTokens: -write, tokenValue: -debit }),
+        expect.objectContaining({ tokenType: 'completion', rawAmount: 0 }),
       ]);
       expect(updateBalance).toHaveBeenCalledTimes(1);
       expect(updateBalance).toHaveBeenCalledWith(
@@ -145,11 +147,39 @@ describe.each([false, true])('SDK cache accounting (streaming=%s)', (streaming) 
       if (input > 272000) {
         expect(
           pricing.getCacheMultiplier({ model, cacheType: 'write12h', inputTokenCount: input }),
-        ).toBeNull();
-        expect(insertMany.mock.calls[0][0][0].rateDetail.write12h).toBe(40);
+        ).toBe(100);
+        expect(insertMany.mock.calls[0][0][0].rateDetail.write12h).toBe(100);
       }
     },
   );
+});
+
+/** https://developers.openai.com/api/docs/pricing */
+it.each([
+  { input: 10000, write: 10000, twelveHour: 0, read: 0, usd: 0.1 },
+  { input: 10000, write: 10000, twelveHour: 10000, read: 0, usd: 0.2 },
+  { input: 12000, write: 7000, twelveHour: 4000, read: 4000, usd: 0.1196 },
+  { input: 272001, write: 7000, twelveHour: 4000, read: 4000, usd: 4.399216 },
+])('bills Astra writes at the rate for their lifetime: %j', async (row) => {
+  for (const name of ['gpt-6.3-astra', 'gpt-6.2-astra']) {
+    const usage = await getSDKUsage(false, row.input, row.write, row.twelveHour, row.read, name);
+    expect(computeUsageCostUSD(usage, pricing)).toBeCloseTo(row.usd, 10);
+  }
+});
+
+/** https://developers.openai.com/api/docs/pricing */
+it.each([
+  ['gpt-5.6', 0.0625, 0.125],
+  ['gpt-5.6-terra', 0.025, 0.05],
+  ['gpt-6-astra', 0.125, 0.25],
+  ['gpt-6.1-sol', 0.025, 0.05],
+  ['gpt-6.1-terra', 0.0125, 0.025],
+])('bills 10K reported %s writes at $%f for 30 minutes and $%f for 12 hours', async (...row) => {
+  const [name, short, long] = row;
+  const halfHour = await getSDKUsage(false, 10000, 10000, 0, 0, name);
+  const halfDay = await getSDKUsage(false, 10000, 10000, 10000, 0, name);
+  expect(computeUsageCostUSD(halfHour, pricing)).toBeCloseTo(short, 10);
+  expect(computeUsageCostUSD(halfDay, pricing)).toBeCloseTo(long, 10);
 });
 
 it.each([-1, 0, 20000])('bounds the 12-hour subset to aggregate writes: %i', (twelveHour) => {
@@ -202,4 +232,63 @@ it('preserves SDK-normalized twelve-hour usage without raw response metadata', (
   };
   expect(getModelEndUsage({ usage_metadata })).toBe(usage_metadata);
   expect(computeUsageCostUSD(usage_metadata, pricing)).toBe(0.5);
+});
+
+it('bills the cache writes of a streamed Chat Completions response', async () => {
+  const chunk = { id: 'chatcmpl_cache', object: 'chat.completion.chunk', created: 1, model };
+  const events = [
+    { ...chunk, choices: [{ index: 0, delta: { role: 'assistant', content: 'ok' } }] },
+    { ...chunk, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
+    {
+      ...chunk,
+      choices: [],
+      usage: {
+        prompt_tokens: 1000,
+        completion_tokens: 50,
+        total_tokens: 1050,
+        prompt_tokens_details: { cached_tokens: 600, cache_write_tokens: 300 },
+      },
+    },
+  ];
+  const fetch: NonNullable<NonNullable<OpenAIConfiguration>['fetch']> = async () =>
+    new Response(
+      [...events.map((event) => JSON.stringify(event)), '[DONE]']
+        .map((data) => `data: ${data}\n\n`)
+        .join(''),
+      { headers: { 'Content-Type': 'text/event-stream' } },
+    );
+  const llm = initializeModel({
+    provider: Providers.OPENAI,
+    clientOptions: { model, apiKey: 'test-key', streaming: true, configuration: { fetch } },
+  });
+
+  const usage = getModelEndUsage(await llm.invoke('Verify the patch.'));
+  expect(usage?.input_token_details).toMatchObject({ cache_read: 600, cache_creation: 300 });
+
+  const insertMany = jest.fn().mockResolvedValue(undefined);
+  await recordCollectedUsage(
+    {
+      spendTokens: jest.fn(),
+      spendStructuredTokens: jest.fn(),
+      pricing,
+      bulkWriteOps: { insertMany, updateBalance: jest.fn().mockResolvedValue(undefined) },
+    },
+    {
+      user: 'cache-user',
+      conversationId: 'cache-conversation',
+      model,
+      balance: { enabled: true },
+      collectedUsage: [{ ...usage, model, provider: Providers.OPENAI }],
+    },
+  );
+  expect(insertMany).toHaveBeenCalledWith(
+    expect.arrayContaining([
+      expect.objectContaining({
+        tokenType: 'prompt',
+        rawAmount: -1000,
+        readTokens: -600,
+        writeTokens: -300,
+      }),
+    ]),
+  );
 });

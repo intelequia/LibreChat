@@ -4,6 +4,8 @@ const {
   checkAccess,
   createGitHubCompareTool,
   getProxyDispatcher,
+  deduplicateToolsByName,
+  filterSelectedToolkitTools,
   toolkitParent,
   toolRolePermissions,
   checkToolRolePermission,
@@ -18,6 +20,8 @@ const {
   findShadowedServerNames,
   isNormalizationSensitiveName,
   buildInlineMemoryTool,
+  toUpdatableAgent,
+  createAgentBuilderToolResolver,
   getCodeApiAuthHeaders,
   buildImageToolContext,
   applyMCPRequestAuthorization,
@@ -28,6 +32,7 @@ const {
   ASK_USER_QUESTION_TOOL_NAME,
   resolveWebSearchSSRFAgents,
   buildWebSearchDynamicContext,
+  getPromptTime,
   codeExecutionAuthHeaders,
   getCodeFileLocation,
   withRequestCodeInputs,
@@ -76,9 +81,41 @@ const { applyReranking } = require('./reranker');
 const { findUser } = require('~/models');
 
 const { BingSearch, MicrosoftGraph, Sharepoint, AzureAIFunctions } = require('~/utils');
-const { getMCPServerTools, checkCapability } = require('~/server/services/Config');
+const {
+  checkCapability,
+  getMCPServerTools,
+  getEndpointsConfig,
+} = require('~/server/services/Config');
 const { getMCPServersRegistry } = require('~/config');
-const { getRoleByName, setMemory, deleteMemory, getFormattedMemories } = require('~/models');
+const {
+  getAgent,
+  setMemory,
+  deleteMemory,
+  getRoleByName,
+  getFormattedMemories,
+  getListAgentsByAccess,
+} = require('~/models');
+const { checkPermission, findAccessibleResources } = require('~/server/services/PermissionService');
+const { hasCapability } = require('~/server/middleware/roles/capabilities');
+const { getEndpointModelsConfig } = require('~/server/controllers/ModelController');
+const agentsController = require('~/server/controllers/agents/v1');
+
+const resolveAgentBuilderTool = createAgentBuilderToolResolver({
+  getAgent: (filter) => getAgent(filter).then(toUpdatableAgent),
+  hasCapability,
+  checkPermission,
+  findAccessibleResources,
+  getListAgentsByAccess,
+  getRoleByName,
+  checkCapability,
+  getEndpointsConfig,
+  getEndpointModels: (req, endpoint) => getEndpointModelsConfig(req, endpoint),
+  createAgent: (req, input) => agentsController.createAgentForRequest(req, input),
+  updateAgent: (req, authorized, input) =>
+    agentsController.updateAgentForRequest(req, authorized, input),
+  getToolFilterDeps: (req) =>
+    agentsController.getAgentToolFilterDeps(req, createMCPPermissionContext(req)),
+});
 
 /** @typedef {typeof import('@librechat/agents/langchain/tools').Tool} ToolConstructor */
 /** @typedef {import('@librechat/agents/langchain/tools').Tool} Tool */
@@ -190,14 +227,17 @@ const loadTools = async ({
       if (toolContext) {
         dynamicToolContextMap.image_edit_oai = toolContext;
       }
-      return createOpenAIImageTools({
-        ...authValues,
-        isAgent: !!agent,
-        req: options.req,
-        imageOutputType,
-        fileStrategy,
-        imageFiles,
-      });
+      return filterSelectedToolkitTools(
+        await createOpenAIImageTools({
+          ...authValues,
+          isAgent: !!agent,
+          req: options.req,
+          imageOutputType,
+          fileStrategy,
+          imageFiles,
+        }),
+        tools,
+      );
     },
     gemini_image_gen: async (_toolContextMap, dynamicToolContextMap) => {
       const authFields = getAuthFields('gemini_image_gen');
@@ -309,12 +349,6 @@ const loadTools = async ({
   const shadowedServers = findShadowedServerNames(collisionAudit.names);
 
   for (const tool of tools) {
-    /** `loadTools` is the shared boundary for every runtime that equips these
-     *  tools — agents, and the Assistants required-action flow via
-     *  `processRequiredActions`, which never passes through the agent capability
-     *  filter. Gate here so a denied role cannot reach the sandbox or the search
-     *  index down any of them. The check is request-cached, so the agent path
-     *  that already resolved this grant pays nothing for the second look. */
     const rolePermission = toolRolePermissions[tool];
     if (rolePermission != null && options.req?.user != null) {
       const allowed = await checkToolRolePermission({
@@ -327,6 +361,17 @@ const loadTools = async ({
       if (!allowed) {
         continue;
       }
+    }
+
+    const agentBuilderTool = resolveAgentBuilderTool({
+      tool,
+      req: options.req,
+      agentId: agent?.id,
+      toolRegistry: options.toolRegistry,
+    });
+    if (agentBuilderTool) {
+      requestedTools[tool] = agentBuilderTool;
+      continue;
     }
 
     if (tool === Tools.execute_code) {
@@ -436,7 +481,9 @@ const loadTools = async ({
       );
       requestedTools[tool] = async () => {
         toolContextMap[tool] = buildWebSearchContext();
-        dynamicToolContextMap[tool] = buildWebSearchDynamicContext(options.req?.turnStartedAt);
+        dynamicToolContextMap[tool] = buildWebSearchDynamicContext(
+          getPromptTime(options.req?.config, options.req),
+        );
         return createSearchTool({
           ...result.authResult,
           httpAgent,
@@ -605,7 +652,9 @@ const loadTools = async ({
     }
   }
 
-  const loadedTools = (await Promise.all(toolPromises)).flatMap((plugin) => plugin || []);
+  const loadedTools = deduplicateToolsByName(
+    (await Promise.all(toolPromises)).flatMap((plugin) => plugin || []),
+  );
   const safeUser = createSafeUser(options.req?.user);
   const admittedAppConfig = options.req?.config;
   const admittedMCPAppsPolicy = resolveMCPAppsPolicy(
@@ -656,6 +705,8 @@ const loadTools = async ({
       userId: user,
       requestedTools: requestedMCPTools,
       availableTools: options.mcpAvailableTools,
+      fileConfig: options.req?.config?.fileConfig,
+      endpoint: agent?.endpoint,
       createTools: (params) => createMCPTools(addRequestAuthorizationContext(params)),
       createTool: (params) => createMCPTool(addRequestAuthorizationContext(params)),
       getAvailableTools: (userId, serverName, config) =>

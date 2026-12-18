@@ -137,7 +137,7 @@ export function createSlackWorkspaceStorage(
     return generations.findOneAndUpdate(
       { partition: tenantId || '_', appId, tenantId: tenantId ?? null },
       { $setOnInsert: { tenantId, revision: nanoid(), writes: 0 } },
-      { upsert: true, new: true, session },
+      { upsert: true, returnDocument: 'after', session },
     );
   }
 
@@ -318,7 +318,7 @@ export function createSlackWorkspaceStorage(
         const sequence = await generations.findOneAndUpdate(
           { partition: tenantId || '_', appId: input.appId, revision: epoch.revision },
           { $inc: { writes: 1 } },
-          { new: true, session },
+          { returnDocument: 'after', session },
         );
         if (!sequence) throw new Error('Slack installation generation changed');
         const record = {
@@ -351,7 +351,7 @@ export function createSlackWorkspaceStorage(
             callbackId: { $exists: false },
           },
           { $set: { callbackId } },
-          { new: true },
+          { returnDocument: 'after' },
         )
         .select('+stateHash')
         .lean();

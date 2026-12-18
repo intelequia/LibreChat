@@ -81,6 +81,7 @@ export function createAgentChannelMethods(
     workspace?: SlackWorkspaceRecord | null,
   ): AgentChannelRecord {
     if (
+      record.type !== 'slack' ||
       !workspace ||
       record.credentialMode !== 'per_user' ||
       (workspace.tenantId || undefined) !== (record.tenantId || undefined)
@@ -308,7 +309,7 @@ export function createAgentChannelMethods(
               ...(expectedRevision !== undefined ? { revision: expectedRevision } : {}),
             },
             { $set: update },
-            { new: true, session, runValidators: true },
+            { returnDocument: 'after', session, runValidators: true },
           )
           .select(secrets)
           .lean();

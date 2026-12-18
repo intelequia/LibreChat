@@ -343,7 +343,7 @@ export function createChannelFeedbackStorage(
                 $or: [{ leaseUntilMs: { $exists: false } }, { leaseUntilMs: { $lte: now } }],
               },
               { $set: { leaseId, leaseUntilMs } },
-              { new: true, session: active },
+              { returnDocument: 'after', session: active },
             )
             .lean();
         });
