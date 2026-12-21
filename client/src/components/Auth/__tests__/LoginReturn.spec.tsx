@@ -84,6 +84,24 @@ it('persists the same setup destination before automatic OIDC navigation', async
   expect(sessionStorage.getItem(SESSION_KEY)).toBe(destination);
 });
 
+it('redirects with published policies when the OpenID confirmation modal is disabled', () => {
+  mockConfig = {
+    ...mockConfig,
+    openidLoginEnabled: true,
+    openidAutoRedirect: true,
+    openidAutoRedirectConfirmationModal: false,
+    interface: policy,
+  };
+  render(
+    <MemoryRouter initialEntries={[entry]}>
+      <Login />
+    </MemoryRouter>,
+  );
+  expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  expect(window.location.pathname).toBe('/librechat/oauth/openid');
+  expect(sessionStorage.getItem(SESSION_KEY)).toBe(destination);
+});
+
 it('keeps an explicit redirect opt-out on the login page with policies configured', () => {
   mockConfig = {
     ...mockConfig,

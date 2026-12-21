@@ -99,6 +99,7 @@ afterEach(() => {
   delete process.env.OPENID_CLIENT_SECRET;
   delete process.env.OPENID_ISSUER;
   delete process.env.OPENID_SESSION_SECRET;
+  delete process.env.OPENID_AUTOREDIRECT_CONFIRMATION_MODAL;
   delete process.env.OPENID_LOGIN_MODE;
   delete process.env.OPENID_USE_END_SESSION_ENDPOINT;
   delete process.env.GITHUB_CLIENT_ID;
@@ -130,6 +131,22 @@ afterEach(() => {
 });
 
 describe('GET /api/config', () => {
+  it.each([
+    [undefined, true],
+    ['true', true],
+    ['false', false],
+  ])('publishes the OpenID confirmation modal setting for %p', async (value, enabled) => {
+    if (value === undefined) {
+      delete process.env.OPENID_AUTOREDIRECT_CONFIRMATION_MODAL;
+    } else {
+      process.env.OPENID_AUTOREDIRECT_CONFIRMATION_MODAL = value;
+    }
+    mockGetAppConfig.mockResolvedValue(baseAppConfig);
+
+    const response = await request(createApp(null)).get('/api/config').expect(200);
+    expect(response.body.openidAutoRedirectConfirmationModal).toBe(enabled);
+  });
+
   it.each([null, mockUser])('exposes popup mode with YAML precedence for user %p', async (user) => {
     process.env.OPENID_LOGIN_MODE = 'redirect';
     process.env.OPENID_USE_END_SESSION_ENDPOINT = 'true';

@@ -107,8 +107,12 @@ function Login() {
   const shouldAutoRedirect = shouldPromptOpenID && startupConfig?.openidLoginMode !== 'popup';
 
   const terms = startupConfig?.interface?.termsOfService;
+  // Intelequia
   const requiresConsent =
-    shouldAutoRedirect && (terms?.modalAcceptance === true || hasPublishedPolicies(startupConfig));
+    shouldAutoRedirect &&
+    startupConfig?.openidAutoRedirectConfirmationModal !== false &&
+    (terms?.modalAcceptance === true || hasPublishedPolicies(startupConfig));
+  // Intelequia
 
   useEffect(() => {
     if (shouldAutoRedirect && !requiresConsent) {
