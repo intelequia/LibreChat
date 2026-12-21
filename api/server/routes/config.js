@@ -166,6 +166,10 @@ function buildPreLoginPayload() {
     openidImageUrl: process.env.OPENID_IMAGE_URL,
     openidAutoRedirect:
       isEnabled(process.env.OPENID_AUTO_REDIRECT) || isEnabled(process.env.OPENID_AUTOREDIRECT),
+    // Intelequia
+    openidAutoRedirectConfirmationModal:
+      process.env.OPENID_AUTOREDIRECT_CONFIRMATION_MODAL?.trim().toLowerCase() !== 'false',
+    // Intelequia
     openidUseEndSessionEndpoint: isEnabled(process.env.OPENID_USE_END_SESSION_ENDPOINT),
     samlLoginEnabled: !isOpenIdEnabled && isSamlEnabled,
     samlLabel: process.env.SAML_BUTTON_LABEL,
