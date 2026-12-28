@@ -11,20 +11,34 @@ import type { ScheduleMCPOutcome } from 'librechat-data-provider';
 /**
  * Content part types for OpenAI format
  */
-export interface OpenAITextContentPart {
+export type OpenAITextContentPart = {
   type: 'text';
   text: string;
-}
+};
 
-export interface OpenAIImageContentPart {
+export type OpenAIImageContentPart = {
   type: 'image_url';
   image_url: {
     url: string;
     detail?: 'auto' | 'low' | 'high';
   };
-}
+};
 
-export type OpenAIContentPart = OpenAITextContentPart | OpenAIImageContentPart;
+export type OpenAIRefusalContentPart = {
+  type: 'refusal';
+  refusal: string;
+};
+
+export type OpenAIFileContentPart = {
+  type: 'file';
+  file: { file_id?: string; file_data?: string; filename?: string };
+};
+
+export type OpenAIContentPart =
+  | OpenAITextContentPart
+  | OpenAIImageContentPart
+  | OpenAIFileContentPart
+  | OpenAIRefusalContentPart;
 
 /**
  * Tool call in OpenAI format
@@ -42,10 +56,18 @@ export interface ToolCall {
  * OpenAI chat message format
  */
 export interface ChatMessage {
-  role: 'system' | 'user' | 'assistant' | 'tool';
+  role: 'system' | 'developer' | 'user' | 'assistant' | 'tool';
   content: string | OpenAIContentPart[] | null;
   name?: string;
   tool_calls?: ToolCall[];
+  tool_call_id?: string;
+}
+
+export interface ConvertedChatMessage {
+  role: Exclude<ChatMessage['role'], 'developer'>;
+  content: string | unknown[];
+  name?: string;
+  tool_calls?: unknown[];
   tool_call_id?: string;
 }
 
@@ -53,24 +75,34 @@ export interface ChatMessage {
  * OpenAI chat completion request
  */
 export interface ChatCompletionRequest {
+  /** Persist this completed turn in the authenticated owner’s history. */
+  store?: boolean;
   /** LibreChat extension: observe completed server tools without requesting client execution. */
   include?: 'server_tool_results'[];
+  /** The person's IANA time zone, for the dates the agent is told (LibreChat extension). */
+  timezone?: string;
+  /** Keeps the person's memories out of this run, for reading and writing (LibreChat extension). */
+  memory?: 'none';
   /** Agent ID to invoke (maps to model in OpenAI spec) */
   model: string;
   /** Conversation messages */
   messages: ChatMessage[];
   /** Whether to stream the response */
   stream?: boolean;
-  /** Maximum tokens to generate */
-  max_tokens?: number;
+  /** The older name of `max_completion_tokens`; the lower one counts when both are sent. */
+  max_tokens?: number | null;
+  /** The most tokens the model may write in one call */
+  max_completion_tokens?: number | null;
+  /** How much the model reasons, in place of the agent's own level */
+  reasoning_effort?: string | null;
   /** Temperature for sampling */
-  temperature?: number;
+  temperature?: number | null;
   /** Top-p sampling */
-  top_p?: number;
+  top_p?: number | null;
   /** Frequency penalty */
-  frequency_penalty?: number;
+  frequency_penalty?: number | null;
   /** Presence penalty */
-  presence_penalty?: number;
+  presence_penalty?: number | null;
   /** Stop sequences */
   stop?: string | string[];
   /** User identifier */
@@ -186,7 +218,10 @@ export interface ChatCompletionChunk {
   choices: ChatCompletionChunkChoice[];
   /** Final chunk may include usage */
   usage?: CompletionUsage;
-  /** On the first chunk: MCP servers the agent selected that did not load. */
+  /**
+   * On the first chunk: MCP servers the agent selected that did not load. Again on the last one,
+   * in full, when a subagent that loaded during the run added to them.
+   */
   mcp?: ScheduleMCPOutcome[];
 }
 
@@ -200,7 +235,7 @@ export interface OpenAIResponseContext {
   model: string;
   /** Created timestamp */
   created: number;
-  /** MCP servers the run went without, reported on its first chunk or its response. */
+  /** MCP servers the run went without, reported on its first (or last) chunk or its response. */
   mcp?: ScheduleMCPOutcome[];
 }
 

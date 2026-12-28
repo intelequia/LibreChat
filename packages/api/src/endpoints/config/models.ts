@@ -8,14 +8,16 @@ import {
 } from 'librechat-data-provider';
 import type { TModelsConfig, TEndpoint } from 'librechat-data-provider';
 import type { AppConfig } from '@librechat/data-schemas';
-import type { ServerRequest, GetUserKeyValuesFunction, UserKeyValues } from '~/types';
 import type { CatalogDiscoveryOptions, FetchModelsParams } from '~/endpoints/models';
+import type { GetUserKeyValuesFunction, UserKeyValues } from '~/types';
 import type { ServedCustomEndpoint } from '~/endpoints/custom/config';
 import type { GetAppConfigOptions } from '~/app/service';
+import type { TurnCaller } from '~/agents/scope';
 import { fetchModels as defaultFetchModels, resolveModelFetchTimeout } from '~/endpoints/models';
 import { isServedCustomEndpoint, resolveServedCustomEndpoints } from '~/endpoints/custom/config';
 import { getTokenConfigKey } from '~/endpoints/custom/initialize';
 import { getAppConfigOptionsFromUser } from '~/app/service';
+import { isStoredEndpoint } from '~/endpoints/address';
 
 /**
  * Built-in endpoints whose configured `models` list replaces their `*_MODELS`
@@ -85,6 +87,7 @@ interface ResolvedEndpoint {
   baseURL: string;
   apiKeyIsUserProvided: boolean;
   baseURLIsUserProvided: boolean;
+  baseURLIsStored: boolean;
 }
 
 export interface LoadConfigModelsDeps {
@@ -97,7 +100,7 @@ export function createLoadConfigModels(deps: LoadConfigModelsDeps) {
   const { getAppConfig, getUserKeyValues, fetchModels = defaultFetchModels } = deps;
 
   return async function loadConfigModels(
-    req: ServerRequest,
+    req: TurnCaller,
     requestedEndpoint?: string,
     options?: CatalogDiscoveryOptions,
   ): Promise<TModelsConfig> {
@@ -171,6 +174,7 @@ export function createLoadConfigModels(deps: LoadConfigModelsDeps) {
         baseURL: resolvedBaseURL,
         apiKeyIsUserProvided: isUserProvided(resolvedApiKey),
         baseURLIsUserProvided: isUserProvided(resolvedBaseURL),
+        baseURLIsStored: isStoredEndpoint(appConfig, endpoint),
       };
       resolved.push(entry);
 
@@ -220,6 +224,7 @@ export function createLoadConfigModels(deps: LoadConfigModelsDeps) {
       baseURL: BASE_URL,
       apiKeyIsUserProvided,
       baseURLIsUserProvided,
+      baseURLIsStored,
     } of resolved) {
       const { models, headers: endpointHeaders } = endpoint;
       const fetchTimeout = resolveModelFetchTimeout(models?.fetchTimeoutMs);
@@ -233,8 +238,10 @@ export function createLoadConfigModels(deps: LoadConfigModelsDeps) {
             BASE_URL,
             API_KEY,
             endpoint.provider ?? '',
+            endpoint.bearerAuth === true,
             headersFingerprint(endpointHeaders),
             fetchTimeout,
+            baseURLIsStored,
           ]),
         )
         .digest('hex');
@@ -248,9 +255,11 @@ export function createLoadConfigModels(deps: LoadConfigModelsDeps) {
           fetchPromisesMap[uniqueKey] = fetchModels({
             name,
             provider: endpoint.provider,
+            bearerAuth: endpoint.bearerAuth === true,
             apiKey: API_KEY,
             baseURL: BASE_URL,
             baseURLIsUserProvided: false,
+            baseURLIsStored,
             allowedAddresses: appConfig.endpoints?.allowedAddresses,
             user: req.user?.id,
             userObject: req.user,
@@ -288,9 +297,11 @@ export function createLoadConfigModels(deps: LoadConfigModelsDeps) {
               return fetchModels({
                 name,
                 provider: endpoint.provider,
+                bearerAuth: endpoint.bearerAuth === true,
                 apiKey: resolvedApiKey,
                 baseURL: resolvedBaseURL,
                 baseURLIsUserProvided,
+                baseURLIsStored: baseURLIsStored && !baseURLIsUserProvided,
                 allowedAddresses: appConfig.endpoints?.allowedAddresses,
                 user: req.user?.id,
                 userObject: req.user,

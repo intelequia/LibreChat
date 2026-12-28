@@ -44,6 +44,7 @@ describe('createAxiosInstance', () => {
     process.env = { ...originalEnv };
     // Default: no proxy
     delete process.env.proxy;
+    delete process.env.PROXY;
   });
 
   afterAll(() => {
@@ -56,6 +57,18 @@ describe('createAxiosInstance', () => {
 
     expect(axios.create).toHaveBeenCalledTimes(1);
     expect(instance.defaults.proxy).toBeNull();
+  });
+
+  test('supports the legacy uppercase PROXY variable', () => {
+    process.env.PROXY = 'http://legacy-proxy.example.com:3128';
+
+    const instance = createAxiosInstance();
+
+    expect(instance.defaults.proxy).toEqual({
+      host: 'legacy-proxy.example.com',
+      protocol: 'http',
+      port: 3128,
+    });
   });
 
   test('configures proxy correctly with hostname and protocol', () => {

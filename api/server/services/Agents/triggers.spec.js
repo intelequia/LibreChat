@@ -104,6 +104,7 @@ describe('agent trigger service composition', () => {
     expect(mockCreateDeadLetters).toHaveBeenCalledWith({
       methods: require('~/models'),
       requeue: service.requeue,
+      onRecord: expect.any(Function),
     });
     expect(composition.agentTriggerDeadLetters).toBe(mockCreateDeadLetters.mock.results[0].value);
   });
@@ -204,5 +205,20 @@ describe('agent trigger service composition', () => {
       address: 'local',
       completionResultBatchSize: 12,
     });
+  });
+
+  it('stops queued-turn recovery before the delivery engine', async () => {
+    const order = [];
+    mockQueuedTurnLifecycle.stop.mockImplementationOnce(async () => {
+      order.push('queuedTurns');
+    });
+    const { stopAgentTriggerService } = require('./triggers');
+    const service = mockCreateAgentTriggerService.mock.results[0].value;
+    service.stop.mockImplementationOnce(async () => {
+      order.push('service');
+    });
+
+    await stopAgentTriggerService();
+    expect(order).toEqual(['queuedTurns', 'service']);
   });
 });

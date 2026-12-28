@@ -26,6 +26,7 @@ const {
 const { createOAuthHandler } = require('~/server/controllers/auth/oauth');
 const { findBalanceByUser, upsertBalanceFields } = require('~/models');
 const { getAppConfig } = require('~/server/services/Config');
+const backgroundSignIn = require('~/server/services/BackgroundSignIn');
 
 const setBalanceConfig = createSetBalanceConfig({
   getAppConfig,
@@ -131,6 +132,7 @@ router.get(
 
 router.get(
   '/openid/callback',
+  backgroundSignIn.callback,
   requireCallbackTenant,
   authenticateOpenIDCallback,
   setBalanceConfig,
@@ -230,6 +232,7 @@ router.post(
     failureMessage: true,
     session: false,
   }),
+  setBalanceConfig,
   oauthHandler,
 );
 

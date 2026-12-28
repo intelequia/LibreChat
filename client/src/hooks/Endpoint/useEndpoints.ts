@@ -1,9 +1,9 @@
 import React, { useMemo, useCallback } from 'react';
 import { Feather } from 'lucide-react';
 import { ProviderIcon } from '@librechat/client';
+import { getProviderName, isUserProvidedEndpointConfig } from '@librechat/chat';
 import {
   Permissions,
-  alternateName,
   EModelEndpoint,
   PermissionTypes,
   getEndpointField,
@@ -113,7 +113,7 @@ export const useEndpoints = ({
 
   const endpointRequiresUserKey = useCallback(
     (ep: string) => {
-      return !!getEndpointField(endpointsConfig, ep, 'userProvide');
+      return isUserProvidedEndpointConfig(endpointsConfig?.[ep]);
     },
     [endpointsConfig],
   );
@@ -127,19 +127,17 @@ export const useEndpoints = ({
         query?.isLoading ??
         (ep === EModelEndpoint.agents ? agents == null : modelsQuery.data[ep] === undefined);
       const isUnavailable = query?.isError ?? false;
+      const isBlocked = getEndpointField(endpointsConfig, ep, 'addressBlocked') === true;
       const modelLabels = getEndpointField(endpointsConfig, ep, 'modelLabels');
       const hasModels =
-        isLoading ||
-        isUnavailable ||
-        (ep === EModelEndpoint.agents &&
-          ((agents?.length ?? 0) > 0 ||
-            showAgentMarketplace ||
-            agentsQuery?.hasNextPage === true)) ||
-        (ep !== EModelEndpoint.agents && (modelsQuery.data[ep]?.length ?? 0) > 0);
-
-      if (ep === EModelEndpoint.agents && !hasModels) {
-        return acc;
-      }
+        !isBlocked &&
+        (isLoading ||
+          isUnavailable ||
+          (ep === EModelEndpoint.agents &&
+            ((agents?.length ?? 0) > 0 ||
+              showAgentMarketplace ||
+              agentsQuery?.hasNextPage === true)) ||
+          (ep !== EModelEndpoint.agents && (modelsQuery.data[ep]?.length ?? 0) > 0));
 
       if (ep === EModelEndpoint.agents && !hasModels) {
         return acc;
@@ -149,10 +147,13 @@ export const useEndpoints = ({
       const result: Endpoint = {
         value: ep,
         label:
-          ep === EModelEndpoint.agents ? localize('com_ui_my_agents') : alternateName[ep] || ep,
+          ep === EModelEndpoint.agents
+            ? localize('com_ui_my_agents')
+            : getProviderName(ep, localize),
         hasModels,
         isLoading,
         isUnavailable,
+        ...(isBlocked && { isBlocked }),
         onRetry: query
           ? () => {
               void query.refetch();
@@ -189,7 +190,7 @@ export const useEndpoints = ({
       }
 
       // For other endpoints with models from the modelsQuery
-      else if (ep !== EModelEndpoint.agents && modelsQuery.data[ep] !== undefined) {
+      else if (ep !== EModelEndpoint.agents && !isBlocked && modelsQuery.data[ep] !== undefined) {
         result.models = modelsQuery.data?.[ep]?.map((model) => ({
           name: model,
           isGlobal: false,

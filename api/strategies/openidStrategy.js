@@ -30,6 +30,7 @@ const {
   getOpenIdProxyDispatcher,
   getOpenIdRoleSyncOptions,
   preserveAdminOAuthState,
+  applyGoogleOfflineAuth,
   getOpenIDAuthorizationAudience,
   getOpenIdRolesForOpenIdSync,
   getOpenIdAdminRoleOutcome,
@@ -38,6 +39,7 @@ const {
   getLibreChatRolesForOpenIdSync,
   DEFAULT_OAUTH_TOKEN_TTL_SECONDS,
   shouldGenerateOpenIDNonce,
+  deleteReplacedAvatar,
 } = require('@librechat/api');
 const { getStrategyFunctions } = require('~/server/services/Files/strategies');
 const { resizeAvatar } = require('~/server/services/Files/images/avatar');
@@ -163,6 +165,11 @@ class CustomOpenIDStrategy extends OpenIDStrategy {
       params.set('nonce', nonce);
       logger.debug('[openidStrategy] Generated nonce for federated provider:', nonce);
     }
+
+    applyGoogleOfflineAuth(params, {
+      issuer: getOpenIdIssuer(this._config),
+      reuse: isEnabled(process.env.OPENID_REUSE_TOKENS),
+    });
 
     return params;
   }
@@ -844,6 +851,8 @@ async function processOpenIDAuth(tokenset, existingUsersOnly = false) {
    */
   await saveGraphToken(tokenset.refresh_token, user);
 
+  const previousAvatar = user.avatar;
+  let nextAvatar;
   if (!!userinfo && userinfo.picture && !user.avatar?.includes('manual=true')) {
     /** @type {string | undefined} */
     const imageUrl = userinfo.picture;
@@ -875,6 +884,7 @@ async function processOpenIDAuth(tokenset, existingUsersOnly = false) {
         }),
       );
       user.avatar = imagePath ?? '';
+      nextAvatar = imagePath;
     }
   }
 
@@ -888,6 +898,15 @@ async function processOpenIDAuth(tokenset, existingUsersOnly = false) {
     recordAuditEntry,
     source: 'openid_login',
     tenantId: user.tenantId,
+  });
+
+  await deleteReplacedAvatar({
+    previous: previousAvatar,
+    next: nextAvatar,
+    user: { id: String(user._id), tenantId: user.tenantId },
+    config: appConfig,
+    strategy: getAvatarFileStrategy(appConfig, process.env.CDN_PROVIDER),
+    getDeleter: (source) => getStrategyFunctions(source).deleteFile,
   });
 
   logger.info(`[openidStrategy] login success for user: ${user._id}`);

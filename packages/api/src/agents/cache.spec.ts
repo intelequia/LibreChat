@@ -1,3 +1,4 @@
+import { EModelEndpoint } from 'librechat-data-provider';
 import { Providers, initializeModel } from '@librechat/agents';
 import { AIMessage } from '@librechat/agents/langchain/messages';
 import type { UsageMetadata } from '~/stream/interfaces/IJobStore';
@@ -5,6 +6,14 @@ import type { OpenAIConfiguration } from '~/types';
 import { getModelEndUsage, recordCollectedUsage, computeUsageCostUSD } from './usage';
 import { createTxMethods } from '../../../data-schemas/src/methods/tx';
 import { matchModelName, findMatchingPattern } from '~/utils/tokens';
+import { getOpenAILLMConfig } from '~/endpoints/openai/llm';
+
+/** A streamed call also estimates its tokens and downloads the tokenizer for that, retrying for
+ *  longer than a test may take. Without one the estimate is approximate; no case here reads it. */
+jest.mock('@langchain/core/utils/tiktoken', () => ({
+  ...jest.requireActual('@langchain/core/utils/tiktoken'),
+  encodingForModel: () => Promise.reject(new Error('No tokenizer in this spec')),
+}));
 
 const model = 'gpt-6-cyber';
 const pricing = createTxMethods({} as typeof import('mongoose'), {
@@ -55,14 +64,21 @@ async function getSDKUsage(
       { headers: { 'Content-Type': 'text/event-stream' } },
     );
   };
+  const { llmConfig } = getOpenAILLMConfig({
+    endpoint: EModelEndpoint.openAI,
+    apiKey: 'test-key',
+    streaming,
+    modelOptions: { model: name, useResponsesApi: true },
+    addParams: { prompt_cache_options: { ttl: '12h' } },
+  });
   const llm = initializeModel({
     provider: Providers.OPENAI,
     clientOptions: {
       model: name,
       apiKey: 'test-key',
       streaming,
-      useResponsesApi: true,
-      modelKwargs: { prompt_cache_options: { ttl: '12h' } },
+      useResponsesApi: llmConfig.useResponsesApi,
+      modelKwargs: llmConfig.modelKwargs,
       configuration: { fetch },
     },
   });
@@ -234,7 +250,18 @@ it('preserves SDK-normalized twelve-hour usage without raw response metadata', (
   expect(computeUsageCostUSD(usage_metadata, pricing)).toBe(0.5);
 });
 
-it('bills the cache writes of a streamed Chat Completions response', async () => {
+it.each([
+  { provider: Providers.OPENAI, options: { apiKey: 'test-key' } },
+  {
+    provider: Providers.AZURE,
+    options: {
+      azureOpenAIApiKey: 'test-key',
+      azureOpenAIApiInstanceName: 'instance',
+      azureOpenAIApiDeploymentName: 'deployment',
+      azureOpenAIApiVersion: '2025-04-01-preview',
+    },
+  },
+])('bills the cache writes of a streamed $provider Chat Completions response', async (host) => {
   const chunk = { id: 'chatcmpl_cache', object: 'chat.completion.chunk', created: 1, model };
   const events = [
     { ...chunk, choices: [{ index: 0, delta: { role: 'assistant', content: 'ok' } }] },
@@ -258,11 +285,14 @@ it('bills the cache writes of a streamed Chat Completions response', async () =>
       { headers: { 'Content-Type': 'text/event-stream' } },
     );
   const llm = initializeModel({
-    provider: Providers.OPENAI,
-    clientOptions: { model, apiKey: 'test-key', streaming: true, configuration: { fetch } },
+    provider: host.provider,
+    clientOptions: { model, ...host.options, streaming: true, configuration: { fetch } },
   });
+  const network = jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('No network'));
 
   const usage = getModelEndUsage(await llm.invoke('Verify the patch.'));
+  expect(network).not.toHaveBeenCalled();
+  network.mockRestore();
   expect(usage?.input_token_details).toMatchObject({ cache_read: 600, cache_creation: 300 });
 
   const insertMany = jest.fn().mockResolvedValue(undefined);
@@ -278,7 +308,7 @@ it('bills the cache writes of a streamed Chat Completions response', async () =>
       conversationId: 'cache-conversation',
       model,
       balance: { enabled: true },
-      collectedUsage: [{ ...usage, model, provider: Providers.OPENAI }],
+      collectedUsage: [{ ...usage, model, provider: host.provider }],
     },
   );
   expect(insertMany).toHaveBeenCalledWith(

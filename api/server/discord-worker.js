@@ -1,10 +1,18 @@
 require('../config/credentials');
 require('module-alias')({ base: require('node:path').resolve(__dirname, '..') });
+const axios = require('axios');
 const mongoose = require('mongoose');
-const { createStreamServices, GenerationJobManager, runDiscordWorker } = require('@librechat/api');
+const {
+  runDiscordWorker,
+  createStreamServices,
+  GenerationJobManager,
+  installSocksProxySupport,
+} = require('@librechat/api');
 const { connectDb } = require('~/db');
 const { bindAgentTriggerDispatch } = require('./services/Agents/triggers');
 const { startWorker, stopWorker } = require('./services/DiscordControl');
+
+installSocksProxySupport(axios);
 
 void runDiscordWorker({
   streams: createStreamServices,
@@ -14,5 +22,6 @@ void runDiscordWorker({
   bindDispatch: bindAgentTriggerDispatch,
   start: startWorker,
   stop: stopWorker,
-  port: Number(process.env.PORT ?? 3080),
+  port: process.env.PORT,
+  selfUrl: process.env.AGENT_TRIGGERS_SELF_URL,
 });

@@ -19,15 +19,15 @@ import {
   Plug,
 } from 'lucide-react';
 import { ArchivedChatsModal } from '~/components/Nav/SettingsTabs/General/ArchivedChatsModal';
+import { ACTIVITY_PATH } from '~/components/Workspace/paths';
 import { filesDialogTriggerAtom, showFilesDialogAtom } from '~/store/filesDialog';
 import useDirection, { inlineSide } from '~/hooks/Nav/useDirection';
 import SidebarIcon from '~/components/UnifiedSidebar/icons/Icon';
 import { useEventSetupAccess } from '~/data-provider/Events';
-import { ACTIVITY_PATH } from '~/components/Workspace/paths';
 import { useGetStartupConfig } from '~/data-provider';
 import { useAuthContext } from '~/hooks/AuthContext';
 import { openInNewTab, policyUrls } from '~/utils';
-import { settingsOpenAtom } from './Settings';
+import { openSettingsAtom } from './Settings';
 import { useLocalize } from '~/hooks';
 import store from '~/store';
 
@@ -114,12 +114,11 @@ function AccountSettings({ collapsed = false }: { collapsed?: boolean }) {
   const { user, logout } = useAuthContext();
   const { data: startupConfig } = useGetStartupConfig();
   const { privacyPolicyUrl, termsOfServiceUrl } = policyUrls(startupConfig);
-  const setShowSettings = useSetAtom(settingsOpenAtom);
+  const openSettings = useSetAtom(openSettingsAtom);
   const setShowFiles = useSetAtom(showFilesDialogAtom);
   const setFilesDialogTrigger = useSetAtom(filesDialogTriggerAtom);
   const setShowShortcutsDialog = useSetRecoilState(store.showShortcutsDialog);
   const [showArchived, setShowArchived] = useState(false);
-  /** Asked once the menu has opened, and only where the deployment has events on. */
   const [opened, setOpened] = useState(false);
   const navigate = useNavigate();
   const eventsEnabled =
@@ -132,7 +131,6 @@ function AccountSettings({ collapsed = false }: { collapsed?: boolean }) {
   const accountSettingsButtonRef = useRef<HTMLButtonElement>(null);
   /** The collapsed rail opens the menu beside it, toward the content. */
   const railSide = inlineSide(useDirection(), 'end');
-  const loadingEvents = events.isInitialLoading;
   const trimmedEmail = user?.email?.trim();
   const accountName = user?.name?.trim() || user?.username?.trim() || localize('com_nav_user');
   const accountEmail = trimmedEmail || localize('com_nav_user');
@@ -141,6 +139,7 @@ function AccountSettings({ collapsed = false }: { collapsed?: boolean }) {
     setOpen: (open) => open && setOpened(true),
   });
   const handleEscape = useMenuEscape(menu);
+  const loadingEvents = events.isInitialLoading;
 
   return (
     <Menu.MenuProvider store={menu}>
@@ -154,6 +153,7 @@ function AccountSettings({ collapsed = false }: { collapsed?: boolean }) {
             ref={accountSettingsButtonRef}
             aria-label={localize('com_nav_account_settings')}
             data-testid="nav-user"
+            data-icon-motion="avatar"
             className="hover:bg-surface-nav-hover aria-[expanded=true]:bg-surface-nav-selected duration-theme-fast relative flex h-9 w-9 items-center rounded-lg ps-1 transition-colors ease-out motion-reduce:transition-none"
           >
             <div className="size-7 shrink-0">
@@ -186,89 +186,91 @@ function AccountSettings({ collapsed = false }: { collapsed?: boolean }) {
           translate: collapsed ? `${railSide === 'right' ? 4 : -4}px 0` : '0 -4px',
         }}
       >
-        <TooltipAnchor
-          description={accountEmail}
-          side="top"
-          focusable={false}
-          render={
-            <div
-              dir={trimmedEmail ? 'ltr' : undefined}
-              className="text-text-secondary ms-3 me-2 min-w-0 cursor-default truncate py-2 text-sm rtl:text-right"
-              role="note"
-            >
-              {accountEmail}
-            </div>
-          }
-        />
-        <Menu.MenuSeparator className="bg-surface-hover -mx-1 my-1 h-px border-0" />
-        <HelpSubmenu
-          helpAndFaqURL={startupConfig?.helpAndFaqURL}
-          termsOfServiceURL={termsOfServiceUrl}
-          privacyPolicyURL={privacyPolicyUrl}
-          onShowShortcuts={() => setShowShortcutsDialog(true)}
-        />
-        <Menu.MenuItem onClick={() => setShowArchived(true)} className="select-item text-sm">
-          <SidebarIcon icon={Archive} className="icon-md" />
-          {localize('com_nav_archived_chats')}
-        </Menu.MenuItem>
+        {/* A menu may only hold items and groups of them, so the email names the group. */}
+        <Menu.MenuGroup className="flex min-w-0 shrink-0 flex-col">
+          <TooltipAnchor
+            description={accountEmail}
+            side="top"
+            focusable={false}
+            render={
+              <Menu.MenuGroupLabel
+                dir={trimmedEmail ? 'ltr' : undefined}
+                className="text-text-secondary ms-3 me-2 min-w-0 cursor-default truncate py-2 text-sm rtl:text-right"
+              >
+                {accountEmail}
+              </Menu.MenuGroupLabel>
+            }
+          />
+          <Menu.MenuSeparator className="bg-surface-hover -mx-1 my-1 h-px border-0" />
+          <HelpSubmenu
+            helpAndFaqURL={startupConfig?.helpAndFaqURL}
+            termsOfServiceURL={termsOfServiceUrl}
+            privacyPolicyURL={privacyPolicyUrl}
+            onShowShortcuts={() => setShowShortcutsDialog(true)}
+          />
+          <Menu.MenuItem onClick={() => setShowArchived(true)} className="select-item text-sm">
+            <SidebarIcon icon={Archive} className="icon-md" />
+            {localize('com_nav_archived_chats')}
+          </Menu.MenuItem>
 
-        <Menu.MenuItem
-          onClick={() => {
-            /** The menu is gone by the time the dialog captures focus, so the
-             *  account button has to be named here or focus returns to the
-             *  document body when the dialog closes. */
-            setFilesDialogTrigger(accountSettingsButtonRef);
-            setShowFiles(true);
-          }}
-          className="select-item text-sm"
-          data-testid="nav-files"
-        >
-          <Files className="icon-md" aria-hidden="true" />
-          {localize('com_nav_my_files')}
-        </Menu.MenuItem>
-        {setsUpEvents && (
           <Menu.MenuItem
-            onClick={() => navigate(ACTIVITY_PATH)}
+            onClick={() => {
+              /** The menu is gone by the time the dialog captures focus, so the
+               *  account button has to be named here or focus returns to the
+               *  document body when the dialog closes. */
+              setFilesDialogTrigger(accountSettingsButtonRef);
+              setShowFiles(true);
+            }}
             className="select-item text-sm"
-            data-testid="nav-event-connections"
+            data-testid="nav-files"
           >
-            <Plug className="icon-md" aria-hidden="true" />
-            {localize('com_nav_event_connections')}
+            <Files className="icon-md" aria-hidden="true" />
+            {localize('com_nav_my_files')}
           </Menu.MenuItem>
-        )}
-        {!setsUpEvents && loadingEvents && (
-          <div
-            aria-hidden="true"
-            data-testid="nav-event-connections-loading"
-            className="select-item pointer-events-none cursor-default text-sm"
-          >
-            <Skeleton className="icon-md shrink-0 rounded" />
-            <Skeleton className="h-5 w-24 rounded" />
-          </div>
-        )}
-        <Menu.MenuItem
-          onClick={() => setShowSettings(true)}
-          className="select-item text-sm"
-          data-testid="nav-settings"
-        >
-          <GearIcon className="icon-md" aria-hidden="true" />
-          {localize('com_nav_settings')}
-        </Menu.MenuItem>
-        {/* Intelequia Admin Panel */}
-        {user?.role === SystemRoles.ADMIN && (
+          {setsUpEvents && (
+            <Menu.MenuItem
+              onClick={() => navigate(ACTIVITY_PATH)}
+              className="select-item text-sm"
+              data-testid="nav-event-connections"
+            >
+              <Plug className="icon-md" aria-hidden="true" />
+              {localize('com_nav_event_connections')}
+            </Menu.MenuItem>
+          )}
+          {!setsUpEvents && loadingEvents && (
+            <Menu.MenuItem
+              disabled
+              aria-hidden="true"
+              className="select-item pointer-events-none cursor-default text-sm"
+              data-testid="nav-event-connections-loading"
+            >
+              <Skeleton className="icon-md shrink-0 rounded" />
+              <Skeleton className="h-5 w-24 rounded" />
+            </Menu.MenuItem>
+          )}
           <Menu.MenuItem
-            onClick={() => window.open('/admin', '_blank')}
+            onClick={() => openSettings({ trigger: accountSettingsButtonRef.current })}
             className="select-item text-sm"
+            data-testid="nav-settings"
           >
-            <Shield className="icon-md" aria-hidden="true" />
-            {localize('com_nav_go_to_admin_panel')}
+            <GearIcon className="icon-md" aria-hidden="true" />
+            {localize('com_nav_settings')}
           </Menu.MenuItem>
-        )}
-        <Menu.MenuSeparator className="bg-surface-hover -mx-1 my-1 h-px border-0" />
-        <Menu.MenuItem onClick={() => logout()} className="select-item text-sm">
-          <LogOut className="icon-md" aria-hidden="true" />
-          {localize('com_nav_log_out')}
-        </Menu.MenuItem>
+          {user?.role === SystemRoles.ADMIN && (
+            <Menu.MenuItem
+              onClick={() => window.open('/admin', '_blank')}
+              className="select-item text-sm"
+            >
+              <Shield className="icon-md" aria-hidden="true" />
+              {localize('com_nav_go_to_admin_panel')}
+            </Menu.MenuItem>
+          )}
+          <Menu.MenuSeparator className="bg-surface-hover -mx-1 my-1 h-px border-0" />
+          <Menu.MenuItem onClick={() => logout()} className="select-item text-sm">
+            <LogOut className="icon-md" aria-hidden="true" />
+            {localize('com_nav_log_out')}
+          </Menu.MenuItem>
+        </Menu.MenuGroup>
       </Menu.Menu>
       {showArchived && (
         <ArchivedChatsModal

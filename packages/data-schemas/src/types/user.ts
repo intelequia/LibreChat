@@ -46,6 +46,8 @@ export interface IUser extends Document {
   twoFactorEnrolledAt?: Date | null;
   twoFactorSetupCancelledAt?: Date | null;
   totpSecret?: string;
+  /** Time step of the last accepted authenticator code; absent until one is accepted. */
+  totpLastStep?: number;
   backupCodes?: Array<{
     codeHash: string;
     used: boolean;
@@ -94,7 +96,8 @@ export interface IUser extends Document {
   updatedAt?: Date;
   groups?: string[];
   /** Field for external source identification (for consistency with TPrincipal schema) */
-  idOnTheSource?: string;
+  /** `null` on a fully loaded user that has none, so that nothing looks it up again. */
+  idOnTheSource?: string | null;
   tenantId?: string;
   /** Derived search tokens (see `~/utils/search`); `select: false`. */
   nameTokens?: string[];
@@ -120,6 +123,7 @@ export interface TwoFactorEnrollmentGuard {
 /** Fields a required two-factor enrollment step may write; `null` clears the stored value. */
 export interface TwoFactorEnrollmentUpdate {
   totpSecret?: string | null;
+  totpLastStep?: number;
   backupCodes?: NonNullable<IUser['backupCodes']>;
   twoFactorEnabled?: boolean;
   twoFactorEnrolledAt?: Date;

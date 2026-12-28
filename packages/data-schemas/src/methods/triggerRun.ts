@@ -3,8 +3,12 @@ import {
   runGrantFailureReasonSchema,
   mergeScheduleMCPReceipts,
 } from 'librechat-data-provider';
-import type { ScheduleMCPOutcome, ScheduleRunStatus } from 'librechat-data-provider';
-import type { Model, QueryFilter } from 'mongoose';
+import type {
+  RunGrantFailureReason,
+  ScheduleMCPOutcome,
+  ScheduleRunStatus,
+} from 'librechat-data-provider';
+import type { Model, QueryFilter, QueryOptions } from 'mongoose';
 import type {
   TriggerRun,
   TriggerRunRef,
@@ -184,6 +188,7 @@ const columns: Record<Field, string> = {
   chatProjectId: 'chatProjectId',
   mcp: 'mcp',
   error: 'error',
+  withheld: 'withheld',
   firedAt: 'firedAt',
   settledAt: 'settledAt',
   revision: 'configRevision',
@@ -218,6 +223,7 @@ const read: { [K in Field]: (row: Row) => TriggerRun[K] | undefined } = {
   chatProjectId: (row) => row.chatProjectId,
   mcp: (row) => row.mcp,
   error: (row) => row.error,
+  withheld: (row) => row.withheld,
   firedAt: (row) => row.firedAt,
   settledAt: (row) => row.settledAt,
   revision: (row) => row.configRevision,
@@ -383,6 +389,8 @@ export type TriggerRuns = {
   ) => Promise<boolean>;
   /** Adds what an accepted fire learned to the row it reserved, matched by its conversation. */
   detail: (ref: TriggerRunRef, details: TriggerRunDetails) => Promise<void>;
+  /** Records why a run goes without tools its agent has. The first reason is kept. */
+  withhold: (ref: TriggerRunRef, reason: RunGrantFailureReason) => Promise<void>;
   /**
    * Records that an abort was requested, without freeing the run's capacity: the run keeps
    * its place until its owner writes a terminal outcome. `false` when no active run is on
@@ -473,6 +481,8 @@ export type TriggerRuns = {
     scope: TriggerRunScope,
     keys: readonly string[],
   ) => Promise<Array<{ key: string; run: Pick<TriggerRun, RecentField> }>>;
+  /** Which of these deliveries have a subscription's run on record, whoever owns it. */
+  onRecord: (keys: readonly string[]) => Promise<ReadonlySet<string>>;
   /**
    * Whether a subscription's row can be written here: `false` while the collection holds an
    * index that would hold the row to a schedule's rule and that its first write cannot drop,
@@ -550,6 +560,7 @@ type RecentField =
   | 'status'
   | 'firedAt'
   | 'error'
+  | 'withheld'
   | 'conversationId'
   | 'reply'
   | 'manualAdmitted';
@@ -558,6 +569,7 @@ const RECENT: readonly RecentField[] = [
   'status',
   'firedAt',
   'error',
+  'withheld',
   'conversationId',
   'manualAdmitted',
   'reply',
@@ -867,6 +879,16 @@ export function createTriggerRuns(mongoose: typeof import('mongoose')): TriggerR
         },
         ...(details.mcp?.length ? { $addToSet: { mcp: { $each: details.mcp } } } : {}),
       },
+    );
+  }
+
+  async function withhold(ref: TriggerRunRef, reason: RunGrantFailureReason): Promise<void> {
+    const at = where(ref);
+    if (at == null) return;
+    await Run().updateOne(
+      { ...at, withheld: { $exists: false } },
+      { $set: { withheld: reason } },
+      { runValidators: true },
     );
   }
 
@@ -1373,9 +1395,11 @@ export function createTriggerRuns(mongoose: typeof import('mongoose')): TriggerR
             }
           : patch;
       };
-      const options = provider
-        ? { returnDocument: 'after' as const, writeConcern: { w: 'majority' as const, j: true } }
-        : { returnDocument: 'after' as const };
+      const options = (
+        provider
+          ? { returnDocument: 'after', writeConcern: { w: 'majority', j: true } }
+          : { returnDocument: 'after' }
+      ) satisfies QueryOptions;
       let row = await Run()
         .findOneAndUpdate(
           { ...match, ...(overridable ? { $nor: refusals() } : {}) },
@@ -1473,6 +1497,14 @@ export function createTriggerRuns(mongoose: typeof import('mongoose')): TriggerR
       .select(project(RECENT, of))
       .lean<Row[]>();
     return rows.map((row) => view(row, RECENT));
+  }
+
+  async function onRecord(keys: readonly string[]): Promise<ReadonlySet<string>> {
+    const rows = await Run()
+      .find({ kind: 'subscription', deliveryKey: { $in: [...keys] } })
+      .select('deliveryKey -_id')
+      .lean<Array<Pick<Row, 'deliveryKey'>>>();
+    return new Set(rows.flatMap(({ deliveryKey }) => (deliveryKey == null ? [] : [deliveryKey])));
   }
 
   async function delivered(
@@ -1714,6 +1746,7 @@ export function createTriggerRuns(mongoose: typeof import('mongoose')): TriggerR
     confirmManualAdmission,
     declineAdmission,
     detail,
+    withhold,
     abort,
     abortSaved,
     claim,
@@ -1727,6 +1760,7 @@ export function createTriggerRuns(mongoose: typeof import('mongoose')): TriggerR
     settled,
     recent,
     delivered,
+    onRecord,
     recorded,
   };
 }

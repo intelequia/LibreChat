@@ -82,6 +82,27 @@ describe('validateAgentApiKey', () => {
     expect(listed.find((key) => key.id === plain.id)).not.toHaveProperty('mcpStrict');
   });
 
+  it('keeps which keys reach only their own chats, and only until they are deleted', async () => {
+    const owner = new mongoose.Types.ObjectId();
+    const own = await methods.createAgentApiKey({ userId: owner, name: 'own', ownChatsOnly: true });
+    const plain = await methods.createAgentApiKey({ userId: owner, name: 'plain' });
+    const listed = await methods.listAgentApiKeys(owner);
+    for (const [key, expected] of [
+      [own, true],
+      [plain, undefined],
+    ] as const) {
+      const found = [
+        key,
+        await methods.validateAgentApiKey(key.key),
+        await methods.getAgentApiKeyById(key.id, owner),
+        listed.find(({ id }) => id === key.id),
+      ];
+      expect(found.map((item) => item?.ownChatsOnly)).toEqual(found.map(() => expected));
+    }
+    await mongoose.models.AgentApiKey.updateOne({ _id: own.id }, { ownChatsOnly: false });
+    expect(await methods.validateAgentApiKey(own.key)).toMatchObject({ ownChatsOnly: true });
+  });
+
   it('keeps ordinary keys compatible with the existing raw-token hash', async () => {
     const created = await methods.createAgentApiKey({ userId, name: 'ordinary' });
     const stored = await mongoose.models.AgentApiKey.findById(created.id)
@@ -189,7 +210,7 @@ it('keeps every attacker-chosen public wrapper outside the legacy validator dige
   });
 });
 
-it('serializes bound-key creation with final account erasure', async () => {
+it('refuses an in-flight bound key when its account is erased', async () => {
   const user = await mongoose.models.User.create({
     email: 'bound-key-owner@example.com',
     provider: 'local',
@@ -216,25 +237,17 @@ it('serializes bound-key creation with final account erasure', async () => {
     binding: { kind: 'grant', id: 'one' },
   });
   await waitForPause(started, creating);
-  let deleted = false;
-  const deleting = createUserMethods(mongoose)
-    .deleteUserById(ownerId)
-    .then((value) => {
-      deleted = true;
-      return value;
-    });
-  const drained = Promise.allSettled([creating, deleting]);
+  const outcome = creating.then(
+    () => 'created',
+    (error: Error) => error.message,
+  );
   try {
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(deleted).toBe(false);
+    await createUserMethods(mongoose).deleteUserById(ownerId);
   } finally {
     release();
     paused.mockRestore();
-    await drained;
   }
-  const [created] = await Promise.all([creating, deleting]);
-  expect(await methods.validateAgentApiKey(created.key)).toBeNull();
-  expect(await methods.validateBoundAgentApiKey(created.key)).toBeNull();
+  expect(await outcome).toContain('owner unavailable');
   expect(await mongoose.models.AgentApiKey.exists({ userId: user._id })).toBeNull();
   await expect(
     methods.createAgentApiKey({

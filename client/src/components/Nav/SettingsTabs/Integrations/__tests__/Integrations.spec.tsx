@@ -1,5 +1,6 @@
 import { RecoilRoot } from 'recoil';
 import { createStore, Provider } from 'jotai';
+import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { render, screen, waitFor, fireEvent } from '@testing-library/react';
 import { eventConnectionsDialogAtom } from '~/components/Events/state';
@@ -22,6 +23,7 @@ jest.mock('~/hooks', () => ({
 jest.mock('~/hooks/AuthContext', () => ({ useAuthContext: () => ({ user: { id: 'u1' } }) }));
 
 const mockHttp = {
+  updateLangfuseConnection: jest.fn(),
   getStartupConfig: jest.fn(),
   getPullRequestConnection: jest.fn(),
   getAgentEventSetupAccess: jest.fn(),
@@ -31,11 +33,20 @@ const mockHttp = {
   getDiscordApplications: jest.fn(),
   getAgentEventSources: jest.fn(),
   getDiscordGuilds: jest.fn(),
+  getDiscordCommands: jest.fn(),
+  getChannelLinksSummary: jest.fn(),
+  getLangfuseConnection: jest.fn(),
 };
 jest.mock('librechat-data-provider', () => ({
   ...jest.requireActual('librechat-data-provider'),
   dataService: {
     ...jest.requireActual('librechat-data-provider').dataService,
+    getIntegrations: async () => ({ providers: [], accounts: [] }),
+    getLangfuseConnection: () => mockHttp.getLangfuseConnection(),
+    updateLangfuseConnection: (data: object) => mockHttp.updateLangfuseConnection(data),
+    getChannelLinksSummary: () => mockHttp.getChannelLinksSummary(),
+    getChannelProviderLinks: async () => ({ items: [] }),
+    getDiscordCommands: () => mockHttp.getDiscordCommands(),
     getStartupConfig: (...args: unknown[]) => mockHttp.getStartupConfig(...args),
     getPullRequestConnection: () => mockHttp.getPullRequestConnection(),
     getAgentEventSetupAccess: () => mockHttp.getAgentEventSetupAccess(),
@@ -72,7 +83,10 @@ const mockState: Record<keyof typeof initial, object> = { ...initial };
 const answer = (value: object) =>
   value instanceof Error ? Promise.reject(value) : Promise.resolve(value);
 
+const destinations = [{ key: 'eu', baseUrl: 'https://cloud.langfuse.com' }];
+
 beforeEach(() => {
+  mockHttp.getLangfuseConnection.mockResolvedValue({ configured: false, destinations });
   mockHttp.getStartupConfig.mockImplementation(() => answer(mockState.startup));
   mockHttp.getPullRequestConnection.mockImplementation(() => answer(mockState.pull));
   mockHttp.getAgentEventSetupAccess.mockImplementation(() => answer(mockState.access));
@@ -80,6 +94,8 @@ beforeEach(() => {
   mockHttp.getAgentEventDeadLetters.mockImplementation(() => answer(mockState.letters));
   mockHttp.getSlackWorkspaces.mockImplementation(() => answer(mockState.slack));
   mockHttp.getDiscordGuilds.mockResolvedValue({ guilds: [] });
+  mockHttp.getDiscordCommands.mockResolvedValue({ state: 'registered' });
+  mockHttp.getChannelLinksSummary.mockResolvedValue({ providers: [] });
   mockHttp.getAgentEventSources.mockResolvedValue({
     configured: true,
     sources: [
@@ -97,7 +113,7 @@ function renderList(store = createStore()) {
   return render(
     <RecoilRoot>
       <QueryClientProvider
-        client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+        client={new QueryClient({ defaultOptions: { queries: { retry: false, retryDelay: 0 } } })}
       >
         <Provider store={store}>
           <Integrations />
@@ -112,6 +128,7 @@ const manager = { read: true, manage: true, use: true };
 describe('Integrations', () => {
   afterEach(() => {
     Object.assign(mockState, initial);
+    mockAgents.agentsConfig = discordConfig;
     jest.clearAllMocks();
   });
 
@@ -149,6 +166,13 @@ describe('Integrations', () => {
     Object.assign(mockState, { slack: new Error('down') });
     renderList();
     expect(await screen.findByText('com_ui_slack_workspaces_error')).toBeInTheDocument();
+  });
+
+  it('keeps a disabled Discord listed when its stored apps fail to load', async () => {
+    mockAgents.agentsConfig = {};
+    mockHttp.getDiscordApplications.mockRejectedValue(new Error('down'));
+    renderList();
+    expect(await screen.findByText('com_ui_discord_inventory_error')).toBeInTheDocument();
   });
 
   it.each([
@@ -190,6 +214,135 @@ describe('Integrations', () => {
       expect(before(text(key), available)).toBe(true);
     }
     expect(before(available, await screen.findByText('com_ui_discord_name'))).toBe(true);
+  });
+
+  it.each([
+    { provider: 'slack', works: true },
+    { provider: 'slack', works: false },
+    { provider: 'discord', works: true },
+    { provider: 'discord', works: false },
+  ])(
+    'explains $provider linking once in the linked accounts, only if it works: $works',
+    async ({ provider, works }) => {
+      const slack = provider === 'slack';
+      Object.assign(mockState, {
+        slack: {
+          configured: true,
+          canManage: true,
+          workspaces: [
+            {
+              workspaceId: 'w1',
+              appId: 'A1',
+              teamId: 'T1',
+              teamName: 'Engineering',
+              scopes: [],
+              status: works ? 'active' : 'disconnected',
+            },
+          ],
+        },
+      });
+      mockHttp.getChannelLinksSummary.mockResolvedValue({
+        providers: [{ provider, activeCount: 1, attentionCount: 0, status: 'active' }],
+      });
+      mockHttp.getDiscordApplications.mockResolvedValue({
+        applications: [{ applicationId: '1', name: 'Support', revision: 'r1' }],
+        setup: { oauthCallbackUrl: 'https://chat.test/callback' },
+      });
+      mockHttp.getDiscordGuilds.mockResolvedValue({
+        guilds: works
+          ? [
+              {
+                installationId: 'i1',
+                applicationId: '1',
+                guildId: 'g1',
+                name: 'Team',
+                state: 'active',
+              },
+            ]
+          : [],
+      });
+      renderList();
+      const hint = `com_ui_channel_link_hint_${provider}`;
+      fireEvent.click(await screen.findByRole('button', { name: /com_ui_channel_links_manage/ }));
+      const row = await screen.findByRole('button', {
+        name: slack ? /^com_ui_(manage|slack_setup)$/ : 'com_ui_discord_manage_apps',
+      });
+      await waitFor(() => expect(row).toBeEnabled());
+      if (works) expect(await screen.findByText(hint)).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'com_ui_channel_link_accept' })).toBeNull();
+
+      fireEvent.click(row);
+      /* The nested dialog has read its list once it offers the row's Manage button. */
+      await screen.findByRole('button', {
+        name: slack ? /com_ui_slack_manage_named/ : /com_ui_discord_manage_named/,
+      });
+      if (!slack) await waitFor(() => expect(mockHttp.getDiscordCommands).toHaveBeenCalled());
+      expect(screen.queryAllByText(hint)).toHaveLength(works ? 1 : 0);
+    },
+  );
+
+  it.each([
+    { state: 'not_configured', connection: { configured: false } },
+    {
+      state: 'not_verified',
+      connection: { configured: true, enabled: true, destination: 'eu', publicKey: 'example' },
+    },
+  ])('explains the Langfuse dot on hover and on focus: $state', async ({ state, connection }) => {
+    Object.assign(mockState, { startup: { langfuseConnectionAccess: true } });
+    mockHttp.getLangfuseConnection.mockResolvedValue({ ...connection, destinations });
+    renderList();
+    const name = `com_ui_langfuse_status_${state}`;
+    const tile = await screen.findByRole('img', { name });
+
+    fireEvent.mouseEnter(tile);
+    fireEvent.mouseMove(tile, { screenX: 10, screenY: 10 });
+    fireEvent.mouseMove(tile, { screenX: 20, screenY: 20 });
+    expect(await screen.findByRole('tooltip', undefined, { timeout: 3000 })).toHaveTextContent(
+      name,
+    );
+    fireEvent.mouseLeave(tile);
+    fireEvent.mouseMove(document.body, { screenX: 900, screenY: 900 });
+    await waitFor(() => expect(screen.queryByRole('tooltip')).not.toBeInTheDocument());
+
+    await userEvent.tab();
+    expect(tile).toHaveFocus();
+    expect(await screen.findByRole('tooltip', undefined, { timeout: 3000 })).toHaveTextContent(
+      name,
+    );
+    /** The name already says it, so the tooltip must not be read as a description as well. */
+    expect(tile).not.toHaveAccessibleDescription();
+  });
+
+  it('saves a connection from the Langfuse dialog', async () => {
+    Object.assign(mockState, { startup: { langfuseConnectionAccess: true } });
+    mockHttp.updateLangfuseConnection.mockResolvedValue({
+      configured: true,
+      enabled: true,
+      destination: 'eu',
+      publicKey: 'example',
+    });
+    renderList();
+    fireEvent.click(await screen.findByTestId('integration-langfuse'));
+    expect(
+      await screen.findByRole('dialog', { name: 'com_ui_settings_section_langfuse' }),
+    ).toBeVisible();
+    fireEvent.click(await screen.findByTestId('langfuse-destination'));
+    fireEvent.click(await screen.findByRole('option', { name: /eu - https/ }));
+    fireEvent.change(screen.getByLabelText('com_ui_langfuse_public_key'), {
+      target: { value: 'example' },
+    });
+    fireEvent.change(screen.getByLabelText(/com_ui_langfuse_secret_key/), {
+      target: { value: 'test-secret' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'com_ui_save' }));
+    await waitFor(() =>
+      expect(mockHttp.updateLangfuseConnection).toHaveBeenCalledWith({
+        enabled: true,
+        destination: 'eu',
+        publicKey: 'example',
+        secretKey: 'test-secret',
+      }),
+    );
   });
 
   it('keeps webhook sources manageable from the list', async () => {

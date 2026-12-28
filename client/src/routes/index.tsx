@@ -26,6 +26,7 @@ import WithRum from '~/lib/rum/WithRum';
 import ShareEntry from './ShareEntry';
 import ChatRoute from './ChatRoute';
 import Moved from './Moved';
+import Home from './Home';
 import Root from './Root';
 
 const AuthLayout = () => (
@@ -82,6 +83,9 @@ const loadProjectWorkspace = () =>
     Component: m.ProjectWorkspaceRoute,
   }));
 
+const loadProjectChat = () =>
+  importWithRecovery(() => import('./ProjectChatRoute')).then((m) => ({ Component: m.default }));
+
 /** These render messages (search results and reviewed conversations) or the agent marketplace,
  *  none of which a fresh chat shows, so they load when first visited; `ShareEntry` does the
  *  same for shared links. */
@@ -102,11 +106,21 @@ const loadEventsRedirect = () =>
     Component: m.EventsRedirect,
   }));
 
+const loadArtifact = () =>
+  importWithRecovery(() => import('./Artifact')).then((m) => ({ Component: m.default }));
+
+const loadLibrary = () =>
+  importWithRecovery(() => import('~/components/Exhibit/library/Gate')).then((m) => ({
+    Component: m.default,
+  }));
+
 const loadSearch = () =>
   importWithRecovery(() => import('./Search')).then((m) => ({ Component: m.default }));
 
+/** Chooses between Marketplace v2 and the v1 page by the startup flag, so every
+ *  `/workspace/marketplace` address has one owner. */
 const loadMarketplace = () =>
-  importWithRecovery(() => import('./Marketplace')).then((m) => ({ Component: m.default }));
+  importWithRecovery(() => import('./MarketplaceV2')).then((m) => ({ Component: m.default }));
 
 const baseEl = document.querySelector('base');
 const baseHref = baseEl?.getAttribute('href') || '/';
@@ -160,6 +174,15 @@ export const router = createBrowserRouter(
       path: 'channels/link/result',
       lazy: () =>
         importWithRecovery(() => import('./ChannelLinkResult')).then((m) => ({
+          Component: m.default,
+        })),
+      errorElement: <RouteErrorBoundary />,
+    },
+    {
+      /** A public link of an artifact. Outside sign-in, like a shared chat. */
+      path: 'share/artifact/:linkId',
+      lazy: () =>
+        importWithRecovery(() => import('~/components/Exhibit/public/Page')).then((m) => ({
           Component: m.default,
         })),
       errorElement: <RouteErrorBoundary />,
@@ -239,12 +262,24 @@ export const router = createBrowserRouter(
             dashboardRoutes,
             codeSetupRoute,
             {
+              /** Fills the window like a shared link, so it sits outside the app's layout. */
+              path: 'workspace/projects/:projectId/chats/:chatId',
+              lazy: loadProjectChat,
+            },
+            {
+              path: 'background-sign-in',
+              lazy: () =>
+                importWithRecovery(() => import('./BackgroundSignInRoute')).then((m) => ({
+                  Component: m.default,
+                })),
+            },
+            {
               path: '/',
               element: <ChatLayout />,
               children: [
                 {
                   index: true,
-                  element: <Navigate to="/c/new" replace={true} />,
+                  element: <Home />,
                 },
                 {
                   path: 'c/:conversationId?',
@@ -253,6 +288,14 @@ export const router = createBrowserRouter(
                 {
                   path: 'search',
                   lazy: loadSearch,
+                },
+                {
+                  path: 'a/:artifactId',
+                  lazy: loadArtifact,
+                },
+                {
+                  path: 'workspace/artifacts',
+                  lazy: loadLibrary,
                 },
                 {
                   path: 'workspace/projects',
@@ -269,6 +312,22 @@ export const router = createBrowserRouter(
                 {
                   path: 'workspace/marketplace',
                   lazy: loadMarketplace,
+                },
+                {
+                  path: 'workspace/marketplace/l/:slug',
+                  lazy: loadMarketplace,
+                },
+                {
+                  path: 'workspace/marketplace/v2',
+                  element: <Moved to="/workspace/marketplace" />,
+                },
+                {
+                  path: 'workspace/marketplace/v2/l/:slug',
+                  element: <Moved to="/workspace/marketplace/l/:slug" />,
+                },
+                {
+                  path: 'workspace/marketplace/v2/review',
+                  element: <Moved to="/workspace/marketplace/review" />,
                 },
                 {
                   path: 'workspace/marketplace/:category',

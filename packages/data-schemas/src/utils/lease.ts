@@ -23,6 +23,12 @@ export const LEASE_TTL_MS = 30_000;
 const LEASE_WAIT_MS = 3_000;
 const LEASE_POLL_MS = 50;
 
+export function errorWithCause(message: string, cause: unknown): Error {
+  const error = new Error(message);
+  Object.defineProperty(error, 'cause', { value: cause, configurable: true, writable: true });
+  return error;
+}
+
 export function historyLeaseKey(user: string, conversationId: string): string {
   return 'message-delete:' + JSON.stringify([user, conversationId]);
 }
@@ -33,7 +39,7 @@ export async function withStoredLease<T>(
   fn: (fence: () => Promise<void>) => Promise<T>,
   handlers: {
     busy: () => Error;
-    unavailable: () => never;
+    unavailable: (cause?: unknown) => never;
     releaseFailure: (error: unknown) => void;
   },
   {

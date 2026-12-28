@@ -23,6 +23,7 @@ import { parsePagination } from './pagination';
 const MAX_SEARCH_LENGTH = 200;
 
 const ERASURE_PROFILE_KEYS = [
+  'avatar',
   'name',
   'username',
   'email',
@@ -64,6 +65,7 @@ export interface AdminErasureContext {
   deps: UserErasureDeps;
   checkpointer?: TCheckpointerConfig;
   fileConfig?: UserErasureParams['fileConfig'];
+  reportRecountAttempts?: number;
   ragEnabled?: boolean;
 }
 
@@ -317,6 +319,7 @@ export function createAdminUsersHandlers(deps: AdminUsersDeps): {
           tenantId: targetUser?.tenantId,
           checkpointer: erasure.checkpointer,
           fileConfig: erasure.fileConfig,
+          reportRecountAttempts: erasure.reportRecountAttempts,
           ragEnabled: erasure.ragEnabled,
           deletionAttemptId: deletionAttempt.id,
         },

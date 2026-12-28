@@ -107,6 +107,7 @@ export function createUserMethods(
   ) => Promise<IUser | null>;
   awaitAuthUserDocEviction: (userId: string) => Promise<void>;
   consumeBackupCode: (userId: string, codeHash: string) => Promise<boolean>;
+  consumeTOTPStep: (userId: string, totpSecret: string, step: number) => Promise<boolean>;
   claimSamlIdentity: (
     userId: string,
     samlId: string,
@@ -151,6 +152,7 @@ export function createUserMethods(
       openidIssuer?: string;
       twoFactorEnabled?: boolean;
       totpSecret?: string;
+      totpLastStep?: number;
       backupCodes?: Array<{
         codeHash: string;
         used: boolean;
@@ -177,7 +179,7 @@ export function createUserMethods(
       skillStates?: Record<string, boolean>;
       createdAt?: Date;
       updatedAt?: Date;
-      idOnTheSource?: string;
+      idOnTheSource?: string | null;
       tenantId?: string;
       federatedTokens?: import('~/types').OIDCTokens;
       openidTokens?: import('~/types').OIDCTokens;
@@ -556,6 +558,30 @@ export function createUserMethods(
     return true;
   }
 
+  /**
+   * Accepts an authenticator code's time step only when it is later than the last accepted one, so
+   * each code counts once. The stored secret is matched too: a step belongs to its own secret.
+   */
+  async function consumeTOTPStep(
+    userId: string,
+    totpSecret: string,
+    step: number,
+  ): Promise<boolean> {
+    const result = await mongoose.models.User.updateOne(
+      {
+        _id: userId,
+        totpSecret,
+        $or: [{ totpLastStep: null }, { totpLastStep: { $lt: step } }],
+      },
+      { $set: { totpLastStep: step } },
+    );
+    if (result.modifiedCount !== 1) {
+      return false;
+    }
+    await invalidateAuthUserDocCache(userId);
+    return true;
+  }
+
   /** Both branches keep the provider identity guard, including when an edit races login. */
   async function updateProviderUser(
     userId: string,
@@ -751,6 +777,10 @@ export function createUserMethods(
           { userId, tenantId: owner.tenantId },
           channelConfig,
         );
+        await mongoose.models.IntegrationAccount?.deleteMany({
+          user: userId,
+          tenantId: owner.tenantId || { $in: [null, ''] },
+        });
       }
       await mongoose.models.ToolApprovalGrant?.deleteMany({ user: userId });
       /** The deleted document says which favourites each agent loses, however they changed during cleanup. */
@@ -1128,6 +1158,7 @@ export function createUserMethods(
       openidIssuer?: string;
       twoFactorEnabled?: boolean;
       totpSecret?: string;
+      totpLastStep?: number;
       backupCodes?: Array<{
         codeHash: string;
         used: boolean;
@@ -1154,7 +1185,7 @@ export function createUserMethods(
       skillStates?: Record<string, boolean>;
       createdAt?: Date;
       updatedAt?: Date;
-      idOnTheSource?: string;
+      idOnTheSource?: string | null;
       tenantId?: string;
       federatedTokens?: import('~/types').OIDCTokens;
       openidTokens?: import('~/types').OIDCTokens;
@@ -1287,6 +1318,7 @@ export function createUserMethods(
     updateUser,
     awaitAuthUserDocEviction,
     consumeBackupCode,
+    consumeTOTPStep,
     updateProviderUser,
     claimSamlIdentity,
     updateTwoFactorEnrollment,

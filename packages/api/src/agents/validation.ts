@@ -6,6 +6,7 @@ import {
   MAX_ADDITIONAL_CODE_WORKSPACES,
   MAX_AGENT_CODE_ENVIRONMENT_CHOICES,
   MemoryScope,
+  MemoryAccess,
   SkillsScope,
   getMaxSubagents,
   agentGitIdentitySchema,
@@ -26,9 +27,11 @@ import type {
 } from 'librechat-data-provider';
 import type { AppConfig } from '@librechat/data-schemas';
 import type { Request, Response } from 'express';
+import { createBlockedAddressError, isEndpointBlocked } from '~/endpoints/address';
 import { isEndpointWithheld } from '~/endpoints/config/availability';
 import { getToolOptionsLimitError } from './options';
 import { AgentModelPolicyError } from './errors';
+import { resolveSdkAgentBinding } from './sdk';
 
 /**
  * Permissive Request alias used by {@link validateAgentModel}. Accepts either
@@ -312,7 +315,10 @@ type AgentBaseShape = {
   skill_authoring_enabled: z.ZodOptional<z.ZodBoolean>;
   skills_scope: z.ZodOptional<z.ZodEnum<typeof SkillsScope>>;
   text_only: z.ZodOptional<z.ZodBoolean>;
+  allow_parameter_overrides: z.ZodOptional<z.ZodNullable<z.ZodBoolean>>;
+  allow_caller_instructions: z.ZodOptional<z.ZodNullable<z.ZodBoolean>>;
   memory_scope: z.ZodOptional<z.ZodEnum<typeof MemoryScope>>;
+  memory_access: z.ZodOptional<z.ZodNullable<z.ZodEnum<typeof MemoryAccess>>>;
   /** @deprecated Use edges instead */
   agent_ids: z.ZodOptional<z.ZodArray<z.ZodString>>;
   edges: z.ZodOptional<z.ZodArray<typeof graphEdgeSchema>>;
@@ -351,7 +357,12 @@ export const agentBaseSchema: z.ZodObject<AgentBaseShape> = z.object({
   skill_authoring_enabled: z.boolean().optional(),
   skills_scope: z.nativeEnum(SkillsScope).optional(),
   text_only: z.boolean().optional(),
+  /** `null` goes back to the default, `CALLER_DEFAULTS`. */
+  allow_parameter_overrides: z.boolean().nullable().optional(),
+  allow_caller_instructions: z.boolean().nullable().optional(),
   memory_scope: z.nativeEnum(MemoryScope).optional(),
+  /** `null` goes back to what the entry point does. */
+  memory_access: z.nativeEnum(MemoryAccess).nullable().optional(),
   /** @deprecated Use edges instead */
   agent_ids: z.array(z.string()).optional(),
   edges: z.array(graphEdgeSchema).optional(),
@@ -408,22 +419,42 @@ export const agentUpdateSchema: z.ZodObject<
   model: z.string().min(1).nullable().optional(),
 });
 
+/** Logs a violation against the caller of a request; it may store a ban and end the sessions. */
+export type ViolationLogger = (
+  req: LooseRequest,
+  res: Response,
+  type: string,
+  details: Record<string, unknown>,
+  score?: number | string,
+) => Promise<void>;
+
+/** Records a violation for the caller of a run. The route binds it over its own request. */
+export type ReportViolation = (
+  type: string,
+  details: Record<string, unknown>,
+  score?: number | string,
+) => Promise<void>;
+
+/** Binds a violation logger to the request it was found in, so a run needs neither. */
+export function bindViolationReporter(
+  req: LooseRequest,
+  res: Response,
+  logViolation: ViolationLogger,
+): ReportViolation {
+  return (type, details, score) => logViolation(req, res, type, details, score);
+}
+
 export interface ValidateAgentModelParams {
-  req: LooseRequest;
-  res: Response;
+  config?: AppConfig | null;
   agent: Agent;
+  /** The user's role, which decides whether they may use what the agent is bound to. */
+  role?: string;
   /**
    * Loads the model catalog entry for an endpoint. Only the agent's own provider is requested,
    * so a request never loads the model lists of endpoints none of its agents use.
    */
   getEndpointModels: (endpoint: string) => Promise<TModelsConfig>;
-  logViolation?: (
-    req: LooseRequest,
-    res: Response,
-    type: string,
-    errorMessage: Record<string, unknown>,
-    score?: number | string,
-  ) => Promise<void>;
+  reportViolation?: ReportViolation;
 }
 
 interface ValidateAgentModelResult {
@@ -431,6 +462,18 @@ interface ValidateAgentModelResult {
   error?: {
     message: string;
   };
+}
+
+/**
+ * Whether the agent runs on a remote A2A agent that this role may use, so that its stored model
+ * never runs. Throws when what it is bound to is gone or refused: the model is no way around that.
+ */
+function runsOnA2A({
+  agent,
+  config,
+  role,
+}: Pick<ValidateAgentModelParams, 'agent' | 'config' | 'role'>): boolean {
+  return resolveSdkAgentBinding([agent], config?.endpoints?.agents, role)?.a2a != null;
 }
 
 /**
@@ -444,19 +487,14 @@ interface ValidateAgentModelResult {
 export async function validateAgentModel(
   params: ValidateAgentModelParams,
 ): Promise<ValidateAgentModelResult> {
-  const { req, res, agent, getEndpointModels, logViolation } = params;
+  const { config, agent, getEndpointModels, reportViolation } = params;
+  if (runsOnA2A(params)) return { isValid: true };
   return checkAgentModel(agent, getEndpointModels, {
-    config: req.config,
+    config,
     onMismatch: async () => {
       const { ILLEGAL_MODEL_REQ_SCORE: score = 1 } = process.env ?? {};
       const type = ViolationTypes.ILLEGAL_MODEL_REQUEST;
-      await logViolation?.(
-        req,
-        res,
-        type,
-        { type, model: agent.model, endpoint: agent.provider },
-        score,
-      );
+      await reportViolation?.(type, { type, model: agent.model, endpoint: agent.provider }, score);
     },
   });
 }
@@ -516,6 +554,10 @@ async function checkAgentModel(
     };
   }
 
+  if (await isEndpointBlocked(options.config, catalogKey)) {
+    return { isValid: false, error: { message: createBlockedAddressError().message } };
+  }
+
   await options.onMismatch?.();
 
   return {
@@ -528,9 +570,11 @@ async function checkAgentModel(
 
 /** Enforces the primary remote agent's model policy before provider initialization. */
 export async function assertAgentModelAllowed({
-  agent,
   getEndpointModels,
-}: Pick<ValidateAgentModelParams, 'agent' | 'getEndpointModels'>): Promise<void> {
+  ...params
+}: Omit<ValidateAgentModelParams, 'reportViolation'>): Promise<void> {
+  if (runsOnA2A(params)) return;
+  const { agent } = params;
   const result = await checkAgentModel(agent, getEndpointModels);
   if (!result.isValid) {
     throw new AgentModelPolicyError();

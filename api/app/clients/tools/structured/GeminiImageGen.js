@@ -10,9 +10,11 @@ const {
   loadServiceKey,
   ToolInputError,
   assertImagePrompt,
+  attachProviderImage,
   formatToolError,
   getBalanceConfig,
   getEnvProxyDispatcher,
+  warnUnsupportedSocks,
   getTransactionsConfig,
 } = require('@librechat/api');
 const { getStrategyFunctions } = require('~/server/services/Files/strategies');
@@ -118,6 +120,7 @@ async function initializeGeminiClient(options = {}) {
     );
   }
 
+  warnUnsupportedSocks('Google Vertex AI sign-in', 'https://oauth2.googleapis.com/token');
   return new GoogleGenAI({
     vertexai: true,
     project: serviceKey.project_id,
@@ -467,7 +470,15 @@ function createGeminiImageTool(fields = {}) {
         endpoint: req?.body?.endpoint,
       });
 
-      return [textResponse, { content, file_ids }];
+      const artifact = attachProviderImage(
+        { content, file_ids },
+        { buffer: rawBuffer, contents },
+        {
+          toolName: geminiImageGenTool.name,
+          setting: req?.config?.fileConfig?.imageGeneration,
+        },
+      );
+      return [textResponse, artifact];
     },
     {
       ...geminiToolkit.gemini_image_gen,

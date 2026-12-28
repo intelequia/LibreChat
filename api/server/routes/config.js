@@ -33,11 +33,15 @@ const {
   getClientLimits,
   resolvePullRequestCapabilities,
   eventsCapabilities,
+  exhibitCapabilities,
+  publicLinkCapabilities,
+  resolveMarketplaceStartup,
   resolveAutomationsAvailability,
   resolvePreLoginAppConfig,
   withSafePolicyLinks,
   resolveCompactionCapabilities,
   resolveHandoffCapability,
+  resolveBackgroundSignInOffer,
 } = require('@librechat/api');
 const {
   DEFAULT_MCP_APP_CSP_LIMITS,
@@ -299,6 +303,7 @@ function buildPostLoginPayload(appConfig) {
     allowNameChange: nameChangeEnabled(appConfig?.nameChange),
     allowEmailChange: resolveEmailChangeSettings(appConfig?.emailChange).enabled,
     maxPasskeysPerUser: resolveMaxPasskeysPerUser(appConfig?.passkeys),
+    backgroundSignIn: resolveBackgroundSignInOffer(appConfig),
   };
 
   return payload;
@@ -389,6 +394,12 @@ router.get('/', async function (req, res) {
       }),
       loadConversationListLimits(getAppConfig),
     ]);
+    /** Started now so it overlaps the Langfuse capability reads below. */
+    const marketplaceStartup = resolveMarketplaceStartup({
+      config: appConfig?.config?.marketplace,
+      user: req.user,
+      hasCapability,
+    });
     const codeEnvironmentDecisionVersion = resolveCodeEnvironmentDecisionVersion(
       process.env.CODE_ENVIRONMENT_DECISION_VERSION,
     );
@@ -474,6 +485,9 @@ router.get('/', async function (req, res) {
       ...resolvePullRequestCapabilities(appConfig, process.env),
       /** Lets the client skip asking who may set agent events up when they are off. */
       ...eventsCapabilities(appConfig?.endpoints?.[EModelEndpoint.agents]?.events),
+      ...exhibitCapabilities(appConfig),
+      ...publicLinkCapabilities(appConfig, process.env),
+      ...(await marketplaceStartup),
       ...automations,
       ...resolveCompactionCapabilities(appConfig),
       ...(codeEnvironmentDecisionVersion != null ? { codeEnvironmentDecisionVersion } : {}),

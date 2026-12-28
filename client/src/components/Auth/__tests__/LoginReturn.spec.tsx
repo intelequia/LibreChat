@@ -26,6 +26,7 @@ jest.mock('~/hooks/AuthContext', () => ({
   useAuthContext: () => ({ error: undefined, setError: mockSetError, login: jest.fn() }),
 }));
 jest.mock('../LoginForm', () => () => null);
+jest.mock('~/components/Brand/Logo', () => () => null);
 
 const destination = '/code/setup/setup-attempt';
 const policy = interfaceSchema.parse({
@@ -139,7 +140,11 @@ it.each(['continue', 'decline'] as const)(
       'https://example.com/terms',
     );
     expect(window.location.pathname).toBe('/librechat/login');
-    fireEvent.click(screen.getByRole('button', { name: 'com_ui_' + action }));
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: action === 'continue' ? 'com_auth_terms_accept' : 'com_auth_terms_decline',
+      }),
+    );
     expect(window.location.pathname).toBe(
       action === 'continue' ? '/librechat/oauth/openid' : '/librechat/login',
     );
@@ -157,6 +162,7 @@ it('shows inline terms before redirecting on modal-acceptance deployments @scena
         modalAcceptance: true,
         modalContent: ['First paragraph.', 'Second paragraph.'],
       },
+      privacyPolicy: { externalUrl: 'https://example.com/privacy' },
     }),
   };
   render(
@@ -165,8 +171,12 @@ it('shows inline terms before redirecting on modal-acceptance deployments @scena
     </MemoryRouter>,
   );
   expect(screen.getByRole('region')).toHaveTextContent('First paragraph.');
+  expect(screen.getByRole('link', { name: 'com_ui_privacy_policy' })).toHaveAttribute(
+    'href',
+    'https://example.com/privacy',
+  );
   expect(window.location.pathname).toBe('/librechat/login');
-  fireEvent.click(screen.getByRole('button', { name: 'com_ui_continue' }));
+  fireEvent.click(screen.getByRole('button', { name: 'com_auth_terms_accept' }));
   expect(window.location.pathname).toBe('/librechat/oauth/openid');
 });
 

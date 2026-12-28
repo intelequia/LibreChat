@@ -5,6 +5,7 @@ const {
   math,
   isEnabled,
   createResetPasswordController,
+  createPasswordResetRequestController,
   createAuthIdentityContext,
   confirmOpenIdEmailBinding,
   createOpenIDResponseDelivery,
@@ -16,6 +17,7 @@ const {
   OPENID_EXPIRY_BUFFER_SECONDS,
   clearCloudFrontCookies,
   createLocalRefreshHandler,
+  createRefreshUserLookup,
   generateTwoFactorSetupToken,
   getValidOpenIDReuseCredential,
   isTokenRetired,
@@ -49,6 +51,7 @@ const {
   generateRefreshToken,
 } = require('~/models');
 const { exchangeOboToken } = require('~/server/services/OboTokenService');
+const accountIsBanned = require('~/cache/accountBan');
 const { getRefreshTokenBridge } = require('~/server/services/RefreshTokenBridge');
 const {
   recoverOpenIDRefreshBridge,
@@ -75,7 +78,7 @@ const OPENID_REUSE_MAX_SESSION_AGE_MS = math(
 const registrationController = async (req, res) => {
   try {
     const response = await registerUser(req.body);
-    const { status, message } = response;
+    const { status, message, code } = response;
     /** Consume the invite only once the account exists. `registerUser` returns the same
      * 200 whether it created a user or found the email already in use, so the decision
      * rests on `userCreated` rather than the status. A failure to delete leaves a
@@ -91,7 +94,7 @@ const registrationController = async (req, res) => {
         );
       }
     }
-    res.status(status).send({ message });
+    res.status(status).send({ message, code });
   } catch (err) {
     logger.error('[registrationController]', getSafeErrorMetadata(err));
     return res.status(500).json({ message: 'Something went wrong' });
@@ -193,19 +196,7 @@ const withOpenIDResponseDelivery = createOpenIDResponseDelivery({
   logger,
 });
 
-const resetPasswordRequestController = async (req, res) => {
-  try {
-    const resetService = await requestPasswordReset(req);
-    if (resetService instanceof Error) {
-      return res.status(400).json(resetService);
-    } else {
-      return res.status(200).json(resetService);
-    }
-  } catch (e) {
-    logger.error('[resetPasswordRequestController]', getSafeErrorMetadata(e));
-    return res.status(400).json({ message: 'Something went wrong' });
-  }
-};
+const resetPasswordRequestController = createPasswordResetRequestController(requestPasswordReset);
 
 const resetPasswordController = createResetPasswordController({
   resetPassword,
@@ -215,11 +206,15 @@ const resetPasswordController = createResetPasswordController({
   updateUser,
 });
 
+/** A banned account reads as missing on every refresh path. */
+const getRefreshUser = createRefreshUserLookup({ getUserById, isBanned: accountIsBanned });
+
 const refreshLocalSession = createLocalRefreshHandler({
   endpoint: azureEndpoint,
   getAppConfig,
   userProjection: AUTH_REFRESH_USER_PROJECTION,
   getUserById,
+  isBanned: accountIsBanned,
   findSession,
   generateToken,
   generateRefreshToken,
@@ -279,7 +274,7 @@ const refreshController = async (req, res) => {
             },
             async (sendAuthorized) => {
               const user = await runAsSystem(async () =>
-                getUserById(reuseUserId, AUTH_REFRESH_USER_PROJECTION),
+                getRefreshUser(reuseUserId, AUTH_REFRESH_USER_PROJECTION),
               );
               if (
                 !user ||
@@ -324,7 +319,7 @@ const refreshController = async (req, res) => {
       }
 
       const refreshUser = await runAsSystem(async () =>
-        getUserById(refreshUserId, AUTH_REFRESH_USER_PROJECTION),
+        getRefreshUser(refreshUserId, AUTH_REFRESH_USER_PROJECTION),
       );
       if (!refreshUser) {
         clearSessionHintCookie(res);
@@ -366,10 +361,10 @@ const refreshController = async (req, res) => {
 
         if (error || !user) {
           logger.warn(
-            `[refreshController] Redirecting to /login: error=${error ?? 'null'}, user=${user ? 'exists' : 'null'}`,
+            `[refreshController] Refusing the refresh: error=${error ?? 'null'}, user=${user ? 'exists' : 'null'}`,
           );
           clearSessionHintCookie(res);
-          return res.status(401).redirect('/login');
+          return res.status(401).send('Unauthorized');
         }
 
         if (user._id.toString() !== refreshUser._id.toString()) {
@@ -381,14 +376,14 @@ const refreshController = async (req, res) => {
             },
           );
           clearSessionHintCookie(res);
-          return res.status(401).redirect('/login');
+          return res.status(401).send('Unauthorized');
         }
 
         if (
           !(await confirmOpenIdEmailBinding(refreshResult, claims.sub, openidIssuer, updateUser))
         ) {
           clearSessionHintCookie(res);
-          return res.status(401).redirect('/login');
+          return res.status(401).send('Unauthorized');
         }
 
         // Handle migration: update user with openidId if found by email without openidId
@@ -471,7 +466,7 @@ const refreshController = async (req, res) => {
         if (userId) {
           try {
             const bridgeUser = await runAsSystem(async () =>
-              getUserById(userId, AUTH_REFRESH_USER_PROJECTION),
+              getRefreshUser(userId, AUTH_REFRESH_USER_PROJECTION),
             );
             if (!bridgeUser) {
               clearSessionHintCookie(res);
@@ -563,6 +558,7 @@ const { picker: graphTokenController, download: sharePointDownloadController } =
     getConfig: getAppConfig,
     proxy: getProxyDispatcherForUrl,
     log: (metadata) => logger.error('[sharePoint] Integration request failed', metadata),
+    warn: (details) => logger.warn('[sharePoint] Rejected picker token', details),
   });
 
 module.exports = {

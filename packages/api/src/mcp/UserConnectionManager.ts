@@ -1,6 +1,7 @@
 import { logger } from '@librechat/data-schemas';
 import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
 import type { MCPClientCapabilityProfile } from './capabilities';
+import type { GraphTokenOptions } from '~/utils/graph';
 import type * as t from './types';
 import {
   applyRequestHeaders,
@@ -47,9 +48,12 @@ import { preProcessGraphTokens } from '~/utils/graph';
 import { detectOAuthRequirement } from '~/mcp/oauth';
 import { awaitOboOperation } from '~/mcp/oauth/obo';
 import { isMCPDomainAllowed } from '~/auth/domain';
+import { fingerprintUserVars } from '~/mcp/auth';
 import { getMCPRequestSignal } from './request';
 import { MCPConnection } from './connection';
+import { getServerProxy } from './proxy';
 import { mcpConfig } from './mcpConfig';
+import { UserCycles } from './cycles';
 import { isEnabled } from '~/utils';
 
 type PendingConnection = {
@@ -58,7 +62,7 @@ type PendingConnection = {
   directBearerRecoveryState: t.DirectBearerRecoveryState;
   configGeneration: string;
   guard: ConnectionCreationGuard;
-  customUserVars?: t.UserMCPConnectionOptions['customUserVars'];
+  savedValues: string;
   signal?: AbortSignal;
 };
 
@@ -104,21 +108,6 @@ type ConnectionMutationFence = {
   assertCurrent: (result?: MCPConnection) => void;
   release: () => void;
 };
-
-function sameCustomUserVars(
-  left: PendingConnection['customUserVars'],
-  right: PendingConnection['customUserVars'],
-): boolean {
-  if (left === right) return true;
-  if (!left || !right) return false;
-  const keys = Object.keys(left);
-  return (
-    keys.length === Object.keys(right).length &&
-    keys.every(
-      (key) => Object.prototype.hasOwnProperty.call(right, key) && left[key] === right[key],
-    )
-  );
-}
 
 /** Signals that a teardown fenced an in-flight creation before it could finish. */
 class ConnectionCreationCancelledError extends Error {
@@ -183,6 +172,8 @@ export abstract class UserConnectionManager {
     t.DirectBearerRecoveryState
   >();
 
+  /** Reconnect counts of user connections, kept across the connections they replace. */
+  protected readonly cycles: UserCycles = new UserCycles();
   private readonly connectionBorrowers = new WeakMap<MCPConnection, number>();
   private readonly connectionBorrowerDrainWaiters = new WeakMap<MCPConnection, Set<() => void>>();
   private readonly deferredConnectionDisposalHolds = new WeakMap<MCPConnection, number>();
@@ -197,6 +188,8 @@ export abstract class UserConnectionManager {
   protected readonly toolPublicationGenerations: WeakMap<MCPConnection, string> = new WeakMap();
   /** Binds a durable connection to the stored config that created it, independently of Redis. */
   protected readonly toolConfigGenerations: WeakMap<MCPConnection, string> = new WeakMap();
+  /** Fingerprint of the user's saved values each connection, or attempt at one, was opened with. */
+  private readonly savedValues: WeakMap<object, string> = new WeakMap();
   /** Limits Redis lease refreshes while ensuring active connections cannot outlive their lease. */
   private readonly toolPublicationLeaseRefreshes: WeakMap<MCPConnection, number> = new WeakMap();
   /** Coalesces concurrent activity updates for the same durable connection. */
@@ -214,6 +207,22 @@ export abstract class UserConnectionManager {
   /** Returns the config identity captured when a durable connection was created. */
   public getToolConfigGeneration(connection: MCPConnection): string | undefined {
     return this.toolConfigGenerations.get(connection);
+  }
+
+  /**
+   * Whether a connection was opened with other saved values than the caller holds now. A caller
+   * that passes none did not read them, so it cannot tell.
+   */
+  protected hasOtherSavedValues(
+    connection: object,
+    customUserVars: Record<string, string> | undefined,
+  ): boolean {
+    const opened = this.savedValues.get(connection);
+    return (
+      customUserVars !== undefined &&
+      opened !== undefined &&
+      opened !== fingerprintUserVars(customUserVars)
+    );
   }
 
   /** Whether distributed lease renewal marked this durable connection as superseded. */
@@ -374,7 +383,7 @@ export abstract class UserConnectionManager {
     serverName: string,
     capabilityProfile: MCPClientCapabilityProfile,
     pending?: PendingConnection,
-    customUserVars?: PendingConnection['customUserVars'],
+    savedValues?: string,
   ): ConnectionMutationFence {
     const key = getUserConnectionKey(userId, serverName, capabilityProfile);
     const guard: ConnectionCreationGuard = {
@@ -395,7 +404,7 @@ export abstract class UserConnectionManager {
           this.userConnections
             .get(userId)
             ?.get(getMCPConnectionPoolKey(serverName, capabilityProfile)) === result &&
-          sameCustomUserVars(pending.customUserVars, customUserVars)
+          pending.savedValues === savedValues
         ) {
           return;
         }
@@ -631,7 +640,11 @@ export abstract class UserConnectionManager {
         | MCPConnection
         | undefined;
       if (existing) {
-        if (!config || (config.updatedAt && existing.isStale(config.updatedAt))) {
+        if (
+          !config ||
+          (config.updatedAt && existing.isStale(config.updatedAt)) ||
+          this.hasOtherSavedValues(existing, opts.customUserVars)
+        ) {
           requestScopedConnections.connections.delete(requestConnectionKey);
           await this.disposeEvictedConnection(existing, `[MCP][User: ${userId}]`);
         } else {
@@ -668,6 +681,17 @@ export abstract class UserConnectionManager {
       const pending = requestScopedConnections.pending.get(requestConnectionKey) as
         | Promise<MCPConnection>
         | undefined;
+      if (pending && this.hasOtherSavedValues(pending, opts.customUserVars)) {
+        await this.waitForConnectionRecovery(
+          pending.then(
+            () => undefined,
+            () => undefined,
+          ),
+          opts.signal,
+        );
+        opts.signal?.throwIfAborted();
+        return this.getUserConnection({ ...opts, directBearerRecoveryState });
+      }
       if (pending) {
         logger.debug(`[MCP][User: ${userId}] Joining in-flight request-scoped connection attempt`);
         const connection = sharedCreation
@@ -730,6 +754,7 @@ export abstract class UserConnectionManager {
         requestConnectionKey,
         connectionPromise as Promise<unknown>,
       );
+      this.savedValues.set(connectionPromise, fingerprintUserVars(opts.customUserVars));
       this.requestPendingDirectBearerRecoveryStates.set(
         connectionPromise,
         directBearerRecoveryState,
@@ -743,6 +768,7 @@ export abstract class UserConnectionManager {
     const clearCooldown = forceNew === true;
 
     const lockKey = getUserConnectionKey(userId, serverName, capabilityProfile);
+    const savedValues = fingerprintUserVars(opts.customUserVars);
 
     if (!forceNewConnection) {
       const pending = this.pendingConnections.get(lockKey);
@@ -764,9 +790,21 @@ export abstract class UserConnectionManager {
           serverName,
           capabilityProfile,
           pending,
-          opts.customUserVars,
+          savedValues,
         );
         try {
+          if (opts.customUserVars !== undefined && pending.savedValues !== savedValues) {
+            await this.waitForConnectionRecovery(
+              pending.promise.then(
+                () => undefined,
+                () => undefined,
+              ),
+              opts.signal,
+            );
+            opts.signal?.throwIfAborted();
+            mutationFence.assertCurrent();
+            return this.getUserConnection(opts);
+          }
           await pending.oauth.add({
             oauthStart: opts.oauthStart,
             oauthEnd: opts.oauthEnd,
@@ -839,7 +877,7 @@ export abstract class UserConnectionManager {
         directBearerRecoveryState,
         configGeneration,
         guard: creationGuard,
-        customUserVars: opts.customUserVars,
+        savedValues,
         signal: opts.signal,
       });
     }
@@ -931,6 +969,7 @@ export abstract class UserConnectionManager {
     }
     if (clearCooldown) {
       MCPConnection.clearCooldown(serverName);
+      this.cycles.clear(userId, serverName);
     }
     const now = Date.now();
 
@@ -949,6 +988,18 @@ export abstract class UserConnectionManager {
         preservedCreation: creationGuard,
         capabilityProfile,
       });
+      connection = undefined;
+    }
+    if (connection && this.hasOtherSavedValues(connection, customUserVars)) {
+      logger.info(
+        `[MCP][User: ${userId}][${serverName}] Saved values changed, disconnecting stale connection`,
+      );
+      await this.disconnectUserConnection(userId, serverName, {
+        preservedCreation: creationGuard,
+        adoptPendingResult: true,
+        capabilityProfile,
+      });
+      this.assertCreationNotCancelled(creationGuard, userId, serverName);
       connection = undefined;
     }
     if (
@@ -1058,12 +1109,20 @@ export abstract class UserConnectionManager {
       if (usesDirectOpenIDBearerRecovery(config)) {
         directBearerRecoveryState.resolvedConfig = bearerConfig;
       }
+      const graph = {
+        signal,
+        serverName,
+        graphTokenResolver,
+        oboIdentityContext,
+        upstreamTokenProvider,
+        upstreamTokenProviderResolver,
+      };
       const runtimeConfig = await this.applyRuntimeOAuthDetection({
         config: bearerConfig,
         user,
         customUserVars,
         requestBody,
-        graphTokenResolver,
+        graph,
       });
       const registry = MCPServersRegistry.getInstance();
       const { allowedDomains, allowedAddresses, useSSRFProtection, mcpApps } =
@@ -1073,7 +1132,7 @@ export abstract class UserConnectionManager {
         user,
         customUserVars,
         requestBody,
-        graphTokenResolver,
+        graph,
         allowedDomains,
         allowedAddresses,
         logPrefix: `[MCP][User: ${userId}]`,
@@ -1091,6 +1150,7 @@ export abstract class UserConnectionManager {
         allowedDomains,
         allowedAddresses,
         ephemeralConnection,
+        cycles: this.cycles.for(userId, serverName),
         capabilityProfile,
         ...(capabilityProfile === MCP_APPS_CAPABILITY_PROFILE && {
           operationLimits: mcpApps.operationLimits,
@@ -1185,6 +1245,7 @@ export abstract class UserConnectionManager {
       }
 
       connection = await MCPConnectionFactory.create(basic, connectionOptions);
+      this.savedValues.set(connection, fingerprintUserVars(customUserVars));
 
       this.assertCreationNotCancelled(creationGuard, userId, serverName);
 
@@ -1383,13 +1444,14 @@ export abstract class UserConnectionManager {
     user,
     customUserVars,
     requestBody,
-    graphTokenResolver,
+    graph,
   }: {
     config: t.ParsedServerConfig;
     user?: t.UserMCPConnectionOptions['user'];
     customUserVars?: Record<string, string>;
     requestBody?: t.UserMCPConnectionOptions['requestBody'];
-    graphTokenResolver?: t.UserMCPConnectionOptions['graphTokenResolver'];
+    /** Where a token for Microsoft Graph comes from. */
+    graph?: GraphTokenOptions;
   }): Promise<t.ParsedServerConfig> {
     /** Mirrors the factory's entry-point normalization; without it this
      *  validation pass would inspect a different header map than the one the
@@ -1401,8 +1463,8 @@ export abstract class UserConnectionManager {
       dbSourced || isPluginSourced(runtimeConfig)
         ? runtimeConfig
         : await preProcessGraphTokens(runtimeConfig, {
+            ...graph,
             user,
-            graphTokenResolver,
             scopes: process.env.GRAPH_API_SCOPES,
           });
 
@@ -1420,7 +1482,7 @@ export abstract class UserConnectionManager {
     user,
     customUserVars,
     requestBody,
-    graphTokenResolver,
+    graph,
     allowedDomains,
     allowedAddresses,
     logPrefix,
@@ -1429,7 +1491,7 @@ export abstract class UserConnectionManager {
     user?: t.UserMCPConnectionOptions['user'];
     customUserVars?: Record<string, string>;
     requestBody?: t.UserMCPConnectionOptions['requestBody'];
-    graphTokenResolver?: t.UserMCPConnectionOptions['graphTokenResolver'];
+    graph?: GraphTokenOptions;
     allowedDomains?: string[] | null;
     allowedAddresses?: string[] | null;
     logPrefix: string;
@@ -1439,7 +1501,7 @@ export abstract class UserConnectionManager {
       user,
       customUserVars,
       requestBody,
-      graphTokenResolver,
+      graph,
     });
 
     if (!resolvedConfig.url) {
@@ -1469,13 +1531,13 @@ export abstract class UserConnectionManager {
     user,
     customUserVars,
     requestBody,
-    graphTokenResolver,
+    graph,
   }: {
     config: t.ParsedServerConfig;
     user?: t.UserMCPConnectionOptions['user'];
     customUserVars?: Record<string, string>;
     requestBody?: t.UserMCPConnectionOptions['requestBody'];
-    graphTokenResolver?: t.UserMCPConnectionOptions['graphTokenResolver'];
+    graph?: GraphTokenOptions;
   }): Promise<t.ParsedServerConfig> {
     if (
       config.requiresOAuth != null ||
@@ -1490,7 +1552,7 @@ export abstract class UserConnectionManager {
       user,
       customUserVars,
       requestBody,
-      graphTokenResolver,
+      graph,
     });
 
     if (!resolvedConfig.url || hasRuntimeUrlPlaceholders(resolvedConfig)) {
@@ -1517,6 +1579,7 @@ export abstract class UserConnectionManager {
       resolvedConfig.url,
       allowedDomains,
       allowedAddresses,
+      getServerProxy(resolvedConfig),
     );
 
     return {

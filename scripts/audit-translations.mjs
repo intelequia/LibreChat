@@ -13,7 +13,7 @@ const spanishPath = path.join(rootDir, 'client', 'src', 'locales', 'es', 'transl
 const librechatConfigPath = path.join(rootDir, 'librechat.yaml');
 const placeholderPattern = /\{\{[^{}]+\}\}|\{[^{}]+\}|%[-+0-9.#]*[a-zA-Z]/g;
 const defaultBatchSize = 40;
-const defaultModelName = 'gpt-4.1-nano';
+const defaultModelName = 'gpt-6-luna';
 
 dotenv.config({ path: path.join(rootDir, '.env') });
 
@@ -24,7 +24,7 @@ Options:
   --azure                  Ask Azure OpenAI to review Spanish values semantically
   --only-suspicious        With --azure, review only locally flagged values
   --translate-missing      Translate missing English keys into Spanish with Azure
-  --model <deployment>     Azure deployment; defaults to the YAML gpt-4.1-nano deployment
+  --model <deployment>     Azure deployment; defaults to the YAML gpt-6-luna deployment
   --batch-size <number>    Azure request batch size (default: ${defaultBatchSize})
   --limit <number>         Limit the number of values sent to Azure
   --omit-temperature       Omit temperature for models that only support the default

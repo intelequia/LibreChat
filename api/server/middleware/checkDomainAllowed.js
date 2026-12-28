@@ -1,10 +1,8 @@
 const { logger } = require('@librechat/data-schemas');
-const {
-  getAppConfigOptionsFromUser,
-  isEmailDomainAllowed,
-  redirectOpenIDResult,
-} = require('@librechat/api');
+const { ErrorTypes } = require('librechat-data-provider');
+const { getAppConfigOptionsFromUser, isEmailDomainAllowed } = require('@librechat/api');
 const { getAppConfig } = require('~/server/services/Config');
+const { redirectOAuthFailure } = require('./oauthNavigation');
 
 /**
  * Checks the domain's social login is allowed
@@ -24,22 +22,14 @@ const checkDomainAllowed = async (req, res, next) => {
 
     if (email && !isEmailDomainAllowed(email, appConfig?.registration?.allowedDomains)) {
       logger.error(`[Social Login] [Social Login not allowed] [Email: ${email}]`);
-      redirectOpenIDResult(res, {
-        clientDomain: process.env.DOMAIN_CLIENT,
-        redirectUri: '/login',
-        error: 'auth_failed',
-      });
+      redirectOAuthFailure(res, ErrorTypes.AUTH_FAILED);
       return;
     }
 
     next();
   } catch (error) {
     logger.error('[checkDomainAllowed] Error checking domain:', error);
-    redirectOpenIDResult(res, {
-      clientDomain: process.env.DOMAIN_CLIENT,
-      redirectUri: '/login',
-      error: 'auth_failed',
-    });
+    redirectOAuthFailure(res, ErrorTypes.AUTH_FAILED);
   }
 };
 
