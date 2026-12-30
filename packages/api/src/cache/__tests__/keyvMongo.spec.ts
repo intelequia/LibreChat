@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { Collection } from 'mongodb';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 import keyvMongo from '../keyvMongo';
 
@@ -33,6 +34,24 @@ describe('KeyvMongo key index', () => {
 
     await waitFor(async () => (await keyIndexNames('keyv_indexed')).length === 1);
     await expect(store.get('ban:user-1')).resolves.toBe('value');
+  });
+
+  it('reuses an existing unique key index', async () => {
+    await mongoose.connect(mongoServer.getUri());
+    const collection = mongoose.connection.db!.collection('keyv_unique_indexed');
+    await collection.createIndex({ key: 1 }, { unique: true });
+
+    const createIndex = jest.spyOn(Collection.prototype, 'createIndex');
+    try {
+      const store = new KeyvMongo({ collection: 'keyv_unique_indexed' });
+      await store.set('ban:user-1', 'value');
+
+      expect(createIndex).not.toHaveBeenCalledWith({ key: 1 });
+      await expect(store.get('ban:user-1')).resolves.toBe('value');
+      await expect(keyIndexNames('keyv_unique_indexed')).resolves.toEqual(['key_1']);
+    } finally {
+      createIndex.mockRestore();
+    }
   });
 
   it('builds no index when the deployment disables auto indexing', async () => {

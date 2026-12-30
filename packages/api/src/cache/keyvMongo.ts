@@ -1,6 +1,6 @@
 import mongoose from 'mongoose';
 import { EventEmitter } from 'events';
-import { GridFSBucket } from 'mongodb';
+import { GridFSBucket, MongoServerError } from 'mongodb';
 import { buildIndexWithRetry, logger } from '@librechat/data-schemas';
 import type { Db, ReadPreference, Collection } from 'mongodb';
 
@@ -25,6 +25,31 @@ interface CollectionClient {
 type Client = GridFSClient | CollectionClient;
 
 const storeMap = new Map<string, Client>();
+
+async function ensureKeyIndex(store: Collection): Promise<string> {
+  try {
+    const indexes = await store.indexes();
+    const existing = indexes.find((index) => {
+      const keys = Object.entries(index.key);
+      return (
+        keys.length === 1 &&
+        keys[0][0] === 'key' &&
+        keys[0][1] === 1 &&
+        !index.partialFilterExpression &&
+        !index.collation
+      );
+    });
+    if (existing) {
+      return existing.name ?? 'key_1';
+    }
+  } catch (error: unknown) {
+    if (!(error instanceof MongoServerError && error.code === 26)) {
+      throw error;
+    }
+  }
+
+  return store.createIndex({ key: 1 });
+}
 
 class KeyvMongoCustom extends EventEmitter {
   private opts: KeyvMongoOptions;
@@ -80,7 +105,7 @@ class KeyvMongoCustom extends EventEmitter {
          *  Built in the background, and skipped when the deployment disables auto indexing. */
         if (mongoose.connection.config?.autoIndex !== false) {
           buildIndexWithRetry(
-            () => store.createIndex({ key: 1 }),
+            () => ensureKeyIndex(store),
             `KeyvMongo "${collection}" key index`,
           ).catch((error: unknown) => {
             logger.warn(`[KeyvMongo] Could not index "${collection}" by key`, error);
