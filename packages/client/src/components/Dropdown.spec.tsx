@@ -49,6 +49,26 @@ describe('Dropdown accessible name', () => {
   });
 });
 
+describe('Dropdown selected-value wrapping', () => {
+  it('wraps long selected and option labels when requested', () => {
+    const label = 'A long parameter value that should stay readable';
+    render(
+      <Dropdown
+        value="long"
+        options={[{ value: 'long', label }]}
+        ariaLabel="Parameter"
+        wrapValue
+      />,
+    );
+
+    const labels = screen.getAllByText(label);
+    expect(labels).toHaveLength(2);
+    for (const value of labels) {
+      expect(value).toHaveClass('whitespace-normal', 'wrap-anywhere');
+    }
+  });
+});
+
 describe('Dropdown shape', () => {
   const trigger = () => screen.getByRole('combobox', { name: 'Clock Format' });
 

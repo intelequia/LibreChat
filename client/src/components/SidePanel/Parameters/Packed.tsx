@@ -44,7 +44,7 @@ function Cell({
     return (
       <div
         className={cn(
-          'flex h-full flex-col gap-2',
+          'flex h-full min-w-0 flex-col gap-2',
           cell.settings.length > 1 ? 'justify-between' : 'justify-end',
         )}
       >
@@ -65,7 +65,7 @@ function Cell({
   const [{ key, default: defaultValue, ...rest }] = cell.settings;
   /** The slot stretches its control to the row, so fields whose labels wrap
    *  differently still line their inputs up. */
-  const className = cn('*:h-full', cell.units > 1 && 'col-span-2');
+  const className = cn('min-w-0 *:h-full', cell.units > 1 && 'col-span-2');
   if (rest.component === ComponentTypes.Tags) {
     return (
       <div className={className}>
@@ -125,7 +125,7 @@ function Segment({
           )}
         </span>
       )}
-      <div className={cn('grid flex-1 gap-x-4', COLUMNS[segment.units])}>
+      <div className={cn('grid min-w-0 flex-1 gap-x-4', COLUMNS[segment.units])}>
         {segment.cells.map((cell) => (
           <Cell key={cell.id} cell={cell} setOption={setOption} conversation={conversation} />
         ))}

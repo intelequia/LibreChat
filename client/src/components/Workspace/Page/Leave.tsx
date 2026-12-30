@@ -44,21 +44,28 @@ export default function Leave({
           </OGDialogDescription>
         </OGDialogHeader>
         {canSave ? (
-          <div className="flex flex-col-reverse gap-2 pt-2 sm:flex-row sm:items-center">
+          <div className="grid grid-cols-1 gap-2 pt-2 sm:grid-cols-2">
             <Button
               type="button"
               variant="destructive-soft"
               onClick={onDiscard}
               disabled={isSaving}
+              className="w-full"
             >
               {localize('com_agents_editor_leave_discard')}
             </Button>
             <OGDialogClose asChild>
-              <Button type="button" variant="outline" className="sm:ms-auto">
+              <Button type="button" variant="outline" className="w-full">
                 {localize('com_agents_editor_leave_keep')}
               </Button>
             </OGDialogClose>
-            <Button type="button" variant="submit" onClick={onSave} disabled={isSaving}>
+            <Button
+              type="button"
+              variant="submit"
+              onClick={onSave}
+              disabled={isSaving}
+              className="w-full sm:col-span-2 sm:w-auto sm:justify-self-end"
+            >
               {localize('com_agents_editor_leave_save')}
             </Button>
           </div>

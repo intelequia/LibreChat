@@ -166,16 +166,16 @@ function DynamicSlider({
   return (
     <div
       className={cn(
-        'flex flex-col items-center justify-start gap-2',
+        'flex min-w-0 flex-col items-center justify-start gap-2',
         columnSpan != null ? `col-span-${columnSpan}` : 'col-span-full',
       )}
     >
-      <div className="grid h-full w-full content-between items-center gap-2">
-        <div className="flex w-full items-center justify-between">
-          <span className="flex items-center gap-1">
+      <div className="grid h-full w-full min-w-0 content-between items-center gap-2">
+        <div className="flex w-full min-w-0 items-center justify-between gap-1">
+          <span className="flex min-w-0 flex-1 items-center gap-1">
             <Label
               htmlFor={`${settingKey}-dynamic-setting`}
-              className="text-start text-xs font-medium wrap-break-word"
+              className="min-w-0 text-start text-xs font-medium wrap-anywhere"
             >
               {labelCode ? (localize(label as TranslationKeys) ?? label) : label || settingKey}{' '}
               {showDefault && (
@@ -204,7 +204,7 @@ function DynamicSlider({
                 defaultTextProps,
                 cn(
                   optionText,
-                  'reset-rc-number-input reset-rc-number-input-text-right group-hover/temp:border-border-light h-auto w-12 border-0 py-1 text-xs',
+                  'reset-rc-number-input reset-rc-number-input-text-right group-hover/temp:border-border-light h-auto w-12 shrink-0 border-0 py-1 text-xs',
                 ),
               )}
             />
@@ -219,7 +219,7 @@ function DynamicSlider({
                 defaultTextProps,
                 cn(
                   optionText,
-                  'reset-rc-number-input group-hover/temp:border-border-light h-auto w-14 border-0 py-1 pl-1 text-center text-xs',
+                  'reset-rc-number-input group-hover/temp:border-border-light h-auto w-14 shrink-0 border-0 py-1 pl-1 text-center text-xs',
                 ),
               )}
             />

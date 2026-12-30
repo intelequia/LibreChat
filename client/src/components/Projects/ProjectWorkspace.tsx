@@ -53,6 +53,7 @@ import store from '~/store';
 type ChatSortField = 'updatedAt' | 'createdAt';
 
 const SKELETON_CHAT_WIDTHS = ['w-44', 'w-56', 'w-48', 'w-60', 'w-40', 'w-52', 'w-56', 'w-44'];
+const PROJECT_SECTION_CARD = 'min-w-0 rounded-xl border border-border-light bg-surface-primary p-4';
 
 /** Matches the final two-column desktop and stacked phone layout so content lands without shift. */
 /** A section's heading row, as tall as with the button it carries. */
@@ -81,13 +82,13 @@ function ProjectWorkspaceSkeleton({ label, panel }: { label: string; panel: bool
       </div>
       <div
         className={cn(
-          'flex min-h-0 flex-1 flex-col gap-8',
+          'flex min-h-0 flex-1 flex-col gap-4',
           !panel &&
-            'lg:grid lg:grid-cols-[minmax(0,1fr)_minmax(17rem,22rem)] lg:gap-12 xl:grid-cols-[minmax(0,1fr)_minmax(18rem,24rem)]',
+            'lg:grid lg:grid-cols-[minmax(0,1fr)_minmax(17rem,22rem)] lg:gap-6 xl:grid-cols-[minmax(0,1fr)_minmax(18rem,24rem)]',
         )}
         aria-hidden="true"
       >
-        <div className="flex flex-col gap-3">
+        <div className={cn('flex flex-col gap-3', PROJECT_SECTION_CARD)}>
           <SkeletonHeading width="w-14" />
           <div className="flex flex-col">
             {SKELETON_CHAT_WIDTHS.map((widthClass, index) => (
@@ -100,8 +101,8 @@ function ProjectWorkspaceSkeleton({ label, panel }: { label: string; panel: bool
             ))}
           </div>
         </div>
-        <div className="flex flex-col gap-8">
-          <div className="flex flex-col gap-2.5">
+        <div className="flex min-w-0 flex-col gap-4">
+          <div className={cn('flex flex-col gap-2.5', PROJECT_SECTION_CARD)}>
             <SkeletonHeading width="w-20" />
             <div className="text-sm leading-relaxed">
               {['w-full', 'w-11/12', 'w-4/5'].map((widthClass) => (
@@ -113,7 +114,7 @@ function ProjectWorkspaceSkeleton({ label, panel }: { label: string; panel: bool
               ))}
             </div>
           </div>
-          <div className="flex flex-col gap-3">
+          <div className={cn('flex flex-col gap-3', PROJECT_SECTION_CARD)}>
             <SkeletonHeading width="w-12" />
             <FilesSkeleton />
           </div>
@@ -548,17 +549,18 @@ export default function ProjectWorkspace({ panel }: { panel?: Panel }) {
       <div
         className={cn(
           /* The inset keeps the focus ring of a button at the edge from being cut off. */
-          '-mx-1 -mt-1 flex min-h-0 flex-1 flex-col gap-8 overflow-y-auto px-1 pt-1 pb-4',
+          '-mx-1 -mt-1 flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-1 pt-1 pb-4',
           !panel && 'lg:overflow-hidden lg:pb-0',
           !panel &&
             hasDetailsColumn &&
-            'lg:grid lg:grid-cols-[minmax(0,1fr)_minmax(17rem,22rem)] lg:gap-12 xl:grid-cols-[minmax(0,1fr)_minmax(18rem,24rem)]',
+            'lg:grid lg:grid-cols-[minmax(0,1fr)_minmax(17rem,22rem)] lg:gap-6 xl:grid-cols-[minmax(0,1fr)_minmax(18rem,24rem)]',
         )}
       >
         <section
           id={`${prefix}-chats`}
           className={cn(
             'flex min-w-0 flex-col',
+            PROJECT_SECTION_CARD,
             /* Above the details it is as tall as its chats, so nothing blank parts the two. */
             hasDetailsColumn ? 'shrink-0' : 'min-h-[24rem] flex-1',
             !panel && 'lg:min-h-0 lg:flex-1',
@@ -629,13 +631,13 @@ export default function ProjectWorkspace({ panel }: { panel?: Panel }) {
           <div
             id={`${prefix}-details`}
             className={cn(
-              'flex min-w-0 flex-col gap-8',
+              'flex min-w-0 flex-col gap-4',
               !panel && 'lg:-mx-1 lg:-mt-1 lg:min-h-0 lg:overflow-y-auto lg:px-1 lg:pt-1',
             )}
           >
             {hasInstructions && (
               <section
-                className="flex min-w-0 flex-col gap-2.5"
+                className={cn('flex min-w-0 flex-col gap-2.5', PROJECT_SECTION_CARD)}
                 aria-labelledby={`${prefix}-instructions-heading`}
               >
                 <div className="flex items-center justify-between gap-2">
@@ -696,12 +698,14 @@ export default function ProjectWorkspace({ panel }: { panel?: Panel }) {
             )}
 
             {hasFiles && (
-              <ProjectResources
-                headingId={`${prefix}-resources-heading`}
-                key={project._id}
-                project={project}
-                canEdit={canEdit}
-              />
+              <div className={PROJECT_SECTION_CARD}>
+                <ProjectResources
+                  headingId={`${prefix}-resources-heading`}
+                  key={project._id}
+                  project={project}
+                  canEdit={canEdit}
+                />
+              </div>
             )}
           </div>
         )}

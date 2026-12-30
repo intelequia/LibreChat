@@ -74,17 +74,17 @@ function DynamicCombobox({
   return (
     <div
       className={cn(
-        'flex flex-col items-center justify-start gap-6',
+        'flex min-w-0 flex-col items-center justify-start gap-6',
         columnSpan != null ? `col-span-${columnSpan}` : 'col-span-full',
       )}
     >
-      <div className="grid h-full w-full content-between items-center gap-2">
+      <div className="grid h-full w-full min-w-0 content-between items-center gap-2">
         {showLabel === true && (
-          <div className="flex w-full justify-between">
-            <span className="flex items-center gap-1">
+          <div className="flex w-full min-w-0 justify-between">
+            <span className="flex min-w-0 flex-1 items-center gap-1">
               <Label
                 htmlFor={`${settingKey}-dynamic-combobox`}
-                className="text-start text-xs font-medium"
+                className="min-w-0 text-start text-xs font-medium"
               >
                 {labelCode ? (localize(label as TranslationKeys) ?? label) : label || settingKey}
                 {showDefault && (
@@ -118,6 +118,7 @@ function DynamicCombobox({
           setValue={handleChange}
           items={items}
           SelectIcon={SelectIcon}
+          wrapValue
         />
       </div>
     </div>

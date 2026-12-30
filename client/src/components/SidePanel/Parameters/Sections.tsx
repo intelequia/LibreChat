@@ -27,11 +27,11 @@ export function SectionHeading({
     <h3
       id={id}
       className={cn(
-        'text-text-secondary flex items-center gap-1.5 text-xs font-semibold tracking-wide uppercase',
+        'text-text-secondary flex min-w-0 flex-wrap items-center gap-1.5 text-xs leading-tight font-semibold tracking-wide uppercase',
         className,
       )}
     >
-      <span className="truncate">{localize(label)}</span>
+      <span className="min-w-0 wrap-anywhere">{localize(label)}</span>
       {changed > 0 && (
         <>
           <span
@@ -73,9 +73,9 @@ export function Section({
     webSearchNotice != null && section.settings.some((setting) => setting.key === 'web_search');
 
   return (
-    <section aria-labelledby={headingId} className={className}>
+    <section aria-labelledby={headingId} className={cn('min-w-0', className)}>
       <SectionHeading id={headingId} label={section.label} changed={changed} className="mb-2" />
-      <div className="grid grid-cols-2 gap-x-3 gap-y-2.5">
+      <div className="grid min-w-0 grid-cols-2 gap-x-3 gap-y-2.5">
         {section.settings.map((setting) => {
           const Component = componentMapping[setting.component];
           if (!Component) {
@@ -92,7 +92,10 @@ export function Section({
           return (
             <div
               key={key}
-              className={cn('*:h-full', isWideParameter(setting) ? 'col-span-2' : 'col-span-1')}
+              className={cn(
+                'min-w-0 *:h-full',
+                isWideParameter(setting) ? 'col-span-2' : 'col-span-1',
+              )}
             >
               <Component
                 settingKey={key}

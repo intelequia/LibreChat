@@ -45,6 +45,8 @@ interface ControlComboboxProps {
   /** Optional controls beside the search field, outside the option list. */
   searchActions?: React.ReactNode;
   selectPlaceholder?: string;
+  /** Let the selected value wrap instead of truncating to one line. */
+  wrapValue?: boolean;
   isCollapsed: boolean;
   SelectIcon?: React.ReactNode;
   containerClassName?: string;
@@ -104,6 +106,7 @@ function ControlCombobox({
   searchAriaLabel,
   searchActions,
   selectPlaceholder,
+  wrapValue = false,
   containerClassName,
   isCollapsed,
   SelectIcon,
@@ -281,6 +284,7 @@ function ControlCombobox({
           variant === 'field' &&
             cn(fieldControl, 'hover:bg-surface-hover popup-open:bg-surface-hover justify-start'),
           className,
+          !isCollapsed && wrapValue && 'min-h-theme-target h-auto',
         )}
       >
         {SelectIcon != null && iconSide === 'left' && (
@@ -289,7 +293,10 @@ function ControlCombobox({
         {!isCollapsed && (
           <>
             <span
-              className="grow truncate text-start"
+              className={cn(
+                'min-w-0 grow text-start',
+                wrapValue ? 'wrap-anywhere whitespace-normal' : 'truncate',
+              )}
               title={(displayValue != null ? displayValue : selectedValue) || undefined}
             >
               {displayValue != null

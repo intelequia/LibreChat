@@ -125,7 +125,7 @@ function ToolCardImpl({
       className={cn(
         'group touch:h-36 relative flex h-32 w-full flex-col overflow-hidden rounded-2xl border',
         selected
-          ? 'border-status-success bg-status-success/10 shadow-xs'
+          ? 'border-accent-primary bg-accent-primary/10 shadow-xs'
           : 'border-border-light hover:border-border-medium hover:bg-surface-tertiary bg-transparent hover:shadow-xs',
       )}
     >
@@ -158,7 +158,7 @@ function ToolCardImpl({
               </p>
               {selected && (
                 <span
-                  className="bg-status-success-strong text-text-on-status flex size-5 shrink-0 items-center justify-center rounded-full"
+                  className="bg-accent-primary text-surface-primary flex size-5 shrink-0 items-center justify-center rounded-full"
                   aria-hidden="true"
                 >
                   <Check className="size-3" strokeWidth={3} />

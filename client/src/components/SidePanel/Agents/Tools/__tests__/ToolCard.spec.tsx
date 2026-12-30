@@ -51,10 +51,10 @@ describe('ToolCard', () => {
 
   test('selected cards expose aria-pressed=true', () => {
     render(<ToolCard item={skill} selected onToggle={jest.fn()} />);
-    expect(screen.getByRole('button', { name: /Reviewer/ })).toHaveAttribute(
-      'aria-pressed',
-      'true',
-    );
+    const button = screen.getByRole('button', { name: /Reviewer/ });
+    expect(button).toHaveAttribute('aria-pressed', 'true');
+    expect(button.parentElement).toHaveClass('border-accent-primary', 'bg-accent-primary/10');
+    expect(button.querySelector('span.bg-accent-primary')).toHaveClass('text-surface-primary');
   });
 
   test('renders a verified badge for built-ins', () => {

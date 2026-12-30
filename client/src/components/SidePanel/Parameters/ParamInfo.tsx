@@ -17,5 +17,9 @@ export default function ParamInfo({
   const text = descriptionCode
     ? localize(description as TranslationKeys) || description
     : description;
-  return <InfoHoverCard text={text} />;
+  return (
+    <span className="shrink-0">
+      <InfoHoverCard text={text} />
+    </span>
+  );
 }

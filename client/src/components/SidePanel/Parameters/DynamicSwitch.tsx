@@ -54,7 +54,7 @@ function DynamicSwitch({
   return (
     <div
       className={cn(
-        'flex',
+        'flex min-w-0',
         !inline && 'flex-col items-center justify-start gap-6',
         !inline && (columnSpan != null ? `col-span-${columnSpan}` : 'col-span-full'),
       )}
@@ -63,14 +63,14 @@ function DynamicSwitch({
         className={
           inline
             ? 'flex min-h-6 w-full items-center justify-between gap-3'
-            : 'grid h-full w-full content-between items-center gap-2'
+            : 'grid h-full w-full min-w-0 content-between items-center gap-2'
         }
       >
-        <div className="flex min-w-0 justify-between">
-          <span className="flex items-center gap-1">
+        <div className="flex min-w-0 flex-1 justify-between">
+          <span className="flex min-w-0 flex-1 items-center gap-1">
             <Label
               htmlFor={`${settingKey}-dynamic-switch`}
-              className="text-start text-xs font-medium break-words"
+              className="min-w-0 text-start text-xs font-medium wrap-anywhere"
             >
               {labelCode ? (localize(label as TranslationKeys) ?? label) : label || settingKey}{' '}
               {showDefault && (
@@ -88,7 +88,7 @@ function DynamicSwitch({
           checked={selectedValue}
           onCheckedChange={handleCheckedChange}
           disabled={readonly || routeIsForced}
-          className="flex"
+          className="flex shrink-0"
           aria-label={
             labelCode ? (localize(label as TranslationKeys) ?? label) : label || settingKey
           }

@@ -104,16 +104,16 @@ function DynamicTags({
 
   return (
     <div
-      className={`flex flex-col items-center justify-start gap-6 ${
+      className={`flex min-w-0 flex-col items-center justify-start gap-6 ${
         columnSpan != null ? `col-span-${columnSpan}` : 'col-span-full'
       }`}
     >
-      <div className="grid h-full w-full content-between items-center gap-2">
-        <div className="flex w-full justify-between">
-          <span className="flex items-center gap-1">
+      <div className="grid h-full w-full min-w-0 content-between items-center gap-2">
+        <div className="flex w-full min-w-0 justify-between">
+          <span className="flex min-w-0 flex-1 items-center gap-1">
             <Label
               htmlFor={`${settingKey}-dynamic-input`}
-              className="text-start text-xs font-medium"
+              className="min-w-0 text-start text-xs font-medium"
             >
               {labelCode ? (localize(label as TranslationKeys) ?? label) : label || settingKey}{' '}
               {showDefault && (
@@ -130,7 +130,7 @@ function DynamicTags({
           </span>
         </div>
         <div>
-          <div className="border-border-light bg-surface-secondary flex flex-wrap rounded-lg border break-all">
+          <div className="border-border-light bg-surface-secondary flex min-w-0 flex-wrap rounded-lg border break-all">
             {currentTags && currentTags.length > 0 && (
               <div className={cn('flex w-full gap-1 p-1', compact && 'flex-wrap')}>
                 {currentTags.map((tag: string, index: number) => (
@@ -172,7 +172,7 @@ function DynamicTags({
                   : placeholder
               }
               className={cn(
-                'bg-surface-secondary flex border-none px-3 py-2',
+                'bg-surface-secondary flex w-full min-w-0 border-none px-3 py-2',
                 compact ? 'h-8.5 max-h-8.5' : 'h-9 max-h-9',
               )}
             />

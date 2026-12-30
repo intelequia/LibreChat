@@ -69,6 +69,23 @@ describe('Back leave guard', () => {
     expect(onSaveAndLeave).toHaveBeenCalledWith(go);
   });
 
+  it('lays out all leave actions so long labels fit inside the dialog', async () => {
+    mount(true);
+    act(() => guard?.(() => undefined));
+
+    const save = await screen.findByRole('button', { name: 'com_agents_editor_leave_save' });
+    const actions = save.parentElement;
+
+    expect(actions).toHaveClass('grid-cols-1', 'sm:grid-cols-2');
+    expect(screen.getByRole('button', { name: 'com_agents_editor_leave_discard' })).toHaveClass(
+      'w-full',
+    );
+    expect(screen.getByRole('button', { name: 'com_agents_editor_leave_keep' })).toHaveClass(
+      'w-full',
+    );
+    expect(save).toHaveClass('sm:col-span-2', 'sm:justify-self-end');
+  });
+
   it('leaves for the list from its own button', async () => {
     const { onLeave } = mount(true);
     await userEvent.click(screen.getByRole('button', { name: 'Back to schedules' }));

@@ -57,6 +57,8 @@ interface DropdownProps {
   searchEmptyText?: string;
   /** Shown in the secondary tone while no option is chosen. */
   placeholder?: string;
+  /** Let long selected and option labels wrap instead of truncating to one line. */
+  wrapValue?: boolean;
   /** Draws the list exactly as wide as the trigger, as `DropdownPopup` does. */
   sameWidth?: boolean;
   /** Preferred CSS minimum width for the list, capped to the space available to it. */
@@ -105,6 +107,7 @@ const Dropdown: React.FC<DropdownProps> = ({
   searchPlaceholder,
   searchEmptyText,
   placeholder,
+  wrapValue = false,
   sameWidth,
   minWidth,
   gutter,
@@ -169,7 +172,14 @@ const Dropdown: React.FC<DropdownProps> = ({
   const renderOptionContent = (option: Option) => (
     <div className="flex w-full items-center gap-2">
       {option.icon != null && <span>{option.icon as React.ReactNode}</span>}
-      <span className="block truncate">{option.label}</span>
+      <span
+        className={cn(
+          'block min-w-0 flex-1',
+          wrapValue ? 'text-start wrap-anywhere whitespace-normal' : 'truncate',
+        )}
+      >
+        {option.label}
+      </span>
       {selectedValue === option.value && (
         <span className="ms-auto shrink-0 ps-2">
           <svg
@@ -248,7 +258,13 @@ const Dropdown: React.FC<DropdownProps> = ({
         <div className={cn('flex min-w-0 items-center gap-2', iconOnly ? 'shrink-0' : 'w-full')}>
           {icon}
           {!iconOnly && (
-            <span id={valueId} className="block truncate">
+            <span
+              id={valueId}
+              className={cn(
+                'block min-w-0 flex-1',
+                wrapValue ? 'text-start wrap-anywhere whitespace-normal' : 'truncate',
+              )}
+            >
               {label}
               {(() => {
                 const matchedOption = getOptionObject(selectedValue);

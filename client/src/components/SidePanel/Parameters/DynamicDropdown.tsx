@@ -103,15 +103,15 @@ function DynamicDropdown({
   return (
     <div
       className={cn(
-        'flex flex-col items-center justify-start gap-6',
+        'flex min-w-0 flex-col items-center justify-start gap-6',
         columnSpan != null ? `col-span-${columnSpan}` : 'col-span-full',
       )}
     >
-      <div className="grid h-full w-full content-between items-center gap-2">
+      <div className="grid h-full w-full min-w-0 content-between items-center gap-2">
         {showLabel === true && (
-          <div className="flex w-full justify-between">
-            <span className="flex items-center gap-1">
-              <Label id={labelId} className="text-start text-xs font-medium">
+          <div className="flex w-full min-w-0 justify-between">
+            <span className="flex min-w-0 flex-1 items-center gap-1">
+              <Label id={labelId} className="min-w-0 text-start text-xs font-medium">
                 {labelText}
                 {showDefault && (
                   <small className="high-contrast:opacity-100 opacity-40">
@@ -150,6 +150,8 @@ function DynamicDropdown({
           <Dropdown
             variant="field"
             testId="select-dropdown-button"
+            wrapValue
+            triggerClassName="h-auto"
             aria-labelledby={showLabel === true ? labelId : undefined}
             ariaLabel={showLabel === true ? undefined : labelText}
             disabled={readonly}

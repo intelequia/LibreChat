@@ -178,6 +178,17 @@ describe('ProjectWorkspace', () => {
     expect(await screen.findByRole('heading', { name: /com_ui_chats/ })).toHaveTextContent('1,284');
   });
 
+  it('groups chats and instructions in bordered cards', async () => {
+    renderWorkspace();
+
+    const chats = await screen.findByRole('region', { name: /com_ui_chats/ });
+    const instructions = screen.getByRole('region', { name: 'com_ui_project_instructions' });
+
+    for (const section of [chats, instructions]) {
+      expect(section).toHaveClass('rounded-xl', 'border', 'border-border-light');
+    }
+  });
+
   describe('when another request about the open project is refused', () => {
     const failure = (status: number) =>
       Object.assign(new Error('refused'), { isAxiosError: true, response: { status } });

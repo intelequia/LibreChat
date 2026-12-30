@@ -48,16 +48,16 @@ function DynamicTextarea({
 
   return (
     <div
-      className={`flex flex-col items-center justify-start gap-6 ${
+      className={`flex min-w-0 flex-col items-center justify-start gap-6 ${
         columnSpan != null ? `col-span-${columnSpan}` : 'col-span-full'
       }`}
     >
-      <div className="grid h-full w-full content-between items-center gap-2">
-        <div className="flex w-full justify-between">
-          <span className="flex items-center gap-1">
+      <div className="grid h-full w-full min-w-0 content-between items-center gap-2">
+        <div className="flex w-full min-w-0 justify-between">
+          <span className="flex min-w-0 flex-1 items-center gap-1">
             <Label
               htmlFor={`${settingKey}-dynamic-textarea`}
-              className="text-start text-xs font-medium"
+              className="min-w-0 text-start text-xs font-medium"
             >
               {labelCode ? (localize(label as TranslationKeys) ?? label) : label || settingKey}{' '}
               {showDefault && (
@@ -97,7 +97,7 @@ function DynamicTextarea({
           /** Filled like the other fields (`DynamicInput`, `DynamicTags`), so a textarea beside
            *  them reads as one of the set instead of an empty outline. */
           variant="field-filled"
-          className={cn('max-h-[13.75rem] min-h-[4.75rem] resize-none py-2')}
+          className={cn('max-h-[13.75rem] min-h-[4.75rem] min-w-0 resize-none py-2')}
         />
       </div>
     </div>

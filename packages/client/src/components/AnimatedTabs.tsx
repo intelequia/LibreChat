@@ -57,7 +57,7 @@ const Tab = forwardRef<ElementRef<typeof Ariakit.Tab>, Ariakit.TabProps>(functio
       ref={ref}
       {...props}
       className={cn(
-        'animated-tab aria-selected:text-text-primary flex items-center justify-center gap-2 border-none text-sm font-medium whitespace-nowrap transition-colors select-none aria-disabled:opacity-50 motion-reduce:transition-none',
+        'animated-tab flex items-center justify-center gap-2 border-none text-sm font-medium whitespace-nowrap transition-colors select-none aria-disabled:opacity-50 motion-reduce:transition-none',
         disabledInkClasses,
         props.className,
       )}
@@ -321,7 +321,7 @@ function AnimatedTabList({
       className={cn(
         'animated-tab-list flex',
         variant === 'page'
-          ? 'hide-scrollbar -mx-2 max-w-[calc(100%+var(--spacing)*4)] shrink-0 gap-6 overflow-x-auto px-2'
+          ? 'text-accent-primary hide-scrollbar -mx-2 max-w-[calc(100%+var(--spacing)*4)] shrink-0 gap-6 overflow-x-auto px-2'
           : 'py-1',
         tabListClassName,
       )}
@@ -342,6 +342,9 @@ function AnimatedTabList({
             }}
             disabled={item.disabled}
             className={cn(
+              variant === 'page'
+                ? 'aria-selected:text-accent-primary'
+                : 'aria-selected:text-text-primary',
               variant === 'page' ? PAGE_TAB_RING : TAB_RING,
               (tone === 'muted' || variant === 'page') &&
                 'text-text-secondary hover:text-text-primary',

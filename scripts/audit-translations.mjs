@@ -13,7 +13,8 @@ const spanishPath = path.join(rootDir, 'client', 'src', 'locales', 'es', 'transl
 const librechatConfigPath = path.join(rootDir, 'librechat.yaml');
 const placeholderPattern = /\{\{[^{}]+\}\}|\{[^{}]+\}|%[-+0-9.#]*[a-zA-Z]/g;
 const defaultBatchSize = 40;
-const defaultModelName = 'gpt-6-luna';
+const defaultConcurrency = 3;
+const defaultModelName = 'gpt-5.6-luna';
 
 dotenv.config({ path: path.join(rootDir, '.env') });
 
@@ -23,15 +24,19 @@ function usage() {
 Options:
   --azure                  Ask Azure OpenAI to review Spanish values semantically
   --only-suspicious        With --azure, review only locally flagged values
+  --localize               Review existing Spanish and suggest natural es-ES wording; does not edit the catalog
+  --apply-localizations    Apply high-confidence suggestions from a complete review
   --translate-missing      Translate missing English keys into Spanish with Azure
-  --model <deployment>     Azure deployment; defaults to the YAML gpt-6-luna deployment
+  --model <deployment>     Azure deployment; defaults to the YAML gpt-5.6-luna deployment
   --batch-size <number>    Azure request batch size (default: ${defaultBatchSize})
+  --concurrency <number>   Azure requests to run in parallel (default: ${defaultConcurrency})
   --limit <number>         Limit the number of values sent to Azure
   --omit-temperature       Omit temperature for models that only support the default
-  --key <key[,key...]>     Limit the report and Azure review to selected keys
+  --key <key[,key...]>     Limit to selected keys; a trailing * selects a key prefix
   --output <file>          Write the complete report as JSON
   --translation-output <file>
                            Write the translated Spanish catalog to this path
+                           (required with --apply-localizations)
   --strict                 Exit with code 1 when issues are found
   --verbose                Print more examples in the console
   --help                   Show this help
@@ -40,6 +45,8 @@ Examples:
   npm run audit:translations
   npm run audit:translations -- --azure --only-suspicious --output translation-audit.json
   npm run audit:translations -- --azure --translate-missing
+  npm run localize:es -- --key com_endpoint_max_output_tokens --output /tmp/es-localization.json
+  npm run localize:es -- --apply-localizations --translation-output client/src/locales/es/translation.json
   npm run audit:translations -- --azure --key com_nav_go_to_admin_panel`);
 }
 
@@ -47,10 +54,13 @@ function parseArgs(argumentsList) {
   const options = {
     azure: false,
     onlySuspicious: false,
+    localize: false,
+    applyLocalizations: false,
     translateMissing: false,
     omitTemperature: false,
     model: undefined,
     batchSize: defaultBatchSize,
+    concurrency: defaultConcurrency,
     limit: undefined,
     keys: [],
     output: undefined,
@@ -61,6 +71,7 @@ function parseArgs(argumentsList) {
   const valueOptions = new Set([
     'model',
     'batch-size',
+    'concurrency',
     'limit',
     'key',
     'output',
@@ -79,6 +90,14 @@ function parseArgs(argumentsList) {
     }
     if (argument === '--only-suspicious') {
       options.onlySuspicious = true;
+      continue;
+    }
+    if (argument === '--localize') {
+      options.localize = true;
+      continue;
+    }
+    if (argument === '--apply-localizations') {
+      options.applyLocalizations = true;
       continue;
     }
     if (argument === '--translate-missing') {
@@ -114,6 +133,7 @@ function parseArgs(argumentsList) {
 
     if (name === 'model') options.model = value;
     if (name === 'batch-size') options.batchSize = parsePositiveInteger(value, argument);
+    if (name === 'concurrency') options.concurrency = parsePositiveInteger(value, argument);
     if (name === 'limit') options.limit = parsePositiveInteger(value, argument);
     if (name === 'key') {
       options.keys.push(
@@ -284,6 +304,29 @@ function chunk(values, size) {
   return chunks;
 }
 
+async function forEachConcurrent(values, concurrency, callback) {
+  let nextIndex = 0;
+  async function worker() {
+    while (nextIndex < values.length) {
+      const index = nextIndex;
+      nextIndex += 1;
+      await callback(values[index], index);
+    }
+  }
+
+  const workerCount = Math.min(concurrency, values.length);
+  await Promise.all(Array.from({ length: workerCount }, worker));
+}
+
+function printBatchProgress(label, completedBatches, totalBatches, completedEntries, totalEntries) {
+  const interval = Math.max(1, Math.ceil(totalBatches / 20));
+  if (completedBatches !== totalBatches && completedBatches % interval !== 0) return;
+  const percentage = Math.round((completedBatches / totalBatches) * 100);
+  console.log(
+    `${label} progress: ${completedEntries}/${totalEntries} value(s) (${completedBatches}/${totalBatches} batches, ${percentage}%)`,
+  );
+}
+
 function parseModelJson(content) {
   const trimmed = content
     .trim()
@@ -295,22 +338,31 @@ function parseModelJson(content) {
   return JSON.parse(trimmed.slice(start, end + 1));
 }
 
-async function reviewBatch(client, deployment, entries) {
+async function reviewBatch(client, deployment, entries, localize = false, omitTemperature = false) {
+  const placeholdersByKey = new Map();
+  const requestEntries = localize
+    ? entries.map((entry) => {
+        const protectedValue = protectPlaceholders(entry.spanish);
+        placeholdersByKey.set(entry.key, protectedValue.placeholders);
+        return { ...entry, spanish: protectedValue.value };
+      })
+    : entries;
   const response = await client.chat.completions.create({
     model: deployment,
     messages: [
       {
         role: 'system',
-        content:
-          'You audit an English to Spanish localization catalog. For every item, set translated to true when the Spanish value conveys the same meaning, even if the wording is imperfect. Set translated to false only when the value is blank, still English prose, materially wrong, missing important meaning, or has a broken placeholder. Keep unchanged product names, proper names, acronyms, code, URLs, placeholders, language names, and universally used technical terms as translated when appropriate. Do not set translated to false merely because a phrase is literal, a cognate, or unchanged. Return only JSON in the form {"reviews":[{"key":"...","translated":true,"confidence":"high|low","reason":"short explanation"}]} and include every key exactly once.',
+        content: localize
+          ? 'You are a senior Spanish (Spain) UX localization editor for LibreChat, a chat application. Compare each English source with its existing Spanish UI value. Set localized to true when the Spanish is accurate, clear, natural, concise, and idiomatic for Spain. Set localized to false only for an objectively awkward or literal translation, a regional mismatch, a grammar/spelling/capitalization issue, a misleading term, or missing meaning. Use consistent informal tú forms and natural Spanish UI wording; do not rewrite a correct value just to express a stylistic preference. Preserve product and model names, acronyms, technical terms used naturally in Spanish, placeholders, URLs, code, markup, and line breaks. When localized is false, provide the complete corrected Spanish value in suggestion and a short reason. Return only JSON in the form {"reviews":[{"key":"...","localized":true,"confidence":"high|low","reason":"short explanation","suggestion":"optional corrected Spanish"}]} and include every key exactly once.'
+          : 'You audit an English to Spanish localization catalog. For every item, set translated to true when the Spanish value conveys the same meaning, even if the wording is imperfect. Set translated to false only when the value is blank, still English prose, materially wrong, missing important meaning, or has a broken placeholder. Keep unchanged product names, proper names, acronyms, code, URLs, placeholders, language names, and universally used technical terms as translated when appropriate. Do not set translated to false merely because a phrase is literal, a cognate, or unchanged. Return only JSON in the form {"reviews":[{"key":"...","translated":true,"confidence":"high|low","reason":"short explanation"}]} and include every key exactly once.',
       },
       {
         role: 'user',
-        content: JSON.stringify(entries),
+        content: JSON.stringify(requestEntries),
       },
     ],
     response_format: { type: 'json_object' },
-    temperature: 0,
+    ...(omitTemperature ? {} : { temperature: 0 }),
   });
   const content = response.choices[0]?.message?.content;
   if (typeof content !== 'string' || !content.trim()) {
@@ -325,18 +377,49 @@ async function reviewBatch(client, deployment, entries) {
     if (!isObject(review) || !expectedKeys.has(review.key)) continue;
     const translated =
       review.translated === true || review.translated === 'true' || review.status === 'translated';
+    const localized =
+      review.localized === true || review.localized === 'true' || review.status === 'localized';
     const explicitlyUntranslated =
       review.translated === false ||
       review.translated === 'false' ||
       review.status === 'untranslated' ||
       review.status === 'needs_review';
+    const needsLocalization =
+      review.localized === false ||
+      review.localized === 'false' ||
+      review.status === 'needs_localization';
     let status = 'uncertain';
-    if (translated) status = 'translated';
-    else if (explicitlyUntranslated) status = 'untranslated';
-    const lowConfidence = review.confidence === 'low';
+    if (localize ? localized : translated) status = 'translated';
+    else if (localize ? needsLocalization : explicitlyUntranslated) status = 'untranslated';
+    const confidence =
+      typeof review.confidence === 'string' ? review.confidence.toLowerCase() : 'unknown';
+    let suggestion;
+    if (localize && typeof review.suggestion === 'string' && review.suggestion.trim()) {
+      suggestion = restorePlaceholders(
+        review.suggestion.trim(),
+        placeholdersByKey.get(review.key) ?? [],
+      );
+      const original = entries.find((entry) => entry.key === review.key)?.spanish;
+      if (
+        typeof original === 'string' &&
+        placeholderSignature(original) !== placeholderSignature(suggestion)
+      ) {
+        throw new Error(
+          `Azure changed placeholders in its localization suggestion for ${review.key}`,
+        );
+      }
+    }
     reviews.set(review.key, {
-      status: status === 'translated' && lowConfidence ? 'uncertain' : status,
+      status: localize
+        ? confidence === 'high'
+          ? status
+          : 'uncertain'
+        : status === 'translated' && confidence === 'low'
+          ? 'uncertain'
+          : status,
+      confidence,
       reason: typeof review.reason === 'string' ? review.reason : 'No reason provided',
+      ...(suggestion ? { suggestion } : {}),
     });
   }
   return reviews;
@@ -357,7 +440,7 @@ async function translateBatch(client, deployment, entries, omitTemperature) {
       {
         role: 'system',
         content:
-          'You translate English UI localization values into natural, concise, neutral international Spanish. Return only JSON in the form {"translations":[{"key":"...","spanish":"..."}]} and include every key exactly once. Preserve every placeholder exactly, including {{name}}, {{0}}, {name}, and printf-style placeholders such as %s. Preserve URLs, code, markup, escape sequences, and line breaks when present. Translate the meaning of the complete English value; do not omit details. Keep product names, proper names, acronyms, and established technical terms unchanged when appropriate. Do not add explanations outside the JSON.',
+          'You localize English UI values into natural, concise Spanish for Spain, using informal tú forms and consistent LibreChat terminology. Return only JSON in the form {"translations":[{"key":"...","spanish":"..."}]} and include every key exactly once. Preserve every placeholder exactly, including {{name}}, {{0}}, {name}, and printf-style placeholders such as %s. Preserve URLs, code, markup, escape sequences, and line breaks when present. Translate the meaning of the complete English value; do not omit details. Keep product names, proper names, acronyms, and established technical terms unchanged when appropriate. Do not add explanations outside the JSON.',
       },
       {
         role: 'user',
@@ -448,12 +531,18 @@ async function reviewWithAzure(entries, options) {
   const errors = [];
 
   console.log(
-    `Azure review: ${entries.length} value(s) in ${batches.length} batch(es) using ${reviewer.deployment}`,
+    `Azure review: ${entries.length} value(s) in ${batches.length} batch(es) using ${reviewer.deployment} (${options.concurrency} concurrent requests)`,
   );
-  for (let index = 0; index < batches.length; index += 1) {
-    const batch = batches[index];
+  let completedBatches = 0;
+  await forEachConcurrent(batches, options.concurrency, async (batch, index) => {
     try {
-      const batchReviews = await reviewBatch(reviewer.client, reviewer.deployment, batch);
+      const batchReviews = await reviewBatch(
+        reviewer.client,
+        reviewer.deployment,
+        batch,
+        options.localize,
+        options.omitTemperature,
+      );
       const missingEntries = batch.filter((entry) => !batchReviews.has(entry.key));
       if (missingEntries.length > 0) {
         try {
@@ -461,6 +550,8 @@ async function reviewWithAzure(entries, options) {
             reviewer.client,
             reviewer.deployment,
             missingEntries,
+            options.localize,
+            options.omitTemperature,
           );
           for (const [key, review] of retryReviews) batchReviews.set(key, review);
         } catch (error) {
@@ -476,7 +567,15 @@ async function reviewWithAzure(entries, options) {
     } catch (error) {
       errors.push(`batch ${index + 1}: ${error.message}`);
     }
-  }
+    completedBatches += 1;
+    printBatchProgress(
+      'Azure review',
+      completedBatches,
+      batches.length,
+      reviews.size,
+      entries.length,
+    );
+  });
 
   return { deployment: reviewer.deployment, reviews, errors };
 }
@@ -488,10 +587,10 @@ async function translateWithAzure(entries, options) {
   const errors = [];
 
   console.log(
-    `Azure translation: ${entries.length} value(s) in ${batches.length} batch(es) using ${reviewer.deployment}`,
+    `Azure translation: ${entries.length} value(s) in ${batches.length} batch(es) using ${reviewer.deployment} (${options.concurrency} concurrent requests)`,
   );
-  for (let index = 0; index < batches.length; index += 1) {
-    const batch = batches[index];
+  let completedBatches = 0;
+  await forEachConcurrent(batches, options.concurrency, async (batch, index) => {
     try {
       const batchTranslations = await translateBatchWithFallback(
         reviewer.client,
@@ -503,13 +602,26 @@ async function translateWithAzure(entries, options) {
     } catch (error) {
       errors.push(`batch ${index + 1}: ${error.message}`);
     }
-  }
+    completedBatches += 1;
+    printBatchProgress(
+      'Azure translation',
+      completedBatches,
+      batches.length,
+      translations.size,
+      entries.length,
+    );
+  });
 
   return { deployment: reviewer.deployment, translations, errors };
 }
 
 function selectedKey(key, options) {
-  return options.keys.length === 0 || options.keys.includes(key);
+  return (
+    options.keys.length === 0 ||
+    options.keys.some((selected) =>
+      selected.endsWith('*') ? key.startsWith(selected.slice(0, -1)) : selected === key,
+    )
+  );
 }
 
 function issueRecord(key, englishValue, spanishValue, localFlags = []) {
@@ -549,6 +661,7 @@ function buildLocalReport(englishValues, spanishValues, options) {
     sharedEntries: [],
     ai: {
       enabled: options.azure && !options.translateMissing,
+      mode: options.localize ? 'localize' : 'audit',
       onlySuspicious: options.onlySuspicious,
       requested: 0,
       reviewed: 0,
@@ -560,6 +673,13 @@ function buildLocalReport(englishValues, spanishValues, options) {
       enabled: options.translateMissing,
       requested: 0,
       translated: 0,
+      output: undefined,
+      errors: [],
+    },
+    localization: {
+      enabled: options.applyLocalizations,
+      applied: 0,
+      skippedForReview: 0,
       output: undefined,
       errors: [],
     },
@@ -635,7 +755,11 @@ function printExamples(title, entries, formatEntry, verbose) {
 }
 
 function printSummary(report, options) {
-  console.log('Translation audit: English -> Spanish');
+  console.log(
+    options.localize
+      ? 'Spanish (Spain) localization review'
+      : 'Translation audit: English -> Spanish',
+  );
   console.log(`English keys: ${report.counts.englishKeys}`);
   console.log(`Spanish keys: ${report.counts.spanishKeys}`);
   console.log(`Shared keys: ${report.counts.overlappingKeys}`);
@@ -668,15 +792,21 @@ function printSummary(report, options) {
   if (report.ai.enabled) {
     console.log(`Azure reviewed: ${report.ai.reviewed}/${report.ai.requested}`);
     printExamples(
-      'Azure marked untranslated',
+      options.localize ? 'Suggested localizations' : 'Azure marked untranslated',
       report.ai.untranslated,
-      (entry) => `${entry.key}: ${entry.reason}`,
+      (entry) =>
+        options.localize && entry.suggestion
+          ? `${entry.key}: ${displayValue(entry.spanish)} -> ${displayValue(entry.suggestion)} (${entry.reason})`
+          : `${entry.key}: ${entry.reason}`,
       options.verbose,
     );
     printExamples(
-      'Azure marked uncertain',
+      options.localize ? 'Localization needs review' : 'Azure marked uncertain',
       report.ai.uncertain,
-      (entry) => `${entry.key}: ${entry.reason}`,
+      (entry) =>
+        options.localize && entry.suggestion
+          ? `${entry.key}: ${displayValue(entry.spanish)} -> ${displayValue(entry.suggestion)} (${entry.reason})`
+          : `${entry.key}: ${entry.reason}`,
       options.verbose,
     );
     if (report.ai.errors.length) {
@@ -697,20 +827,34 @@ function printSummary(report, options) {
       for (const error of report.translation.errors) console.log(`  - ${error}`);
     }
   }
+
+  if (report.localization?.enabled) {
+    console.log(`High-confidence localizations applied: ${report.localization.applied}`);
+    if (report.localization.skippedForReview > 0) {
+      console.log(`Suggestions left for review: ${report.localization.skippedForReview}`);
+    }
+    if (report.localization.output) {
+      console.log(`Localized catalog: ${report.localization.output}`);
+    }
+    if (report.localization.errors.length > 0) {
+      console.log(`Localization apply errors: ${report.localization.errors.length}`);
+      for (const error of report.localization.errors) console.log(`  - ${error}`);
+    }
+  }
 }
 
 function hasIssues(report) {
   return Boolean(
     report.counts.missingInSpanish ||
-    report.counts.extraInSpanish ||
-    report.counts.emptySpanish ||
-    report.counts.keyUsedAsValue ||
-    report.counts.placeholderMismatches ||
-    report.counts.nonStringValues ||
-    report.ai.untranslated.length ||
-    report.ai.uncertain.length ||
-    report.ai.errors.length ||
-    report.translation?.errors?.length,
+      report.counts.extraInSpanish ||
+      report.counts.emptySpanish ||
+      report.counts.keyUsedAsValue ||
+      report.counts.placeholderMismatches ||
+      report.counts.nonStringValues ||
+      report.ai.untranslated.length ||
+      report.ai.uncertain.length ||
+      report.ai.errors.length ||
+      report.translation?.errors?.length,
   );
 }
 
@@ -719,6 +863,18 @@ async function main() {
   if (options.translateMissing && !options.azure) {
     throw new Error('--translate-missing requires --azure');
   }
+  if (options.localize && !options.azure) {
+    throw new Error('--localize requires --azure');
+  }
+  if (options.localize && options.translateMissing) {
+    throw new Error('--localize and --translate-missing cannot be used together');
+  }
+  if (options.applyLocalizations && !options.localize) {
+    throw new Error('--apply-localizations requires --localize');
+  }
+  if (options.applyLocalizations && !options.translationOutput) {
+    throw new Error('--apply-localizations requires --translation-output');
+  }
   const [englishValues, spanishValues] = await Promise.all([
     loadCatalog(englishPath),
     loadCatalog(spanishPath),
@@ -726,9 +882,17 @@ async function main() {
   let report = buildLocalReport(englishValues, spanishValues, options);
 
   if (report.ai.enabled) {
-    let candidates = report.sharedEntries.filter(
-      (entry) => !options.onlySuspicious || entry.localFlags.length > 0,
-    );
+    let candidates = report.sharedEntries.filter((entry) => {
+      if (
+        options.localize &&
+        (typeof entry.english !== 'string' ||
+          typeof entry.spanish !== 'string' ||
+          entry.localFlags.includes('placeholder_mismatch'))
+      ) {
+        return false;
+      }
+      return !options.onlySuspicious || entry.localFlags.length > 0;
+    });
     if (options.limit) candidates = candidates.slice(0, options.limit);
     report.ai.requested = candidates.length;
     if (candidates.length > 0) {
@@ -743,11 +907,57 @@ async function main() {
           const issue = {
             ...issueRecord(entry.key, entry.english, entry.spanish, entry.localFlags),
             status: review.status,
+            confidence: review.confidence,
             reason: review.reason,
+            ...(review.suggestion ? { suggestion: review.suggestion } : {}),
           };
           report.ai[review.status].push(issue);
         }
       }
+    }
+  }
+
+  if (options.applyLocalizations) {
+    const outputPath = path.resolve(process.cwd(), options.translationOutput);
+    if (outputPath === path.resolve(englishPath)) {
+      throw new Error('--translation-output must not overwrite the English catalog');
+    }
+    report.localization.skippedForReview =
+      report.ai.uncertain.length +
+      report.ai.untranslated.filter((entry) => typeof entry.suggestion !== 'string').length;
+    if (report.ai.errors.length > 0 || report.ai.reviewed !== report.ai.requested) {
+      report.localization.errors.push(
+        `Review incomplete (${report.ai.reviewed}/${report.ai.requested} reviewed; ${report.ai.errors.length} batch error(s)); no suggestions were applied`,
+      );
+    } else {
+      const suggestions = report.ai.untranslated.filter(
+        (entry) => typeof entry.suggestion === 'string',
+      );
+      const spanishCatalog = await loadJsonObject(spanishPath);
+      for (const entry of suggestions) {
+        const original = spanishCatalog[entry.key];
+        if (
+          typeof original !== 'string' ||
+          placeholderSignature(original) !== placeholderSignature(entry.suggestion)
+        ) {
+          throw new Error(`Invalid localization suggestion for ${entry.key}`);
+        }
+        spanishCatalog[entry.key] = entry.suggestion;
+      }
+      await mkdir(path.dirname(outputPath), { recursive: true });
+      await writeFile(outputPath, `${JSON.stringify(spanishCatalog, null, 2)}\n`);
+      report.localization.applied = suggestions.length;
+      report.localization.output = path.relative(rootDir, outputPath);
+
+      const localizedReport = buildLocalReport(
+        englishValues,
+        await loadCatalog(outputPath),
+        options,
+      );
+      localizedReport.ai = report.ai;
+      localizedReport.translation = report.translation;
+      localizedReport.localization = report.localization;
+      report = localizedReport;
     }
   }
 
@@ -796,6 +1006,7 @@ async function main() {
   printSummary(report, options);
   if (options.output) console.log(`Complete report: ${report.output}`);
   if (options.strict && hasIssues(report)) process.exitCode = 1;
+  if (report.localization?.errors.length > 0) process.exitCode = 2;
 }
 
 main().catch((error) => {

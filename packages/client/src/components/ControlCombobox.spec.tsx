@@ -79,6 +79,24 @@ const openPopover = () => {
 };
 
 describe('ControlCombobox popover sizing', () => {
+  it('wraps a long selected value when requested', () => {
+    const label = 'A long parameter value that should stay readable';
+    render(
+      <ControlCombobox
+        selectedValue="a"
+        displayValue={label}
+        items={items}
+        setValue={() => undefined}
+        ariaLabel="Test combobox"
+        isCollapsed={false}
+        wrapValue
+      />,
+    );
+
+    expect(screen.getByText(label)).toHaveClass('whitespace-normal', 'wrap-anywhere');
+    expect(screen.getByRole('combobox')).toHaveClass('h-auto');
+  });
+
   it('uses the button width measured on mount when layout is stable', () => {
     renderCombobox(275);
     openPopover();

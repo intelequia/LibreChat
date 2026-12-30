@@ -164,16 +164,16 @@ function DynamicInput({
 
   return (
     <div
-      className={`flex flex-col items-center justify-start gap-6 ${
+      className={`flex min-w-0 flex-col items-center justify-start gap-6 ${
         columnSpan != null ? `col-span-${columnSpan}` : 'col-span-full'
       }`}
     >
-      <div className="grid h-full w-full content-between items-center gap-2">
-        <div className="flex w-full justify-between">
-          <span className="flex items-center gap-1">
+      <div className="grid h-full w-full min-w-0 content-between items-center gap-2">
+        <div className="flex w-full min-w-0 justify-between">
+          <span className="flex min-w-0 flex-1 items-center gap-1">
             <Label
               htmlFor={`${settingKey}-dynamic-input`}
-              className="text-start text-xs font-medium"
+              className="min-w-0 text-start text-xs font-medium"
             >
               {labelCode ? localize(label as TranslationKeys) || label : label || settingKey}{' '}
               {showDefault && (
@@ -198,7 +198,7 @@ function DynamicInput({
           onBlur={handleInputBlur}
           placeholder={placeholderText}
           className={cn(
-            'bg-surface-secondary flex h-9 max-h-9 w-full resize-none rounded-lg px-3 py-2',
+            'bg-surface-secondary flex h-9 max-h-9 w-full min-w-0 resize-none rounded-lg px-3 py-2',
           )}
         />
       </div>

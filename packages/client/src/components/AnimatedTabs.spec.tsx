@@ -43,6 +43,15 @@ describe('AnimatedTabs', () => {
     HTMLElement.prototype.animate = originalAnimate;
   });
 
+  it('uses the deployment accent for selected page tabs and their underline', () => {
+    render(<AnimatedTabs tabs={TABS} variant="page" />);
+
+    expect(screen.getByRole('tablist')).toHaveClass('text-accent-primary');
+    expect(screen.getByRole('tab', { name: 'All' })).toHaveClass(
+      'aria-selected:text-accent-primary',
+    );
+  });
+
   it('positions the indicator with exact width and translate3d without scaling a 1px leaf', async () => {
     const resizeCallbacks: ResizeObserverCallback[] = [];
     global.ResizeObserver = class MockResizeObserver {
