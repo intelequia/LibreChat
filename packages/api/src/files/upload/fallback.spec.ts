@@ -13,6 +13,7 @@ import {
 import { SpreadsheetLimitError } from '~/files/documents/workbook';
 import { MAX_STORED_EXTRACTED_TEXT_BYTES } from '~/files/extract';
 import { parseDocument } from '~/files/documents/crud';
+import { EmptyExtractedTextError } from './errors';
 import { parseTextNative } from '~/files/text';
 
 const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
@@ -211,6 +212,19 @@ describe('resolveUploadFallbackText', () => {
     ).resolves.toBeUndefined();
   });
 
+  it('rejects when the upload is cancelled, instead of going on without the text', async () => {
+    const reason = new Error('cancelled');
+    await expect(
+      resolveUploadFallbackText({
+        ...route,
+        file: csvUpload('people.csv', 'name,mail'),
+        fileId: 'file-1',
+        filters: { files: { pii: { starterPatterns: ['email_address'] } } },
+        signal: AbortSignal.abort(reason),
+      }),
+    ).rejects.toBe(reason);
+  });
+
   it('stores nothing a configured content policy flags, and keeps text it does not', async () => {
     await expect(
       resolveUploadFallbackText({
@@ -294,6 +308,23 @@ describe('resolveUploadFallbackText', () => {
             extractors: {
               parseDocument: async () => {
                 throw new Error('No text found in document');
+              },
+              parseTextNative,
+            },
+            onWarning,
+          }),
+      },
+      {
+        name: 'empty extracted text error with parameterized MIME',
+        expected: UPLOAD_FALLBACK_WARNINGS.empty,
+        run: () =>
+          resolveUploadFallbackText({
+            ...route,
+            file: { ...csvUpload('blank.pdf', ''), mimetype: 'Application/PDF; charset=binary' },
+            fileId: 'file-blank-pdf',
+            extractors: {
+              parseDocument: async () => {
+                throw new EmptyExtractedTextError();
               },
               parseTextNative,
             },

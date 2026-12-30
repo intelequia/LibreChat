@@ -318,10 +318,16 @@ describe('Redis generation lease', () => {
     expect(agentsEndpointSchema.parse({}).redisGenerationLease).toEqual({
       ttlMs: 10000,
       graceMs: 2000,
+      recoverAfterMs: 30000,
+      startWithinMs: 120000,
     });
     expect(
-      agentsEndpointSchema.parse({ redisGenerationLease: { ttlMs: 5000 } }).redisGenerationLease,
-    ).toEqual({ ttlMs: 5000, graceMs: 2000 });
+      agentsEndpointSchema.parse({ redisGenerationLease: { ttlMs: 5000, recoverAfterMs: 60000 } })
+        .redisGenerationLease,
+    ).toEqual({ ttlMs: 5000, graceMs: 2000, recoverAfterMs: 60000, startWithinMs: 120000 });
+    const startWithin = (startWithinMs: number) =>
+      agentsEndpointSchema.safeParse({ redisGenerationLease: { startWithinMs } }).success;
+    expect([74999, 75000, 1200000, 1200001].map(startWithin)).toEqual([false, true, true, false]);
     expect(agentsEndpointSchema.parse({ redisGenerationLease: false }).redisGenerationLease).toBe(
       false,
     );
@@ -3435,6 +3441,38 @@ describe('bedrockModels defaults', () => {
   });
 });
 
+describe('rateLimits.ipv6Range', () => {
+  const parse = (ipv6Range: unknown) =>
+    configSchema.strict().safeParse({ version: '1.3.5', rateLimits: { ipv6Range } });
+
+  it.each([
+    false,
+    0,
+    {},
+    { signInFactor: 0, accountFactor: false },
+    { prefix: 48, signInFactor: 1, accountFactor: 2.5 },
+    { prefix: 64 },
+  ])('accepts %j', (value) => {
+    const result = parse(value);
+    expect(result.success && result.data.rateLimits?.ipv6Range).toEqual(value);
+  });
+
+  it.each([
+    true,
+    10,
+    { prefix: 47 },
+    { prefix: 65 },
+    { prefix: 56.5 },
+    { signInFactor: 0.5 },
+    { signInFactor: -1 },
+    { accountFactor: true },
+    { signinFactor: 0 },
+    { prefix: 64, enabled: false },
+  ])('refuses %j', (value) => {
+    expect(parse(value).success).toBe(false);
+  });
+});
+
 describe('MCP Apps configuration', () => {
   it.each([
     [
@@ -5072,5 +5110,46 @@ describe('A2A serving configuration', () => {
 
   it('is set by librechat.yaml only', () => {
     expect(BASE_ONLY_CONFIG_PATHS).toContain('endpoints.agents.remoteApi.a2a');
+  });
+});
+
+describe('endpoints.agents.host', () => {
+  const host = {
+    url: 'http://agent-host:3081',
+    webUrl: 'http://librechat:3080',
+    tokenFile: '/run/secrets/agent-host-token',
+  };
+  const parse = (value?: unknown) =>
+    configSchema.safeParse({ version: '1.0', endpoints: { agents: { host: value } } });
+
+  it('is optional and complete when it is set', () => {
+    expect(parse().success).toBe(true);
+    expect(parse(host).data?.endpoints?.agents?.host).toEqual({
+      ...host,
+      queueTimeoutMs: 30_000,
+      tokenTimeoutMs: 60_000,
+      ticketGraceMs: 3_600_000,
+      programPingMs: 15_000,
+      programIdleMs: 45_000,
+      chargeAwayMs: 180_000,
+      chargeFailedMs: 30_000,
+      startWithinMinutes: 60,
+    });
+  });
+
+  it.each([
+    ['url', { ...host, url: 'agent-host' }],
+    ['webUrl', { ...host, webUrl: undefined }],
+    ['tokenFile', { ...host, tokenFile: '' }],
+    ['queueTimeoutMs', { ...host, queueTimeoutMs: 0 }],
+    ['tokenTimeoutMs', { ...host, tokenTimeoutMs: 0 }],
+    ['ticketGraceMs', { ...host, ticketGraceMs: -1 }],
+    ['programPingMs', { ...host, programPingMs: 0 }],
+    ['programIdleMs', { ...host, programIdleMs: 0 }],
+    ['chargeAwayMs', { ...host, chargeAwayMs: 300_001 }],
+    ['chargeFailedMs', { ...host, chargeFailedMs: 300_001 }],
+    ['an unknown field', { ...host, token: 'in the file by mistake' }],
+  ])('is refused over %s', (_field, value) => {
+    expect(parse(value).success).toBe(false);
   });
 });

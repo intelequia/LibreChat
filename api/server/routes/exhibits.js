@@ -4,6 +4,7 @@ const {
   removePorts,
   generateCheckAccess,
   createArtifactReportLimiter,
+  createArtifactMarkupLimiter,
   createLinkLimiters,
   createLiveLimiter,
   createSlotLimiter,
@@ -16,7 +17,7 @@ const {
   liveHandlers,
   slotHandlers,
 } = require('~/server/services/Exhibits');
-const { requireJwtAuth, checkBan, strictConfigMiddleware } = require('~/server/middleware');
+const { requireJwtAuth, strictConfigMiddleware } = require('~/server/middleware');
 const { getRoleByName } = require('~/models');
 
 const router = express.Router();
@@ -24,6 +25,7 @@ const router = express.Router();
 const { fileUploadIpLimiter, fileUploadUserLimiter } = createFileLimiters();
 const limitWrites = [fileUploadIpLimiter, fileUploadUserLimiter];
 const limitReports = createArtifactReportLimiter({ limiterCache, removePorts });
+const limitMarkup = createArtifactMarkupLimiter({ limiterCache, removePorts });
 const { changes: limitLinks } = createLinkLimiters({ limiterCache, removePorts });
 const limitLive = createLiveLimiter({ limiterCache, removePorts });
 const limitSlots = createSlotLimiter({ limiterCache, removePorts });
@@ -39,7 +41,6 @@ const checkCreate = generateCheckAccess({
 });
 
 router.use(requireJwtAuth);
-router.use(checkBan);
 /** A failed lookup must not bring back the base config: an override may switch this off. */
 router.use(strictConfigMiddleware);
 /** Before the checks below, so that people can take back consent when they may use nothing any more. */
@@ -57,6 +58,9 @@ router.post('/:id/copy', checkCreate, limitWrites, handlers.copy);
 router.get('/:id/link', linkHandlers.get);
 router.put('/:id/link', limitLinks, linkHandlers.save);
 router.delete('/:id/link', linkHandlers.withdraw);
+router.get('/:id/notes', handlers.listNotes);
+router.put('/:id/note-names', limitWrites, handlers.nameNotes);
+router.delete('/:id/notes/:noteId', handlers.removeNote);
 router.post('/:id/archive', handlers.archive);
 router.delete('/:id/archive', handlers.unarchive);
 router.get('/:id/versions', handlers.listVersions);
@@ -65,6 +69,8 @@ router.get('/:id/versions/:number', handlers.getVersion);
 router.get('/:id/versions/:number/view', handlers.view);
 router.get('/:id/versions/:number/embeds', linkHandlers.hidden);
 router.post('/:id/versions/:number/report', limitReports, handlers.report);
+router.post('/:id/versions/:number/markup', limitMarkup, handlers.markup);
+router.post('/:id/versions/:number/notes', limitMarkup, handlers.keepNotes);
 router.post('/:id/versions/:number/calls', limitLive, liveHandlers.run);
 router.get('/:id/versions/:number/consent', limitLive, liveHandlers.ask);
 router.post('/:id/versions/:number/consent', limitLive, liveHandlers.answer);

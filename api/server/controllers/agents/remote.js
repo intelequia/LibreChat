@@ -1,5 +1,5 @@
 const { CacheKeys } = require('librechat-data-provider');
-const { createRemoteAgentPorts } = require('@librechat/api');
+const { createRemoteAgentPorts, cancelPausedA2ATasks } = require('@librechat/api');
 const {
   agentLogHandlerObj,
   createToolEndCallback,
@@ -25,7 +25,11 @@ const {
   getEffectivePermissions,
 } = require('~/server/services/PermissionService');
 const { checkSessionsAlive, loadCodeApiKey } = require('~/server/services/Files/provision');
-const { resolveConfigServers, getAccessibleMcpServerNames } = require('~/server/services/MCP');
+const {
+  resolveConfigServers,
+  getAccessibleMcpServerNames,
+  getAccessibleMCPServers,
+} = require('~/server/services/MCP');
 const { createProvisionFilesCallback } = require('~/server/services/Files/provisionCallback');
 const { loadAgentTools, loadToolsForExecution } = require('~/server/services/ToolService');
 const { getEndpointModelsConfig } = require('~/server/controllers/ModelController');
@@ -37,7 +41,7 @@ const balance = require('~/server/services/Agents/balance');
 const keyRuns = require('~/server/services/Agents/keyRuns');
 const { getAppConfig, getEndpointsConfig } = require('~/server/services/Config');
 const { getLogStores } = require('~/cache');
-const { getMCPManager } = require('~/config');
+const { getMCPManager, getMCPServersRegistry } = require('~/config');
 const { trackEvent } = require('~/utils/intelequia/appInsights');
 const db = require('~/models');
 
@@ -82,15 +86,18 @@ module.exports = createRemoteAgentPorts({
   filterFilesByAgentAccess,
   resolveMemoryAvailability,
   getAccessibleMcpServerNames,
+  getAccessibleMCPServers,
   getLinkedInstructionsResolver,
   getSkillToolDeps,
   getSkillMethods: getSkillDbMethods,
   skillLearningDeps: getSkillLearningDeps,
+  previewFollow: require('~/server/services/Events/preview'),
   getTokenConfigStore: () => getLogStores(CacheKeys.TOKEN_CONFIG),
-  getKey: () => process.env.CREDS_KEY,
   getMCPManager,
+  getMCPRegistry: getMCPServersRegistry,
   getStrategyFunctions,
   contextualizeModelUsage,
   agentLogHandler: agentLogHandlerObj,
   trackEvent,
+  cancelPausedA2A: cancelPausedA2ATasks,
 });

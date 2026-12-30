@@ -8,10 +8,15 @@ import {
   useRef,
   useState,
 } from 'react';
-import { Tools } from 'librechat-data-provider';
-import { Button, useLocalize, useMediaQuery, useRemScale } from '@librechat/client';
+import { A2A_DROPPED_FILE_TYPE, Tools } from 'librechat-data-provider';
 import { Loader2, AlertCircle, Download, ChevronDown, Files as FilesIcon } from 'lucide-react';
-import type { TAttachment, TFile, TAttachmentMetadata } from 'librechat-data-provider';
+import { TooltipAnchor, Button, useLocalize, useMediaQuery, useRemScale } from '@librechat/client';
+import type {
+  TAttachment,
+  TFile,
+  TAttachmentMetadata,
+  A2ADroppedFileReason,
+} from 'librechat-data-provider';
 import type { ReactNode, MemoExoticComponent, TransitionEvent } from 'react';
 import type { AttachmentArtifact } from '../../react/files';
 import {
@@ -27,6 +32,7 @@ import { ARTIFACT_ROW_NAV_SPACING, NAV_CLEARANCE, ROW_GLYPH_SLOT, TOOL_ROW_CLASS
 import { renderImage as defaultRenderImage } from '../renderers';
 import FileContainer from '../composer/files/FileContainer';
 import { attachmentFileKey } from '../../core/attachments';
+import { usePanelChoice } from '../../react/parts/panel';
 import { useMessagePartsHost } from '../../react/host';
 import useExpandCollapse from './useExpandCollapse';
 import { useFilesHost } from '../../react/files';
@@ -112,6 +118,58 @@ function useAttachmentSettle(enabled = true, settleNow = false) {
   };
 }
 
+const DROPPED_FILE_REASON_KEYS: Record<A2ADroppedFileReason, string> = {
+  too_large: 'com_ui_a2a_file_too_large',
+  total_limit: 'com_ui_a2a_file_total_limit',
+  type_not_allowed: 'com_ui_a2a_file_type_not_allowed',
+  fetch_failed: 'com_ui_a2a_file_fetch_failed',
+  store_failed: 'com_ui_a2a_file_store_failed',
+};
+
+export function isDroppedFileAttachment(attachment: Partial<TAttachment>): boolean {
+  return (attachment as { type?: unknown }).type === A2A_DROPPED_FILE_TYPE;
+}
+
+export function getDroppedFileReasonKey(reason: A2ADroppedFileReason | undefined): string {
+  return reason != null && Object.prototype.hasOwnProperty.call(DROPPED_FILE_REASON_KEYS, reason)
+    ? DROPPED_FILE_REASON_KEYS[reason]
+    : DROPPED_FILE_REASON_KEYS.store_failed;
+}
+
+/**
+ * Shared row layout for a returned file with an inline status: pending/failed
+ * code-execution previews and dropped A2A files share this exact box, glyph
+ * slot, title weight and subtitle styling.
+ */
+function StatusFileRow({
+  icon,
+  filename,
+  filenameTitle,
+  subtitle,
+  ariaBusy,
+  action,
+}: {
+  icon: ReactNode;
+  filename: string;
+  filenameTitle?: string;
+  subtitle: string;
+  ariaBusy?: boolean;
+  action?: ReactNode;
+}) {
+  return (
+    <div className={PLACEHOLDER_ROW_CLASS}>
+      <span className={ROW_GLYPH_SLOT} aria-hidden="true">
+        {icon}
+      </span>
+      <span className="min-w-0 truncate font-medium" title={filenameTitle} aria-busy={ariaBusy}>
+        {filename}
+      </span>
+      <span className="min-w-0 shrink-[100] truncate text-xs font-normal">{subtitle}</span>
+      {action}
+    </div>
+  );
+}
+
 /**
  * Row placeholder for a code-execution office file whose inline preview
  * is still rendering (or failed). Takes `ArtifactRow`'s exact box, same
@@ -142,6 +200,7 @@ const PreviewPlaceholderRow = memo(
       fileId: file.file_id,
       user: file.user,
       source: file.source,
+      type: file.type,
     });
     const visibleFilename = displayFilename(attachment.filename);
     const subtitleText =
@@ -149,37 +208,51 @@ const PreviewPlaceholderRow = memo(
         ? localize('com_ui_preview_preparing')
         : localize('com_ui_preview_failed');
     return (
-      <div className={PLACEHOLDER_ROW_CLASS}>
-        <span className={ROW_GLYPH_SLOT} aria-hidden="true">
-          {status === 'pending' ? (
+      <StatusFileRow
+        icon={
+          status === 'pending' ? (
             <Loader2 className="size-4 shrink-0 motion-safe:animate-spin" />
           ) : (
             <AlertCircle className="size-4 shrink-0" />
-          )}
-        </span>
-        <span
-          className="min-w-0 truncate font-medium"
-          title={status === 'failed' ? (previewError ?? subtitleText) : visibleFilename}
-          aria-busy={status === 'pending'}
-        >
-          {visibleFilename}
-        </span>
-        <span className="min-w-0 shrink-[100] truncate text-xs font-normal">{subtitleText}</span>
-        <Button
-          type="button"
-          variant="quiet"
-          size="icon"
-          onClick={handleDownload}
-          aria-label={`${localize('com_ui_download')} ${visibleFilename}`}
-          className="size-5 shrink-0"
-        >
-          <Download className="size-4" aria-hidden="true" />
-        </Button>
-      </div>
+          )
+        }
+        filename={visibleFilename}
+        filenameTitle={status === 'failed' ? (previewError ?? subtitleText) : visibleFilename}
+        subtitle={subtitleText}
+        ariaBusy={status === 'pending'}
+        action={
+          <Button
+            type="button"
+            variant="quiet"
+            size="icon"
+            onClick={handleDownload}
+            aria-label={`${localize('com_ui_download')} ${visibleFilename}`}
+            className="size-5 shrink-0"
+          >
+            <Download className="size-4" aria-hidden="true" />
+          </Button>
+        }
+      />
     );
   },
 );
 PreviewPlaceholderRow.displayName = 'PreviewPlaceholderRow';
+
+/** Row for a returned A2A file that was refused or could not be fetched. */
+const DroppedFileRow = memo(({ attachment }: { attachment: Partial<TAttachment> }) => {
+  const localize = useLocalize();
+  const visibleFilename = displayFilename(attachment.filename);
+  const reasonText = localize(getDroppedFileReasonKey(attachment.droppedReason));
+  return (
+    <StatusFileRow
+      icon={<AlertCircle className="size-4 shrink-0" />}
+      filename={visibleFilename}
+      filenameTitle={visibleFilename}
+      subtitle={reasonText}
+    />
+  );
+});
+DroppedFileRow.displayName = 'DroppedFileRow';
 
 const FileAttachment = memo(({ attachment }: { attachment: Partial<TAttachment> }) => {
   const file = attachment as TFile & TAttachmentMetadata;
@@ -190,6 +263,7 @@ const FileAttachment = memo(({ attachment }: { attachment: Partial<TAttachment> 
     fileId: file.file_id,
     user: file.user,
     source: file.source,
+    type: file.type,
   });
   const extension = attachment.filename?.split('.').pop();
   /* Bridge the deferred-preview lifecycle: poll the backend for the
@@ -236,10 +310,15 @@ const FileAttachment = memo(({ attachment }: { attachment: Partial<TAttachment> 
   );
 });
 
+/** Names a file's panel by its call too, as two calls of one reply can hold the same file. */
+const panelFile = (attachment: TAttachment | undefined): string =>
+  attachment == null ? '' : `${attachment.toolCallId}:${attachmentFileKey(attachment)}`;
+
 const FileAttachmentGroup = memo(({ attachments }: { attachments: TAttachment[] }) => {
   const localize = useLocalize();
   const panelId = useId();
-  const [isExpanded, setIsExpanded] = useState(false);
+  /** By the first file: the row only ever grows behind it. */
+  const [isExpanded, setIsExpanded] = usePanelChoice(`files:${panelFile(attachments[0])}`, true);
   const { ref: expandRef } = useExpandCollapse(isExpanded);
   const visibleAttachments = useMemo(() => {
     // Same file identity can arrive twice (e.g. two tool calls touching one
@@ -308,7 +387,7 @@ const FileAttachmentGroup = memo(({ attachments }: { attachments: TAttachment[] 
         aria-expanded={isExpanded}
         aria-controls={panelId}
         aria-label={buttonLabel}
-        onClick={() => setIsExpanded((prev) => !prev)}
+        onClick={() => setIsExpanded(!isExpanded)}
         className={classes(
           'text-text-secondary hover:text-text-primary focus-visible:ring-focus-subtle inline-flex w-full max-w-full items-center gap-2 rounded-lg py-1 pe-2 text-sm transition-colors focus-visible:ring-2 focus-visible:outline-hidden',
           NAV_CLEARANCE.pad,
@@ -374,7 +453,10 @@ const TextAttachment = memo(
     const preId = useId();
     const preRef = useRef<HTMLPreElement>(null);
     const settleProps = useAttachmentSettle();
-    const [expanded, setExpanded] = useState(false);
+    const [expanded, setExpanded] = usePanelChoice(
+      `text:${panelFile(attachment as TAttachment)}`,
+      true,
+    );
     const [overflowed, setOverflowed] = useState(false);
     const file = attachment as TFile & TAttachmentMetadata;
     const handleDownload = useFilesHost().useAttachmentDownload({
@@ -383,6 +465,7 @@ const TextAttachment = memo(
       fileId: file.file_id,
       user: file.user,
       source: file.source,
+      type: file.type,
     });
     const extension = attachment.filename?.split('.').pop();
     const text = file.text ?? '';
@@ -425,15 +508,19 @@ const TextAttachment = memo(
                 {visibleFilename}
               </span>
               {attachment.filepath && (
-                <button
-                  type="button"
-                  onClick={handleDownload}
-                  aria-label={`${localize('com_ui_download')} ${visibleFilename}`}
-                  title={localize('com_ui_download')}
-                  className="text-text-secondary hover:bg-surface-hover hover:text-text-primary focus-visible:ring-focus-subtle flex size-7 shrink-0 items-center justify-center rounded-md transition-colors focus-visible:ring-2 focus-visible:outline-hidden"
-                >
-                  <Download className="size-4" aria-hidden="true" />
-                </button>
+                <TooltipAnchor
+                  description={localize('com_ui_download')}
+                  render={
+                    <button
+                      type="button"
+                      onClick={handleDownload}
+                      aria-label={`${localize('com_ui_download')} ${visibleFilename}`}
+                      className="text-text-secondary hover:bg-surface-hover hover:text-text-primary focus-visible:ring-focus-subtle flex size-7 shrink-0 items-center justify-center rounded-md transition-colors focus-visible:ring-2 focus-visible:outline-hidden"
+                    >
+                      <Download className="size-4" aria-hidden="true" />
+                    </button>
+                  }
+                />
               )}
             </div>
           )}
@@ -453,7 +540,7 @@ const TextAttachment = memo(
             {overflowed && (
               <button
                 type="button"
-                onClick={() => setExpanded((prev) => !prev)}
+                onClick={() => setExpanded(!expanded)}
                 aria-expanded={expanded}
                 aria-controls={preId}
                 className="text-text-secondary hover:text-text-primary focus-visible:ring-focus-subtle mt-2 text-xs transition-colors focus-visible:ring-2 focus-visible:outline-hidden print:hidden"
@@ -480,6 +567,7 @@ const ImageAttachment = memo(({ attachment }: { attachment: TAttachment }) => {
         width,
         height,
         className: 'mb-4',
+        fileId: (attachment as TFile & TAttachmentMetadata).file_id,
       })}
     </div>
   );
@@ -511,6 +599,9 @@ export default function Attachment({ attachment }: { attachment?: TAttachment })
     return null;
   }
 
+  if (isDroppedFileAttachment(attachment)) {
+    return <DroppedFileRow attachment={attachment} />;
+  }
   if (isImageAttachment(attachment)) {
     return <ImageAttachment attachment={attachment} />;
   }
@@ -537,6 +628,7 @@ function AttachmentGroupBody({ attachments: source }: { attachments?: TAttachmen
   const fileAttachments: TAttachment[] = [];
   const imageAttachments: TAttachment[] = [];
   const textAttachments: TAttachment[] = [];
+  const droppedAttachments: TAttachment[] = [];
   /* Pending-preview chips share this row with their future selves.
    * `artifactType` is null while pending so the renderer falls back to
    * FileAttachment (PreviewPlaceholderRow); on resolution it switches
@@ -546,6 +638,10 @@ function AttachmentGroupBody({ attachments: source }: { attachments?: TAttachmen
 
   attachments.forEach((attachment) => {
     if (attachment.type === Tools.web_search) {
+      return;
+    }
+    if (isDroppedFileAttachment(attachment)) {
+      droppedAttachments.push(attachment);
       return;
     }
     if (isInternalSandboxArtifact(attachment)) {
@@ -658,6 +754,16 @@ function AttachmentGroupBody({ attachments: source }: { attachments?: TAttachmen
             <ImageAttachment
               attachment={attachment}
               key={renderAttachmentKey('image', attachment, index)}
+            />
+          ))}
+        </div>
+      )}
+      {droppedAttachments.length > 0 && (
+        <div className="my-2 flex w-full max-w-full flex-col" data-testid="dropped-file-row-group">
+          {droppedAttachments.map((attachment, index) => (
+            <DroppedFileRow
+              attachment={attachment}
+              key={`dropped-${attachment.filename ?? 'file'}-${attachment.droppedReason ?? 'unknown'}-${index}`}
             />
           ))}
         </div>

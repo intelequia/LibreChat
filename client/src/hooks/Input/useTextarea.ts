@@ -1,10 +1,12 @@
 import { useEffect, useRef, useCallback } from 'react';
 import { v4 } from 'uuid';
+import { useAtom } from 'jotai';
 import debounce from 'lodash/debounce';
 import { useToastContext } from '@librechat/client';
 import { useRecoilValue, useRecoilState } from 'recoil';
 import { resolveComposerKeyDown } from '@librechat/chat';
 import { Constants, EToolResources } from 'librechat-data-provider';
+import { pendingComposerTextByConvoId } from '@librechat/chat/react';
 import type { TEndpointOption } from 'librechat-data-provider';
 import type { KeyboardEvent } from 'react';
 import type { UploadLifecycleCallbacks } from '~/hooks/Files/useFileHandling';
@@ -34,6 +36,7 @@ import { useAgentsMapContext } from '~/Providers/AgentsMapContext';
 import { useChatSettings } from '~/Providers/ChatSettingsContext';
 import useGetSender from '~/hooks/Conversations/useGetSender';
 import useUploadOptions from '~/hooks/Files/useUploadOptions';
+import { useTargetContext } from '~/Providers/TargetContext';
 import { useInteractionHealthCheck } from '~/data-provider';
 import { useChatContext } from '~/Providers/ChatContext';
 import { globalAudioId } from '~/common';
@@ -76,6 +79,9 @@ export default function useTextarea({
   const { setValue } = useChatFormContext();
   const isComposing = useRef(false);
   const agentsMap = useAgentsMapContext();
+  const { pending, missing, denied } = useTargetContext();
+  /** The selected agent is known to be out of reach, so another one has to be picked. */
+  const agentGone = missing || denied;
   const { showToast } = useToastContext();
   const {
     getOptions: getUploadOptions,
@@ -102,8 +108,8 @@ export default function useTextarea({
   const reservedPasteFilenames = useRef<Set<string>>(new Set());
   const latestMessage = useLatestMessageMeta(index);
   const [activePrompt, setActivePrompt] = useRecoilState(store.activePromptByIndex(index));
-  const [pendingComposerText, setPendingComposerText] = useRecoilState(
-    store.pendingComposerTextByConvoId(conversation?.conversationId ?? Constants.NEW_CONVO),
+  const [pendingComposerText, setPendingComposerText] = useAtom(
+    pendingComposerTextByConvoId(conversation?.conversationId ?? Constants.NEW_CONVO),
   );
 
   const { endpoint = '' } = conversation || {};
@@ -176,19 +182,22 @@ export default function useTextarea({
   }, [insertComposerText, pendingComposerText, setPendingComposerText, textAreaRef]);
 
   useEffect(() => {
-    const currentValue = textAreaRef.current?.value ?? '';
-    if (currentValue) {
-      return;
-    }
-
+    /* Update even while the field holds text: a draft restored from code leaves the
+     * previous answer hint on the element, which would resurface once the text is cleared. */
     const getPlaceholderText = () => {
       if (playground) return localize('com_ui_playground_placeholder');
       if (disabled) {
         return localize('com_endpoint_config_placeholder');
       }
       const currentAgentId = conversation?.agent_id ?? '';
-      if (isAgent && (!currentAgentId || !agentsMap?.[currentAgentId])) {
-        return localize('com_endpoint_agent_placeholder');
+      if (isAgent && !(currentAgentId && agentsMap?.[currentAgentId])) {
+        /* No text while the agent is still loading: it may well be there. */
+        if (pending) {
+          return '';
+        }
+        if (!currentAgentId || agentGone) {
+          return localize('com_endpoint_agent_placeholder');
+        }
       }
 
       if (isNotAppendable) {
@@ -236,6 +245,8 @@ export default function useTextarea({
     playground,
     getSender,
     agentsMap,
+    pending,
+    agentGone,
     entityName,
     textAreaRef,
     conversation,

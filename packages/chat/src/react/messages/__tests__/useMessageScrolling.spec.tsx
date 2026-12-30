@@ -438,6 +438,77 @@ describe('useMessageScrolling resize reconciliation', () => {
     expect(scrollable.scrollTop).toBe(800);
   });
 
+  describe('while a panel the reader opened grows to its height', () => {
+    /** The press, a line of the reply that lands before it is answered, then the first frame. */
+    function openPanel() {
+      const view = renderScrolling({ messagesTree: [message] });
+      const scrollable = screen.getByTestId('scrollable');
+      const content = screen.getByTestId('content');
+      Object.defineProperty(scrollable, 'clientHeight', { value: 200, configurable: true });
+      Object.defineProperty(scrollable, 'scrollHeight', { value: 1000, configurable: true });
+      scrollable.scrollTop = 800;
+      return { scrollable, content, ...view };
+    }
+
+    function press(content: HTMLElement) {
+      fireEvent.pointerDown(content);
+      act(() => MockResizeObserver.last()?.trigger());
+      fireEvent.click(content);
+    }
+
+    function fold() {
+      const started = new Event('transitionrun', { bubbles: true });
+      Object.assign(started, { propertyName: 'grid-template-rows' });
+      act(() => void screen.getByTestId('end').dispatchEvent(started));
+    }
+
+    function grow(height: number) {
+      Object.defineProperty(screen.getByTestId('scrollable'), 'scrollHeight', {
+        value: height,
+        configurable: true,
+      });
+      act(() => MockResizeObserver.last()?.trigger());
+    }
+
+    it('leaves the reader in place on every frame, and while the reply goes on', () => {
+      const { scrollable, content, rerender } = openPanel();
+      press(content);
+      fold();
+
+      grow(1040);
+      grow(1090);
+      expect(scrollable.scrollTop).toBe(800);
+
+      rerender(
+        <ScrollingInputsContext.Provider value={createContextValue()}>
+          <ScrollingHarness messagesTree={[{ ...message, text: 'more' }]} />
+        </ScrollingInputsContext.Provider>,
+      );
+      expect(scrollable.scrollTop).toBe(800);
+
+      grow(1600);
+      grow(1640);
+      expect(scrollable.scrollTop).toBe(800);
+    });
+
+    it('still follows a reply that folds a panel of its own, also after a press', async () => {
+      const { scrollable, content } = openPanel();
+      fold();
+      grow(1040);
+      expect(scrollable.scrollTop).toBe(840);
+
+      press(content);
+      await act(async () => {
+        for (let frame = 0; frame < 5; frame += 1) {
+          await new Promise((resolve) => requestAnimationFrame(resolve));
+        }
+      });
+      fold();
+      grow(1090);
+      expect(scrollable.scrollTop).toBe(890);
+    });
+  });
+
   describe('with a finger on the thread', () => {
     /** A thread of 1000px in a 200px pane, standing at its end while a reply is written. */
     function standAtEnd(setAbortScroll = jest.fn()) {
@@ -710,6 +781,82 @@ describe('useMessageScrolling resize reconciliation', () => {
 
     expect(scrollable.scrollTop).toBe(300);
     expect(mockScrollToBottom).not.toHaveBeenCalled();
+  });
+
+  it('keeps a reader riding the bottom anchored when a terminal notice mounts as submission ends', () => {
+    const view = renderScrolling({
+      contextOverrides: { isSubmitting: true, abortScroll: false },
+      messagesTree: [message],
+    });
+    const scrollable = screen.getByTestId('scrollable');
+    Object.defineProperty(scrollable, 'scrollHeight', { value: 1000, configurable: true });
+    Object.defineProperty(scrollable, 'clientHeight', { value: 200, configurable: true });
+    scrollable.scrollTop = 800;
+
+    Object.defineProperty(scrollable, 'scrollHeight', { value: 1064, configurable: true });
+    view.rerender(
+      <ScrollingInputsContext.Provider
+        value={createContextValue({ isSubmitting: false, abortScroll: false })}
+      >
+        <ScrollingHarness messagesTree={[{ ...message, unfinished: true }]} />
+      </ScrollingInputsContext.Provider>,
+    );
+
+    expect(scrollable.scrollTop).toBe(864);
+  });
+
+  it('follows terminal notice resize that lands right after submission ends', () => {
+    const view = renderScrolling({
+      contextOverrides: { isSubmitting: true, abortScroll: false },
+      messagesTree: [message],
+    });
+    const scrollable = screen.getByTestId('scrollable');
+    Object.defineProperty(scrollable, 'scrollHeight', { value: 1000, configurable: true });
+    Object.defineProperty(scrollable, 'clientHeight', { value: 200, configurable: true });
+    scrollable.scrollTop = 800;
+    act(() => {
+      MockResizeObserver.last()?.trigger();
+    });
+
+    // Commit 1: submission ends before the stopped notice mounts.
+    view.rerender(
+      <ScrollingInputsContext.Provider
+        value={createContextValue({ isSubmitting: false, abortScroll: false })}
+      >
+        <ScrollingHarness messagesTree={[message]} />
+      </ScrollingInputsContext.Provider>,
+    );
+    expect(scrollable.scrollTop).toBe(800);
+
+    // Follow-up ResizeObserver tick when UnfinishedMessage mounts.
+    Object.defineProperty(scrollable, 'scrollHeight', { value: 1064, configurable: true });
+    act(() => {
+      MockResizeObserver.last()?.trigger();
+    });
+    expect(scrollable.scrollTop).toBe(864);
+  });
+
+  it('does not pull a scrolled-up reader to the bottom when submission ends', () => {
+    const view = renderScrolling({
+      contextOverrides: { isSubmitting: true, abortScroll: false },
+      messagesTree: [message],
+    });
+    const scrollable = screen.getByTestId('scrollable');
+    Object.defineProperty(scrollable, 'scrollHeight', { value: 1000, configurable: true });
+    Object.defineProperty(scrollable, 'clientHeight', { value: 200, configurable: true });
+    scrollable.scrollTop = 400;
+    fireEvent.wheel(scrollable, { deltaY: -120 });
+
+    Object.defineProperty(scrollable, 'scrollHeight', { value: 1064, configurable: true });
+    view.rerender(
+      <ScrollingInputsContext.Provider
+        value={createContextValue({ isSubmitting: false, abortScroll: false })}
+      >
+        <ScrollingHarness messagesTree={[{ ...message, unfinished: true }]} />
+      </ScrollingInputsContext.Provider>,
+    );
+
+    expect(scrollable.scrollTop).toBe(400);
   });
 
   /**

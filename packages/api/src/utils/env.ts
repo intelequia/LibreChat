@@ -7,6 +7,7 @@ import {
 import type { Agent, MCPOptions } from 'librechat-data-provider';
 import type { IUser } from '@librechat/data-schemas';
 import type { RequestBody, RequestUser } from '~/types';
+import type { OpenIDTokenInfo } from './oidc';
 import {
   OPENID_TOKEN_FIELDS,
   OPENID_CREDENTIAL_PLACEHOLDER_PATTERN,
@@ -32,6 +33,7 @@ import {
   getOptionalUserVars,
 } from '~/mcp/optional';
 import { isPluginSourced } from './source';
+import { toHeaderText } from './sendable';
 
 export { MCP_PLUGIN_SOURCE, isPluginSourced } from './source';
 
@@ -63,6 +65,72 @@ const ALLOWED_USER_FIELDS = [
 
 type AllowedUserField = (typeof ALLOWED_USER_FIELDS)[number];
 type SafeUser = Pick<IUser, AllowedUserField>;
+
+export { toHeaderText };
+
+/** An address in the form a client can take. */
+export function toSendableAddress(address: string): string {
+  if (!address.includes('@')) {
+    return address;
+  }
+  try {
+    const { username, password, protocol, host } = new URL(address);
+    return username || password ? `${protocol}//redacted@${host}` : address;
+  } catch {
+    return 'redacted';
+  }
+}
+
+const KEY_FIELDS = ['apiKey', 'openAIApiKey', 'azureOpenAIApiKey', 'anthropicApiKey'];
+
+function toSendableHeaders(headers: unknown): unknown {
+  if (headers == null || typeof headers !== 'object') {
+    return headers;
+  }
+  return Object.fromEntries(
+    Object.entries(headers).map(([name, value]) => [
+      name,
+      typeof value === 'string' ? toHeaderText(value) : value,
+    ]),
+  );
+}
+
+/** Summary settings reach a client without the header step, so they are made sendable here. */
+export function toSendableParameters(parameters: Record<string, unknown>): Record<string, unknown> {
+  const sent = { ...parameters };
+  for (const field of KEY_FIELDS) {
+    const key = sent[field];
+    if (typeof key === 'string') {
+      sent[field] = toHeaderText(key);
+    }
+  }
+  if (typeof sent.baseUrl === 'string') {
+    sent.baseUrl = toSendableAddress(sent.baseUrl);
+  }
+  if (sent.customHeaders != null) {
+    sent.customHeaders = toSendableHeaders(sent.customHeaders);
+  }
+  for (const field of ['configuration', 'clientOptions']) {
+    const options = sent[field] as
+      | { defaultHeaders?: unknown; organization?: unknown; project?: unknown }
+      | undefined;
+    if (options == null) {
+      continue;
+    }
+    const next = { ...options };
+    if (next.defaultHeaders != null) {
+      next.defaultHeaders = toSendableHeaders(next.defaultHeaders);
+    }
+    for (const name of ['organization', 'project'] as const) {
+      const value = next[name];
+      if (typeof value === 'string') {
+        next[name] = toHeaderText(value);
+      }
+    }
+    sent[field] = next;
+  }
+  return sent;
+}
 
 /**
  * Encodes a string value to be safe for HTTP headers.
@@ -257,88 +325,59 @@ export function stripUnresolvedPlaceholders(value: string, preserveAgentId = fal
   );
 }
 
+const USER_PLACEHOLDERS = new Map<string, AllowedUserField>(
+  ALLOWED_USER_FIELDS.map((field) => [`{{LIBRECHAT_USER_${field.toUpperCase()}}}`, field]),
+);
+
 /**
- * Processes a string value to replace user field placeholders.
- * When isHeader is true, non-ASCII characters in certain fields are Base64 encoded.
- *
- * @param value - The string value to process
- * @param user - The user object
- * @param isHeader - Whether this value will be used in an HTTP header
- * @returns The processed string with placeholders replaced (and encoded if necessary)
+ * The user field a placeholder stands for, or undefined where there is none.
+ * Non-ASCII names are Base64 encoded for a header.
  */
-function processUserPlaceholders(
-  value: string,
+function readUserValue(
+  placeholder: string,
   user?: Partial<RequestUser>,
   isHeader: boolean = false,
-): string {
-  if (!user || typeof value !== 'string') {
-    return value;
+): string | undefined {
+  const field = USER_PLACEHOLDERS.get(placeholder);
+  if (!field || !user || !(field in user)) {
+    return undefined;
   }
 
-  for (const field of ALLOWED_USER_FIELDS) {
-    const placeholder = `{{LIBRECHAT_USER_${field.toUpperCase()}}}`;
-
-    if (typeof value !== 'string' || !value.includes(placeholder)) {
-      continue;
-    }
-
-    const fieldValue = user[field];
-
-    // Skip replacement if field doesn't exist in user object
-    if (!(field in user)) {
-      continue;
-    }
-
-    // Special case for 'id' field: skip if undefined or empty
-    if (field === 'id' && (fieldValue === undefined || fieldValue === '')) {
-      continue;
-    }
-
-    let replacementValue = fieldValue == null ? '' : String(fieldValue);
-
-    // Encode non-ASCII characters when used in headers
-    // Fields like name, username, email can contain non-ASCII characters
-    // that would cause ByteString conversion errors in the Fetch API
-    if (isHeader) {
-      const fieldsToEncode = ['name', 'username', 'email'];
-      if (fieldsToEncode.includes(field)) {
-        replacementValue = encodeHeaderValue(replacementValue);
-      }
-    }
-
-    value = value.replace(new RegExp(placeholder, 'g'), () => replacementValue);
+  const fieldValue = user[field];
+  // Special case for 'id' field: skip if undefined or empty
+  if (field === 'id' && (fieldValue === undefined || fieldValue === '')) {
+    return undefined;
   }
 
+  const value = fieldValue == null ? '' : String(fieldValue);
+  // Fields like name, username, email can contain non-ASCII characters
+  // that would cause ByteString conversion errors in the Fetch API
+  if (isHeader && (field === 'name' || field === 'username' || field === 'email')) {
+    return encodeHeaderValue(value);
+  }
   return value;
 }
 
+const BODY_PLACEHOLDERS = new Map<string, (typeof ALLOWED_BODY_FIELDS)[number]>(
+  ALLOWED_BODY_FIELDS.map((field) => [`{{LIBRECHAT_BODY_${field.toUpperCase()}}}`, field]),
+);
+
 /**
- * Replaces request body field placeholders within a string.
- * Recognized placeholders: `{{LIBRECHAT_BODY_<FIELD>}}` where `<FIELD>` ∈ ALLOWED_BODY_FIELDS.
- * If a body field is absent or null/undefined, it is replaced with an empty string.
- *
- * @param value - The string value to process
- * @param body - The request body object
- * @returns The processed string with placeholders replaced
+ * The request body field a placeholder stands for, or undefined where there is none.
+ * An absent field of a known name is an empty value.
  */
-function processBodyPlaceholders(value: string, body: RequestBody): string {
-  // Type guard: ensure value is a string
-  if (typeof value !== 'string') {
-    return value;
+function readBodyValue(
+  placeholder: string,
+  body: RequestBody | undefined,
+  isHeader: boolean,
+): string | undefined {
+  const field = BODY_PLACEHOLDERS.get(placeholder);
+  if (!field || !body) {
+    return undefined;
   }
-
-  for (const field of ALLOWED_BODY_FIELDS) {
-    const placeholder = `{{LIBRECHAT_BODY_${field.toUpperCase()}}}`;
-    if (!value.includes(placeholder)) {
-      continue;
-    }
-
-    const fieldValue = body[field];
-    const replacementValue = fieldValue == null ? '' : String(fieldValue);
-    value = value.replace(new RegExp(placeholder, 'g'), () => replacementValue);
-  }
-
-  return value;
+  const fieldValue = body[field];
+  const value = fieldValue == null ? '' : String(fieldValue);
+  return isHeader ? encodeHeaderValue(value) : value;
 }
 
 /**
@@ -369,6 +408,48 @@ export function processAgentPlaceholders(value: string, agent: Partial<Agent>): 
   return value;
 }
 
+/** A `{{NAME}}` in a template. No name contains a brace. */
+const TEMPLATE_PLACEHOLDER = /\{\{([^{}]+)\}\}/g;
+
+const OPENID_PLACEHOLDER = new RegExp(`^\\{\\{${OPENID_PLACEHOLDER_NAMES}\\}\\}$`);
+
+/**
+ * The OpenID value a placeholder stands for, or undefined where there is none.
+ * `readInfo` is called only for an OpenID placeholder.
+ */
+function readOpenIDValue(
+  placeholder: string,
+  readInfo: () => OpenIDTokenInfo | null,
+): string | undefined {
+  if (!OPENID_PLACEHOLDER.test(placeholder)) {
+    return undefined;
+  }
+  const info = readInfo();
+  if (!info) {
+    return undefined;
+  }
+  if (isOpenIDTokenValid(info)) {
+    return processOpenIDPlaceholders(placeholder, info);
+  }
+
+  if (OPENID_ACCESS_CREDENTIAL_PLACEHOLDER_PATTERN.test(placeholder)) {
+    logger.warn(
+      `OpenID token is expired or unavailable; cannot resolve ${placeholder} for the current request`,
+    );
+    throw new OpenIDReauthRequiredError(
+      `OpenID token is expired or unavailable; re-authentication is required to resolve ${placeholder}`,
+    );
+  }
+  /**
+   * `isOpenIDTokenValid` reports on the access token alone, so an ID token placeholder is not
+   * its to refuse: `processOpenIDPlaceholders` validates the ID token's own expiry and raises
+   * if it is stale. Every other placeholder keeps its literal-then-strip behaviour here.
+   */
+  return placeholder === '{{LIBRECHAT_OPENID_ID_TOKEN}}'
+    ? processOpenIDPlaceholders(placeholder, info, ['ID_TOKEN'])
+    : undefined;
+}
+
 /**
  * Processes a single string value by replacing various types of placeholders
  *
@@ -379,6 +460,8 @@ export function processAgentPlaceholders(value: string, agent: Partial<Agent>): 
  * @param agent - Optional agent object for replacing agent field placeholders
  * @param isHeader - Whether this value will be used in an HTTP header (enables encoding)
  * @returns The processed string with all placeholders replaced
+ *
+ * The template is filled in one pass; a value that is put in stays as written.
  */
 function processSingleValue({
   originalValue,
@@ -389,6 +472,7 @@ function processSingleValue({
   isHeader = false,
   dbSourced = false,
   beforeCredentialResolution,
+  unfilled,
 }: {
   originalValue: string;
   customUserVars?: Record<string, string>;
@@ -398,71 +482,56 @@ function processSingleValue({
   isHeader?: boolean;
   /** When true, only resolve customUserVars — skip env vars, user/OpenID/body placeholders */
   dbSourced?: boolean;
-  beforeCredentialResolution?: (value: string) => string;
+  /** Values for single placeholders, asked before the OpenID and body ones. */
+  beforeCredentialResolution?: (placeholder: string) => string | undefined;
+  /** What stands in for a placeholder of the template that nothing fills. */
+  unfilled?: (placeholder: string) => string;
 }): string {
   // Type guard: ensure we're working with a string
   if (typeof originalValue !== 'string') {
     return String(originalValue);
   }
 
-  let value = originalValue;
+  /** Env vars belong to the template that the administrator wrote, so they are part of it. */
+  const template = dbSourced ? originalValue : extractEnvVariable(originalValue);
 
-  /**
-   * SECURITY INVARIANT — ordering matters:
-   * Resolve env vars on the admin-authored template BEFORE any user-controlled
-   * data is substituted (customUserVars, user fields, OIDC tokens, body placeholders).
-   * This prevents second-order injection where user values containing ${VAR}
-   * patterns would otherwise be expanded against process.env.
-   */
-  if (!dbSourced) {
-    value = extractEnvVariable(value);
-    if (agent) value = processAgentPlaceholders(value, agent);
-  }
+  let openid: OpenIDTokenInfo | null | undefined;
+  const readOpenID = () =>
+    openid === undefined ? (openid = extractOpenIDTokenInfo(user)) : openid;
 
-  /** Runs for both dbSourced and non-dbSourced — it is the only resolution DB-stored servers get */
-  if (customUserVars) {
-    for (const [varName, varVal] of Object.entries(customUserVars)) {
-      // Custom names may match one token only. Authenticated user fields own their namespace.
-      if (varName.startsWith('LIBRECHAT_') || /[{}]/.test(varName)) continue;
-      const escapedVarName = varName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const placeholderRegex = new RegExp(`\\{\\{${escapedVarName}\\}\\}`, 'g');
-      value = value.replace(placeholderRegex, () => varVal);
+  /** Each returns undefined where it has nothing for the placeholder. The first answer wins. */
+  const sources: ((placeholder: string) => string | undefined)[] = dbSourced
+    ? []
+    : [
+        (text) =>
+          agent && text === '{{LIBRECHAT_AGENT_ID}}'
+            ? processAgentPlaceholders(text, agent)
+            : undefined,
+        (text) => readUserValue(text, user, isHeader),
+        (text) => beforeCredentialResolution?.(text),
+        (text) => readOpenIDValue(text, readOpenID),
+        (text) => readBodyValue(text, body, isHeader),
+      ];
+
+  const value = template.replace(TEMPLATE_PLACEHOLDER, (placeholder, name: string) => {
+    /** Authenticated user fields own their namespace. */
+    if (
+      !name.startsWith('LIBRECHAT_') &&
+      customUserVars &&
+      Object.prototype.hasOwnProperty.call(customUserVars, name)
+    ) {
+      return customUserVars[name];
     }
-  }
-
-  if (dbSourced) {
-    return value;
-  }
-
-  value = processUserPlaceholders(value, user, isHeader);
-
-  value = beforeCredentialResolution?.(value) ?? value;
-  const openidTokenInfo = extractOpenIDTokenInfo(user);
-  if (openidTokenInfo && isOpenIDTokenValid(openidTokenInfo)) {
-    value = processOpenIDPlaceholders(value, openidTokenInfo);
-  } else if (openidTokenInfo) {
-    const unresolvable = OPENID_ACCESS_CREDENTIAL_PLACEHOLDER_PATTERN.exec(value);
-    if (unresolvable) {
-      logger.warn(
-        `OpenID token is expired or unavailable; cannot resolve ${unresolvable[0]} for the current request`,
-      );
-      throw new OpenIDReauthRequiredError(
-        `OpenID token is expired or unavailable; re-authentication is required to resolve ${unresolvable[0]}`,
-      );
+    for (const source of sources) {
+      const filled = source(placeholder);
+      if (filled !== undefined) {
+        return filled;
+      }
     }
-    /**
-     * `isOpenIDTokenValid` reports on the access token alone, so an ID token placeholder is not
-     * its to refuse: `processOpenIDPlaceholders` validates the ID token's own expiry and raises
-     * if it is stale. Every other placeholder keeps its literal-then-strip behaviour here.
-     */
-    value = processOpenIDPlaceholders(value, openidTokenInfo, ['ID_TOKEN']);
-  }
+    return unfilled?.(placeholder) ?? placeholder;
+  });
 
-  if (body) {
-    value = processBodyPlaceholders(value, body);
-  }
-
-  return value;
+  return isHeader ? toHeaderText(value) : value;
 }
 
 function processAdminValue(originalValue: string, dbSourced: boolean): string {
@@ -488,8 +557,8 @@ export function processMCPEnv(params: {
   body?: RequestBody;
   /** When true, only resolve customUserVars — skip env vars, user/OpenID/body placeholders (for DB-stored servers) */
   dbSourced?: boolean;
-  /** Trusted projection hook, after substitutions and before credential resolution. */
-  beforeCredentialResolution?: (value: string) => string;
+  /** Trusted projection hook for single placeholders, before credential resolution. */
+  beforeCredentialResolution?: (placeholder: string) => string | undefined;
 }): MCPOptions {
   const { options, user, body, beforeCredentialResolution } = params;
   const agent = createSafeAgent({ id: body?.agentId });
@@ -702,7 +771,7 @@ export function processMCPEnv(params: {
       if (!sameBinding) {
         delete newObj.headers[key];
       } else if (boundValue != null) {
-        newObj.headers[key] = value.replace(`{{${variable}}}`, () => boundValue);
+        newObj.headers[key] = value.replace(`{{${variable}}}`, () => toHeaderText(boundValue));
       }
     }
     if (!sameBinding && variable && newObj.customUserVars) delete newObj.customUserVars[variable];
@@ -737,14 +806,25 @@ export function resolveHeaders(options?: {
   stripUnresolved?: boolean;
   /** Google initialization resolves credentials before the agent identity is available. */
   preserveAgentId?: boolean;
+  /** Values for single placeholders, such as the tenant of the request. */
+  beforeCredentialResolution?: (placeholder: string) => string | undefined;
 }): Record<string, string> {
-  const { headers, user, body, agent, customUserVars, stripUnresolved = false } = options ?? {};
+  const {
+    headers,
+    user,
+    body,
+    agent,
+    customUserVars,
+    stripUnresolved = false,
+    beforeCredentialResolution,
+  } = options ?? {};
   const inputHeaders = headers ?? {};
 
   const resolvedHeaders: Record<string, string> = { ...inputHeaders };
 
   if (inputHeaders && typeof inputHeaders === 'object' && !Array.isArray(inputHeaders)) {
     Object.keys(inputHeaders).forEach((key) => {
+      let credential: string | undefined;
       const processed = processSingleValue({
         originalValue: inputHeaders[key],
         customUserVars,
@@ -752,23 +832,27 @@ export function resolveHeaders(options?: {
         body,
         agent,
         isHeader: true, // Important: Enable header encoding
+        beforeCredentialResolution,
+        unfilled: stripUnresolved
+          ? (placeholder) => {
+              if (OPENID_CREDENTIAL_PLACEHOLDER_PATTERN.test(placeholder)) {
+                credential ??= placeholder;
+              }
+              return stripUnresolvedPlaceholders(placeholder, options?.preserveAgentId);
+            }
+          : undefined,
       });
-      if (!stripUnresolved) {
-        resolvedHeaders[key] = processed;
-        return;
-      }
 
       /** Reached only when the credential guard did not fire, i.e. the user has no OpenID identity at all: blanking the credential would emit `Authorization: Bearer `, which RFC 6750 rejects for a missing b64token */
-      const unresolvedCredential = OPENID_CREDENTIAL_PLACEHOLDER_PATTERN.exec(processed);
-      if (unresolvedCredential) {
+      if (credential) {
         logger.warn(
-          `Omitting header "${key}": ${unresolvedCredential[0]} could not be resolved for the current request`,
+          `Omitting header "${key}": ${credential} could not be resolved for the current request`,
         );
         delete resolvedHeaders[key];
         return;
       }
 
-      resolvedHeaders[key] = stripUnresolvedPlaceholders(processed, options?.preserveAgentId);
+      resolvedHeaders[key] = processed;
     });
   }
 

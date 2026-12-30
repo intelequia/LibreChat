@@ -1,11 +1,11 @@
 export interface TransactionData {
+  /** Given by a writer that may repeat the insert. The same row is recorded once. */
+  _id?: string;
   user: string;
-  conversationId: string;
-  // Intelequia - BEGIN
+  conversationId?: string;
   agentId?: string;
   usageSource?: 'web' | 'api';
-  // Intelequia - END
-  tokenType: string;
+  tokenType: 'prompt' | 'completion' | 'credits';
   model?: string;
   context?: string;
   valueKey?: string;
@@ -20,4 +20,6 @@ export interface TransactionData {
   messageId?: string;
   inputTokenCount?: number;
   rateDetail?: Record<string, number>;
+  /** The API key whose run spent the tokens. */
+  keyId?: string;
 }

@@ -33,8 +33,8 @@ import {
   completionSettleMs,
   settlingCompletion,
 } from './triggers/settle';
+import { completionParent, COMPLETION_MESSAGE_SELECT, turnBegan } from './completionBranch';
 import { resolveScheduleMCPCompletion } from '~/schedules/authorization/continuation';
-import { completionParent, COMPLETION_MESSAGE_SELECT } from './completionBranch';
 import { WAITING_RETRY_CAP_MS, waitingRetryAfter } from './triggers/backoff';
 import { BACKGROUND_TOOL_PRODUCER_LEASE_MS } from './backgroundCompletion';
 import { SUBAGENT_COMPLETION_SOURCE } from './subagentCompletionWakeup';
@@ -301,6 +301,7 @@ export function createBackgroundToolCompletionWakeupResolver({
       });
     }
     const userId = envelope.principal.userId;
+    const codeApprovalModeSentAt = Date.now();
     const [parent, queuedTurnDeferral] = await Promise.all([
       methods.getConvo(userId, envelope.target.conversationId),
       ownsParent ? null : getQueuedTurnDeferral(methods, envelope, Date.now()),
@@ -341,11 +342,21 @@ export function createBackgroundToolCompletionWakeupResolver({
         status: 404,
       });
     }
+    const expected = epoch ?? parentJob?.createdAt;
     if (!ownsParent && target.status === 'unsafe') {
+      const { conversationId } = envelope.target;
+      if (await turnBegan({ getGenerationJob, getGenerationEpoch }, conversationId, expected)) {
+        throw executionError('Another turn began in the parent conversation.', {
+          code: 'PARENT_NOT_READY',
+          retryable: true,
+          status: 409,
+          retryAfter: '1',
+          deferWithoutAttempt: true,
+        });
+      }
       return { status: 'settled' };
     }
     const parentMessageId = target.status === 'ready' ? target.id : anchor;
-    const expected = epoch ?? parentJob?.createdAt;
     const predecessor =
       !ownsParent && expected != null ? { expectedPredecessorCreatedAt: expected } : {};
     const batchScope = {
@@ -636,6 +647,7 @@ export function createBackgroundToolCompletionWakeupResolver({
         ...predecessor,
         ...(scheduleMCPIdentity && { scheduleMCPIdentity }),
         ...(parent.codeApprovalMode != null && { codeApprovalMode: parent.codeApprovalMode }),
+        codeApprovalModeSentAt,
         input: buildWakeupInput(batch.results),
         releaseOnDefiniteFailure: async () => {
           await release();
@@ -745,6 +757,7 @@ export function createBackgroundToolCompletionWakeupResolver({
         ...predecessor,
         ...(scheduleMCPIdentity && { scheduleMCPIdentity }),
         ...(parent.codeApprovalMode != null && { codeApprovalMode: parent.codeApprovalMode }),
+        codeApprovalModeSentAt,
         input,
         releaseOnDefiniteFailure: async () => {
           const released = await methods.releaseBackgroundToolResultClaims({
@@ -819,6 +832,7 @@ export function createBackgroundToolCompletionWakeupResolver({
         ...predecessor,
         ...(scheduleMCPIdentity && { scheduleMCPIdentity }),
         ...(parent.codeApprovalMode != null && { codeApprovalMode: parent.codeApprovalMode }),
+        codeApprovalModeSentAt,
         input: buildWakeupInput(receiptClaim.results),
         releaseOnDefiniteFailure: async () => {
           const projectionReleased = await methods.releaseBackgroundToolResultClaims({
@@ -857,6 +871,7 @@ export function createBackgroundToolCompletionWakeupResolver({
         ...predecessor,
         ...(scheduleMCPIdentity && { scheduleMCPIdentity }),
         ...(parent.codeApprovalMode != null && { codeApprovalMode: parent.codeApprovalMode }),
+        codeApprovalModeSentAt,
         input: buildWakeupInput([
           { ...registration, status: receipt.status, output: receipt.output },
         ]),

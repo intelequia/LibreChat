@@ -13,8 +13,15 @@ import type { Agents } from 'librechat-data-provider';
 import type { Context, ReactNode } from 'react';
 import type { ApprovalResumeHost } from '../../react/approval';
 import type { AskAnswerStatus } from '../../react/parts/ask';
+import {
+  collectToolInputs,
+  releaseToolInputs,
+  keepSentToolInputs,
+  keepToolInputRefusal,
+} from '../../react/parts/inputs';
 import { pendingApprovalActionFamily, useApprovalResumeHost } from '../../react/approval';
 import { resolveAskUserQuestionPart } from '../../core/parts/questions';
+import { takePauseCardText } from '../../react/parts/unsent';
 import { askSubmitStatusAtom } from '../../react/parts/ask';
 import { markApproval } from '../../core/pending';
 
@@ -459,6 +466,10 @@ export function useResumeSubmit(host: ApprovalResumeHost | null = null): {
     resolution: string | Record<string, string>,
     opts?: { onSuccess?: () => void },
   ) => void;
+  /** Whether this view can answer what a tool asks. A host may only know approvals. */
+  canAnswerTools: boolean;
+  /** Sends the replies to a pause's questions once every one of them has a reply. */
+  submitToolInputs: (actionId: string) => void;
 } {
   const transport = useContext(ResumeSubmitContext);
   const providedHost = useApprovalResumeHost();
@@ -480,6 +491,7 @@ export function useResumeSubmit(host: ApprovalResumeHost | null = null): {
       const callbacks = {
         onSuccess: () => {
           setStatus(actionId, 'submitted');
+          takePauseCardText(jotaiStore, actionId);
           if (!fields) return;
           if (resumeHost?.readFields()?.conversationId === fields.conversationId) {
             const thread = resumeHost.readMessages();
@@ -563,9 +575,50 @@ export function useResumeSubmit(host: ApprovalResumeHost | null = null): {
     [jotaiStore, resumeHost, setAskStatus, transport],
   );
 
+  const sendToolInputs = transport ? undefined : resumeHost?.submitToolInputs;
+  const submitToolInputs = useCallback(
+    (actionId: string) => {
+      const fields = resumeHost?.readFields();
+      if (!sendToolInputs || !fields) return;
+      const status = jotaiStore.get(askSubmitStatusAtom)[actionId];
+      if (status === 'submitting' || status === 'submitted' || status === 'expired') return;
+      const pendingAtom = pendingApprovalActionFamily(fields.conversationId);
+      const pending = jotaiStore.get(pendingAtom);
+      if (pending?.actionId !== actionId || pending.payload.type !== 'tool_input') {
+        setAskStatus(actionId, 'expired');
+        return;
+      }
+      const inputs = collectToolInputs(jotaiStore, actionId, pending.payload);
+      if (!inputs) return;
+      setAskStatus(actionId, 'submitting');
+      keepToolInputRefusal(jotaiStore, actionId);
+      sendToolInputs(
+        { ...fields, actionId, inputs },
+        {
+          onSuccess: () => {
+            setAskStatus(actionId, 'submitted');
+            keepSentToolInputs(jotaiStore, actionId, inputs);
+            releaseToolInputs(jotaiStore, actionId);
+            if (jotaiStore.get(pendingAtom)?.actionId === actionId) {
+              jotaiStore.set(pendingAtom, null);
+            }
+          },
+          onError: (error: unknown) => {
+            releaseToolInputs(jotaiStore, actionId, true);
+            keepToolInputRefusal(jotaiStore, actionId, error);
+            setAskStatus(actionId, getFailedStatus(error));
+          },
+        },
+      );
+    },
+    [jotaiStore, resumeHost, sendToolInputs, setAskStatus],
+  );
+
   return {
     available: transport != null || resumeHost != null,
     submitToolApproval,
     submitAskAnswer,
+    canAnswerTools: sendToolInputs != null,
+    submitToolInputs,
   };
 }

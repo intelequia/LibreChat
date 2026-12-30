@@ -8,18 +8,32 @@ import {
 } from '../logout';
 
 /** Makes every `localStorage` access throw, as a browser that blocks site data does. */
-const blockStorage = (): (() => void) => {
+const blockStorage = (): { restore: () => void; deny: jest.Mock<never, []> } => {
   const descriptor = Object.getOwnPropertyDescriptor(window, 'localStorage');
+  const deny = jest.fn((): never => {
+    throw new Error('SecurityError');
+  });
+  const blocked: Storage = {
+    get length(): number {
+      return deny();
+    },
+    key: deny,
+    getItem: deny,
+    setItem: deny,
+    removeItem: deny,
+    clear: deny,
+  };
   Object.defineProperty(window, 'localStorage', {
     configurable: true,
-    get: () => {
-      throw new Error('SecurityError');
-    },
+    value: blocked,
   });
-  return () => {
-    if (descriptor) {
-      Object.defineProperty(window, 'localStorage', descriptor);
-    }
+  return {
+    deny,
+    restore: () => {
+      if (descriptor) {
+        Object.defineProperty(window, 'localStorage', descriptor);
+      }
+    },
   };
 };
 
@@ -46,11 +60,12 @@ describe('logout pending mark', () => {
   });
 
   it('reports no pending logout and does not throw when storage is blocked', () => {
-    const restore = blockStorage();
+    const { restore, deny } = blockStorage();
     try {
       expect(() => markLogoutPending()).not.toThrow();
       expect(isLogoutPending()).toBe(false);
       expect(() => clearLogoutPending()).not.toThrow();
+      expect(deny).toHaveBeenCalledTimes(3);
     } finally {
       restore();
     }
@@ -198,6 +213,20 @@ describe('logout retry', () => {
     clearLogoutPending();
     setClientLimits(undefined);
     document.cookie = 'session_hint=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT';
+  });
+
+  it('keeps a later logout pending when a retry from the previous session finishes', async () => {
+    const answer = Promise.withResolvers<void>();
+    document.cookie = 'session_hint=1800000000000~:alice; path=/';
+    markLogoutPending();
+    retryLogout(() => answer.promise);
+
+    document.cookie = 'session_hint=1900000000000~:bob; path=/';
+    markLogoutPending();
+    answer.resolve();
+    await flush();
+
+    expect(isLogoutPending()).toBe(true);
   });
 
   it('lets later sign-ins continue at once after a 401 when the hint is malformed', async () => {

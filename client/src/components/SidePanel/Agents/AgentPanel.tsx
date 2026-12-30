@@ -9,6 +9,7 @@ import React, {
 } from 'react';
 import { useAtom } from 'jotai';
 import isEqual from 'lodash/isEqual';
+import { useNavigate } from 'react-router-dom';
 import { LockKeyhole, Plus } from 'lucide-react';
 import { PanelRightClose, PanelRightOpen } from 'lucide';
 import { useWatch, useForm, FormProvider } from 'react-hook-form';
@@ -44,6 +45,7 @@ import type { AgentParameterConfig } from './parameters';
 import type { AgentForm, StringOption } from '~/common';
 import type { SaveState } from './Page/Status';
 import {
+  cn,
   createProviderOption,
   getAvailableAgentSelection,
   getDefaultAgentFormValues,
@@ -67,17 +69,22 @@ import { pruneAgentModelParameters, resolveAgentParameterSettings } from './para
 import { WorkspaceActions, useWorkspace } from '~/components/Workspace/presentation';
 import { useSelectAgent, useLocalize, useAuthContext, useHasAccess } from '~/hooks';
 import { schedulesEnabled } from '~/components/SidePanel/Schedules/enabled';
+import { allowsSecrets, isStoredAgent } from '~/components/Secrets/shown';
 import { useResourcePermissions } from '~/hooks/useResourcePermissions';
 import { useAgentPanelContext } from '~/Providers/AgentPanelContext';
 import { resolveCapabilityTools } from './Tools/items/capabilities';
 import { useSaveShortcut } from '~/components/Workspace/Page/guard';
 import { useModelCatalog } from '~/data-provider/Endpoints/models';
 import ResetApprovals from '~/components/Agents/ResetApprovals';
+import { canWriteAccountStorage } from '~/utils/storageOwner';
 import { Section } from '~/components/Workspace/Page/Section';
+import BackButton from '~/components/SidePanel/BackButton';
+import useResetNewConvo from '~/hooks/useResetNewConvo';
 import Failed from '~/components/Workspace/Page/Failed';
 import { LoadError } from './InstructionsPromptFields';
 import AgentPanelSkeleton from './AgentPanelSkeleton';
 import { agentHistoryOpenAtom } from './Page/state';
+import SecretsPage from '~/components/Secrets/Page';
 import { PanelTransition } from '~/components/ui';
 import VersionPanel from './Version/VersionPanel';
 import { hasUnsavedEdits } from './Page/unsaved';
@@ -87,7 +94,13 @@ import Leaving from './Page/Leaving';
 import Back from './Page/Back';
 import '~/components/Workspace/Page/page.css';
 import './Page/page.css';
-import { CLEARED_FIELDS, getRemoteChoice, showsLocalTools, composeRuntimePayload } from './remote';
+import {
+  CLEARED_FIELDS,
+  isRemoteChoice,
+  getRemoteChoice,
+  showsLocalTools,
+  composeRuntimePayload,
+} from './remote';
 import { getSupportContactErrors } from './Advanced/SupportContact';
 import AdvancedPanel from './Advanced/AdvancedPanel';
 import { Panel, isEphemeralAgent } from '~/common';
@@ -268,7 +281,8 @@ export function composeAgentUpdatePayload(
     avatarActionState === 'reset' && Boolean(agent_id) && !isEphemeralAgent(agent_id);
   const model = _model ?? '';
   const provider =
-    (typeof _provider === 'string' ? _provider : (_provider as StringOption).value) ?? '';
+    (typeof _provider === 'string' ? _provider : (_provider as StringOption | undefined)?.value) ??
+    '';
   /** Pruning reads the complete schema, not the rendered subset, so a role-gated
    *  parameter is preserved rather than deleted when someone without the
    *  permission saves an unrelated edit. `webSearchAllowed` narrows only
@@ -560,8 +574,34 @@ function getAgentPanelVisibility({
   };
 }
 
+function WorkspaceAgentPanel() {
+  const resetNewConvo = useResetNewConvo();
+  const navigate = useNavigate();
+  const openPageChat = useCallback(
+    (id: string) => {
+      /* A page has no chat beside it to hand the agent to. The chat it opens begins from its
+         address, and one that names no agent begins with what was used last. */
+      resetNewConvo();
+      const params = new URLSearchParams({ endpoint: EModelEndpoint.agents, agent_id: id });
+      navigate({ pathname: '/c/new', search: `?${params.toString()}` });
+    },
+    [navigate, resetNewConvo],
+  );
+  return <AgentPanelBody workspace={true} openPageChat={openPageChat} />;
+}
+
 export default function AgentPanel() {
   const workspace = useWorkspace();
+  return workspace ? <WorkspaceAgentPanel /> : <AgentPanelBody workspace={false} />;
+}
+
+function AgentPanelBody({
+  workspace,
+  openPageChat,
+}: {
+  workspace: boolean;
+  openPageChat?: (id: string) => void;
+}) {
   const formId = useId();
   const localize = useLocalize();
   const { user } = useAuthContext();
@@ -587,7 +627,7 @@ export default function AgentPanel() {
   });
   const { showToast } = useToastContext();
   const {
-    activePanel,
+    activePanel: chosenPanel,
     revealChat,
     agentsConfig,
     startupConfig,
@@ -873,11 +913,13 @@ export default function AgentPanel() {
       models,
     });
 
-    if (storedSelection.provider !== storedProvider) {
-      localStorage.removeItem(LocalStorageKeys.LAST_AGENT_PROVIDER);
-      localStorage.removeItem(LocalStorageKeys.LAST_AGENT_MODEL);
-    } else if (storedSelection.model !== storedModel) {
-      localStorage.removeItem(LocalStorageKeys.LAST_AGENT_MODEL);
+    if (canWriteAccountStorage()) {
+      if (storedSelection.provider !== storedProvider) {
+        localStorage.removeItem(LocalStorageKeys.LAST_AGENT_PROVIDER);
+        localStorage.removeItem(LocalStorageKeys.LAST_AGENT_MODEL);
+      } else if (storedSelection.model !== storedModel) {
+        localStorage.removeItem(LocalStorageKeys.LAST_AGENT_MODEL);
+      }
     }
 
     if (
@@ -1126,7 +1168,7 @@ export default function AgentPanel() {
         });
         return 'stopped';
       }
-      if (!remote.picked && !isProviderReady(provider)) {
+      if (!isRemoteChoice(remote) && !isProviderReady(provider)) {
         showToast({
           message: localize('com_error_models_not_loaded'),
           status: 'error',
@@ -1134,7 +1176,7 @@ export default function AgentPanel() {
         return 'stopped';
       }
       if (
-        !remote.picked &&
+        !isRemoteChoice(remote) &&
         !(models[resolveModelCatalogKey(provider, models)] ?? []).includes(model)
       ) {
         showToast({
@@ -1199,6 +1241,20 @@ export default function AgentPanel() {
 
     return hasEditorAccess;
   }, [agentQuery.data?.id, hasEditorAccess]);
+
+  /** The secrets are a page of their own, for a stored agent and those who edit it. The form
+   *  stays as it is behind it, with its edits, so to the form the builder is still open. */
+  const mayOpenSecrets = hasEditorAccess && agentsConfig != null && isStoredAgent(current_agent_id);
+  const secretsOpen = chosenPanel === Panel.secrets && mayOpenSecrets && selectionReady;
+  const activePanel = chosenPanel === Panel.secrets ? Panel.builder : chosenPanel;
+  const closeSecrets = () => setActivePanel(Panel.builder);
+  const secretsPage = secretsOpen && current_agent_id && (
+    <SecretsPage
+      key={current_agent_id}
+      agentId={current_agent_id}
+      isOff={!allowsSecrets(agentsConfig)}
+    />
+  );
 
   const showChannels =
     (activePanel === Panel.builder || workspace) &&
@@ -1339,8 +1395,8 @@ export default function AgentPanel() {
   useSaveShortcut(formRef, workspace && canEditAgent, create.isLoading || update.isLoading);
 
   const openChat = useCallback(
-    (id: string) => revealChat(() => onSelectAgent(id)),
-    [onSelectAgent, revealChat],
+    (id: string) => revealChat(() => (openPageChat ? openPageChat(id) : onSelectAgent(id))),
+    [onSelectAgent, openPageChat, revealChat],
   );
   /** Saves, then runs `action` with the stored agent's id once the save has landed. A chat
    *  only ever runs what is stored, so this is how unsaved edits reach one. */
@@ -1421,7 +1477,7 @@ export default function AgentPanel() {
       })}
     </>
   );
-  const footer = canEditAgent && selectionReady && !agentQuery.isInitialLoading && (
+  const footer = canEditAgent && selectionReady && !agentQuery.isInitialLoading && !secretsOpen && (
     <AgentFooter
       formId={formId}
       save={saveState}
@@ -1430,7 +1486,7 @@ export default function AgentPanel() {
       createMutation={create}
       updateMutation={update}
       isAvatarUploading={isAvatarUploadInFlight || uploadAvatarMutation.isLoading}
-      remote={binding != null}
+      remote={isRemoteChoice(remote)}
       activePanel={activePanel}
       setActivePanel={setActivePanel}
       setCurrentAgentId={setCurrentAgentId}
@@ -1444,7 +1500,11 @@ export default function AgentPanel() {
        first line moves when one appears. */
     return (
       <FormProvider {...methods}>
-        <Back name={agentName ?? ''} onSaveAndLeave={saveThen} />
+        <Back
+          name={agentName ?? ''}
+          onSaveAndLeave={saveThen}
+          onBack={secretsOpen ? closeSecrets : undefined}
+        />
         <div
           data-workspace-wide=""
           data-page=""
@@ -1461,7 +1521,12 @@ export default function AgentPanel() {
               }}
             />
           )}
-          <div data-page-panes="">
+          {secretsPage && (
+            <div className="min-h-0 flex-1 overflow-y-auto px-(--page-gutter) py-4">
+              {secretsPage}
+            </div>
+          )}
+          <div data-page-panes="" className={secretsOpen ? 'hidden!' : undefined}>
             <form
               ref={formRef}
               id={formId}
@@ -1568,10 +1633,21 @@ export default function AgentPanel() {
   return (
     <FormProvider {...methods}>
       <Leaving onSaveAndLeave={saveThen} />
+      {secretsPage && (
+        <PanelTransition id={Panel.secrets}>
+          <div className="px-3 pt-2 pb-3">
+            <BackButton onClick={closeSecrets} />
+            {secretsPage}
+          </div>
+        </PanelTransition>
+      )}
       <form
         id={formId}
         onSubmit={handleSubmit(onSubmit)}
-        className="flex flex-1 scrollbar-gutter-stable flex-col ps-3 pe-1 pt-2 pb-3"
+        className={cn(
+          'flex flex-1 scrollbar-gutter-stable flex-col ps-3 pe-1 pt-2 pb-3',
+          secretsOpen && 'hidden',
+        )}
         aria-label="Agent configuration form"
         data-workspace-editor=""
       >

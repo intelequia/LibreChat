@@ -1,5 +1,11 @@
 // file deepcode ignore HardcodedNonCryptoSecret: No hardcoded secrets
-import { ErrorTypes, ViolationTypes, parseLangChainErrorCode } from 'librechat-data-provider';
+import {
+  ErrorTypes,
+  ViolationTypes,
+  ImageEditErrorCode,
+  APPROVAL_EXPIRED_ERROR,
+  parseLangChainErrorCode,
+} from 'librechat-data-provider';
 import type { CodeWorkspaceSelectionErrorReason } from 'librechat-data-provider';
 import type { ErrorPayload } from './payload';
 import { readObject, readString } from './payload';
@@ -39,6 +45,9 @@ function errorCopy(): Record<string, string> {
     [ErrorTypes.AGENT_NOT_FOUND]: 'com_error_agent_not_found',
     [ErrorTypes.ENDPOINT_ADDRESS_BLOCKED]: 'com_error_endpoint_address_blocked',
     [ErrorTypes.CODE_ENVIRONMENT_REFUSED]: 'com_error_code_environment_refused',
+    [ErrorTypes.CODE_FILES_REFUSED]: 'com_error_code_files_refused',
+    [ErrorTypes.CODE_FILES_RATE_LIMITED]: 'com_error_code_files_rate_limited',
+    [ErrorTypes.RUN_PROCESS_LOST]: 'com_error_run_process_lost',
     [ErrorTypes.MODERATION]: 'com_error_moderation',
     [ErrorTypes.INVALID_ACTION]: 'com_error_invalid_action_error',
     [ErrorTypes.MODELS_NOT_LOADED]: 'com_error_models_not_loaded',
@@ -89,6 +98,13 @@ function errorCopy(): Record<string, string> {
     [ViolationTypes.VERIFY_EMAIL_LIMIT]: 'com_error_verify_email_limit',
     [ViolationTypes.NON_BROWSER]: 'com_error_non_browser',
     [ViolationTypes.GENERAL]: 'com_error_request_blocked',
+    [ImageEditErrorCode.invalid]: 'com_error_image_edit_invalid',
+    [ImageEditErrorCode.sourceNotFound]: 'com_error_image_edit_source_not_found',
+    [ImageEditErrorCode.unsupportedImage]: 'com_error_image_edit_unsupported_image',
+    [ImageEditErrorCode.imageTooLarge]: 'com_error_image_edit_image_too_large',
+    [ImageEditErrorCode.checkFailed]: 'com_error_image_edit_check_failed',
+    [ImageEditErrorCode.notQueueable]: 'com_error_image_edit_not_queueable',
+    [ImageEditErrorCode.notSupported]: 'com_error_image_edit_not_supported',
   };
   return copyKeys;
 }
@@ -113,6 +129,8 @@ export const codeWorkspaceErrorKeys: Record<CodeWorkspaceSelectionErrorReason, s
 export type ErrorTextClass =
   /** A LangChain failure an older server persisted as prose; `key` localizes it. */
   | { kind: 'langchain'; key: string }
+  /** A sentence of this app's own that is stored as prose; `key` localizes it. */
+  | { kind: 'sentence'; key: string }
   /** Prose with no JSON payload in it. */
   | { kind: 'prose' }
   /**
@@ -126,6 +144,10 @@ export type ErrorTextClass =
  * provider's own error body, and unclassified prose.
  */
 export function classifyErrorText(text: string): ErrorTextClass {
+  if (text === APPROVAL_EXPIRED_ERROR) {
+    return { kind: 'sentence', key: 'com_error_approval_expired' };
+  }
+
   const langChainKey = getLangChainErrorKey(text);
   if (langChainKey != null) {
     return { kind: 'langchain', key: langChainKey };
@@ -137,6 +159,11 @@ export function classifyErrorText(text: string): ErrorTextClass {
   }
 
   const json = JSON.parse(jsonString) as ErrorPayload;
+  /** A start that failed on the server answers `{ error }` with the text a failed run would keep. */
+  const inner = readString(json, 'error');
+  if (inner?.startsWith('{') && isJson(inner)) {
+    return classifyErrorText(inner);
+  }
   /**
    * OpenAI-compatible bodies nest their `code` and `type` under `error`. When the top level names
    * neither, that envelope is the payload a renderer reads; a top-level `type`, even a generic one
@@ -154,5 +181,10 @@ export function classifyErrorText(text: string): ErrorTextClass {
     readString(json, 'error') === ErrorTypes.CONTENT_FILTER_BLOCK
       ? ErrorTypes.CONTENT_FILTER_BLOCK
       : undefined;
-  return { kind: 'payload', json, payload, code: topLevelKey ?? nestedKey ?? blocked };
+  /** A start refused over sign-ins keeps the `code` its API callers know; `type` says why. */
+  const refused =
+    readString(json, 'type') === ErrorTypes.MCP_SIGN_IN_REFUSED
+      ? ErrorTypes.MCP_SIGN_IN_REFUSED
+      : undefined;
+  return { kind: 'payload', json, payload, code: refused ?? topLevelKey ?? nestedKey ?? blocked };
 }

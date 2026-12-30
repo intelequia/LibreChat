@@ -8,6 +8,7 @@ import type { AgentRunEnvelope } from '../envelope';
 import { resolveAdmittedCodeEnvironmentDecision } from '~/code/decision';
 import { projectReaderFor, projectsAccessFor } from '~/projects/access';
 import { resolveApiConversationProject } from '~/projects/turn';
+import { withContextAnchorRead } from '../turnContext/prepare';
 import { createAgentExecutionContext } from '../runtime';
 import { isStableContextEnabled } from '../promptCache';
 import { assertAgentModelAllowed } from '../validation';
@@ -73,18 +74,23 @@ export async function admitRemoteAgentRun(
 ): Promise<RemoteAdmission> {
   const { appConfig, getEndpointModels } = services;
   const { principal, payload, receivedAt } = envelope;
+  /** A run that goes on after a decision keeps the time it was asked for, as in web chat. */
+  const turnStartedAt = startedAt == null ? receivedAt : new Date(startedAt).getTime();
   const { userId, tenantId } = principal;
   const agentPromise = getAgent({ id: payload.model });
   // A refused conversation returns before this promise is awaited; its rejection is still
   // reported by the await below.
   agentPromise.catch(() => {});
 
+  const stable = isStableContextEnabled(appConfig);
   let conversationStart = startedAt;
   if (continued) {
     const project = await helpers.resolveApiConversationProject(
       { userId, tenantId, ...continued },
       {
-        getConvo: db.getConvo,
+        getConvo: stable
+          ? (user, id) => db.getConvo(user, id, withContextAnchorRead(appConfig))
+          : db.getConvo,
         getChatProject: helpers.projectReaderFor({ ...principal, id: userId }, db),
         getProjectFiles: db.getProjectFiles,
         canUseProjects: helpers.projectsAccessFor(principal, db),
@@ -116,8 +122,8 @@ export async function admitRemoteAgentRun(
     getEndpointModels,
   });
   services.publish({
-    turnStartedAt: receivedAt,
-    ...(isStableContextEnabled(appConfig) && {
+    turnStartedAt,
+    ...(stable && {
       conversationCreatedAt: toValidISOString(conversationStart),
     }),
   });
@@ -134,7 +140,7 @@ export async function admitRemoteAgentRun(
     user: services.user,
     appConfig,
     requestBody: payload,
-    turnStartedAt: receivedAt,
+    turnStartedAt,
     conversationCreatedAt: services.conversationCreatedAt,
     resolvedConversation: services.resolvedConversation,
     hasResolvedConversation: services.hasResolvedConversation,

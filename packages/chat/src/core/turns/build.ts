@@ -7,6 +7,7 @@ import {
   isAgentsEndpoint,
   parseCompactConvo,
   replaceSpecialVars,
+  withoutFilePlaces,
 } from 'librechat-data-provider';
 import type {
   TUser,
@@ -169,6 +170,9 @@ export function buildTurn({
     overrideRecoverySteerId,
     overrideExpectedPredecessorCreatedAt,
     overrideQueuedMessageOrigin,
+    overrideImageEdit,
+    sendUnchecked,
+    editOf,
   } = options;
   const regenerateShaped = isRegenerate || compact;
   const isEditOrContinue = isEdited || isContinued;
@@ -267,6 +271,11 @@ export function buildTurn({
   }
   const responseSender = getSender({ model: conversation?.model, ...endpointOption });
 
+  /** A prompt sent again takes its area along, whichever control sent it. The server keeps to the
+   *  copy it saved; a prompt whose first send failed before that has no other. */
+  const imageEdit =
+    overrideImageEdit ?? (isRegenerate ? targetParentMessage?.imageEdit : undefined);
+
   const currentMsg: TMessage = {
     text,
     sender: 'User',
@@ -293,6 +302,7 @@ export function buildTurn({
      */
     quotes: quotes.length > 0 ? quotes : undefined,
     reasoningOverride,
+    ...(imageEdit != null && { imageEdit }),
   };
 
   /** The leaf's files already sit in history; a compaction re-attaches nothing. */
@@ -304,7 +314,8 @@ export function buildTurn({
 
   let fileEffects: TurnFileEffects | undefined;
   if (canClearFiles && reuseFiles === true) {
-    currentMsg.files = [...submissionFiles];
+    /** Only a message sent again as it is still has the content that the places point into. */
+    currentMsg.files = isRegenerate ? [...submissionFiles] : withoutFilePlaces(submissionFiles);
     /** Queued override files were consumed just like composer files, so mark their identities
      * as submitted before later draft cleanup can classify the restored paste as unsent. */
     const submittedFileIds: (string | undefined)[] = [];
@@ -462,6 +473,8 @@ export function buildTurn({
     recoverySteerId: overrideRecoverySteerId,
     expectedPredecessorCreatedAt: overrideExpectedPredecessorCreatedAt,
     queuedMessageOrigin: overrideQueuedMessageOrigin,
+    ...(sendUnchecked === true && { sendUnchecked }),
+    ...(editOf != null && { editOf }),
   };
 
   return {

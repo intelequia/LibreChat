@@ -1,13 +1,27 @@
 import { Constants } from 'librechat-data-provider';
-import type { IncompleteDetails, OutputItem, Response, Usage, UsageTotals } from './types';
+import type {
+  Usage,
+  Response,
+  OutputItem,
+  UsageTotals,
+  ResponseError,
+  IncompleteDetails,
+} from './types';
 import type { EarlyEnding } from '../remote/ending';
 import type { ResponseAggregator } from './service';
 import {
+  composeResponseCalls,
+  composeResponseUsage,
   composeResponseSummary,
   composeResponseReasoning,
   composeResponseSubagents,
 } from './projectionState';
-import { responseContextMeta, responsePrivateReasoning, responseToolRound } from './types';
+import {
+  responseCacheReset,
+  responseContextMeta,
+  responsePrivateReasoning,
+  responseToolRound,
+} from './types';
 import { combineResponseAccounting } from './accounting';
 import { joinAnswer } from '~/agents/remote/preview';
 
@@ -69,6 +83,15 @@ export function stoppedResponse(
     error: null,
     [responsePrivateReasoning]: undefined,
   };
+}
+
+/** A response as a failure ends it, with the output it left behind, like that of a Stop. */
+export function failedResponse(
+  response: Response,
+  output: OutputItem[],
+  error: ResponseError,
+): Response & { status: 'failed' } {
+  return { ...stoppedResponse(response, output), status: 'failed', error };
 }
 
 const INCOMPLETE_REASONS: Record<EarlyEnding, IncompleteDetails['reason']> = {
@@ -174,6 +197,15 @@ function callKey(item: OutputItem): string | undefined {
     : undefined;
 }
 
+/** What either part of a paused run went without, each agent's server once. */
+function composeResponseMCP(previous: Response, current: Response, result: Response): void {
+  if (!previous.mcp?.length) return;
+  const key = ({ agentId, server }: NonNullable<Response['mcp']>[number]) =>
+    JSON.stringify([agentId, server]);
+  const later = new Set(current.mcp?.map(key));
+  result.mcp = [...previous.mcp.filter((item) => !later.has(key(item))), ...(current.mcp ?? [])];
+}
+
 /** Compose a new provider segment once with its saved prefix; never send old usage back to billing. */
 export function combineResponseSegments(
   previous: Response,
@@ -236,8 +268,13 @@ export function combineResponseSegments(
   composeResponseReasoning(previous, current, result);
   composeResponseSummary(previous, current, result);
   composeResponseSubagents(previous, current, result);
+  composeResponseCalls(previous, current, result);
+  composeResponseUsage(previous, current, result);
+  composeResponseMCP(previous, current, result);
   /** The later part started from the state of the one before it. */
   const contextMeta = current[responseContextMeta] ?? previous[responseContextMeta];
   if (contextMeta) result[responseContextMeta] = contextMeta;
+  const cacheReset = previous[responseCacheReset];
+  if (cacheReset) result[responseCacheReset] = cacheReset;
   return result;
 }

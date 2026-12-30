@@ -7,7 +7,9 @@ import type { QueuedTurnReceipts } from './receipts';
 import type { QueuedMessage } from '../../core';
 import type { QueueRows } from './rows';
 import {
+  refuseQueued,
   getSteerErrorCode,
+  readPluginRefusalError,
   toQueuedTurnFileRefs,
   QUEUE_USAGE_MAX_FILES,
   isDefiniteQueuedTurnRejection,
@@ -31,6 +33,10 @@ export type EnqueueOptions = {
   createdAt?: number;
   clientRequestId?: string;
   expectedPredecessorCreatedAt?: number;
+  /** The run it is queued behind was already stopped when the reader sent it. */
+  afterStop?: boolean;
+  /** Its writer sends it although a plugin could not check it. */
+  sendUnchecked?: boolean;
   /** The queue lineage of a row being put back after its parked copy was
    *  cancelled. The run it waited on may have ended meanwhile, which
    *  clears the live pair, and the row must stay durable regardless. */
@@ -132,6 +138,8 @@ export default function useQueueEnqueue({
           expectedPredecessorCreatedAt:
             options?.expectedPredecessorCreatedAt ?? predecessorCreatedAt ?? undefined,
         }),
+        ...(options?.afterStop === true && { afterStop: true }),
+        ...(options?.sendUnchecked === true && { sendUnchecked: true }),
         ...(options?.files && options.files.length > 0 && { files: options.files }),
         ...(options?.quotes && options.quotes.length > 0 && { quotes: options.quotes }),
         ...(options?.manualSkills &&
@@ -178,6 +186,8 @@ export default function useQueueEnqueue({
             ...(item.expectedPredecessorCreatedAt != null && {
               expectedPredecessorCreatedAt: item.expectedPredecessorCreatedAt,
             }),
+            ...(item.afterStop === true && { afterStop: true }),
+            ...(item.sendUnchecked === true && { sendUnchecked: true }),
           },
           {
             onSuccess: (receipt) => {
@@ -187,7 +197,11 @@ export default function useQueueEnqueue({
               if (finishQueuedTurnEnqueue(clientRequestId)) {
                 return;
               }
+              const refusal = readPluginRefusalError(error);
               updateQueuedMessage(item.id, (current) => {
+                if (refusal != null) {
+                  return refuseQueued(current, refusal);
+                }
                 if (isDefiniteQueuedTurnsUnsupported(error)) {
                   const {
                     server: _server,

@@ -180,7 +180,7 @@ it('recognizes only a request-matched no-side-effect refusal receipt', async () 
   const { upload, params, onUploadStart } = setup(receipt);
   const error = await upload(params).catch((error: Error) => error);
   expect(error).toBeInstanceOf(RagEmbeddingError);
-  expect(error).toMatchObject({ code: 'RAG_EMBEDDING_REFUSED' });
+  expect(error).toMatchObject({ code: 'RAG_EMBEDDING_REFUSED', fileRefused: true });
   expect(isDefinitiveFileStorageFailure(error)).toBe(true);
   expect(onUploadStart.mock.calls).toEqual([[], ['rejected']]);
 });
@@ -257,6 +257,22 @@ it.each([400, 401, 403, 404, 413, 415, 422, 429])(
   },
 );
 
+it.each([
+  [400, true],
+  [413, true],
+  [415, true],
+  [422, true],
+  [401, false],
+  [403, false],
+  [404, false],
+  [429, false],
+  [500, false],
+])('tells a refused file from a refused request: HTTP %i', async (status, fileRefused) => {
+  const { upload, params, post } = setup(undefined);
+  post.mockRejectedValueOnce(Object.assign(new Error('refused'), { response: { status } }));
+  await expect(upload(params)).rejects.toMatchObject({ fileRefused });
+});
+
 it('does not trust a no-side-effect body outside a successful HTTP response', async () => {
   const { upload, params } = setup(receipt, 500);
   await expect(upload(params)).rejects.toMatchObject({ code: 'RAG_EMBEDDING_OUTCOME_UNKNOWN' });
@@ -287,4 +303,28 @@ it('sanitizes credential setup failures before dispatch', async () => {
   expect(error).not.toHaveProperty('cause');
   expect(post).not.toHaveBeenCalled();
   expect(onUploadStart).not.toHaveBeenCalled();
+});
+
+it.each([
+  Object.assign(new Error('refused'), { code: 'ECONNREFUSED', syscall: 'connect' }),
+  Object.assign(new Error('unknown host'), { code: 'ENOTFOUND', syscall: 'getaddrinfo' }),
+])('treats a request that never reached the RAG API as a refusal: $code', async (failure) => {
+  const { upload, params, post, onUploadStart } = setup(undefined);
+  post.mockRejectedValueOnce(failure);
+  const error = await upload(params).catch((error: Error) => error);
+  expect(error).toMatchObject({ code: 'RAG_EMBEDDING_REFUSED', fileRefused: false });
+  expect(onUploadStart.mock.calls).toEqual([[], ['rejected']]);
+});
+
+it.each([
+  [{ status: false, file_id: fileId, known_type: true, message: 'failed' }, true],
+  [{ status: false, file_id: 'other' }, false],
+  [{ status: false }, false],
+  [{ status: true, known_type: false, file_id: fileId }, false],
+])('records that the RAG API reported a failure for this file: %j', async (data, answered) => {
+  const { upload, params } = setup(data);
+  await expect(upload(params)).rejects.toMatchObject({
+    code: 'RAG_EMBEDDING_OUTCOME_UNKNOWN',
+    answered,
+  });
 });

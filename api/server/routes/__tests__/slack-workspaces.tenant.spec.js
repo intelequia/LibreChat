@@ -2,8 +2,16 @@ const express = require('express');
 const request = require('supertest');
 const { getTenantId } = require('@librechat/data-schemas');
 
+jest.mock('passport', () => ({
+  authenticate: (_strategy, _options, done) => () => done(null, { id: 'owner', role: 'USER' }),
+}));
+jest.mock('~/server/services/Config', () => ({ getAppConfig: async () => ({}) }));
+jest.mock(
+  '~/server/middleware/checkBan',
+  () => (req, res, next) => (req.headers['x-banned'] ? res.sendStatus(403) : next()),
+);
 jest.mock('~/server/middleware', () => ({
-  requireJwtAuth: (_req, _res, next) => next(),
+  requireJwtAuth: require('~/server/middleware/requireJwtAuth'),
   requireSameOrigin: (_req, _res, next) => next(),
 }));
 jest.mock('~/server/middleware/limiters', () => ({
@@ -44,3 +52,16 @@ test.each([true, false])(
     expect(getTenantId()).toBeUndefined();
   },
 );
+
+test.each([
+  ['get', '/api/channels/workspaces'],
+  ['post', '/api/channels/workspaces/apps/setup'],
+  ['get', '/api/channels/workspaces/w1'],
+  ['put', '/api/channels/workspaces/w1/routes'],
+  ['post', '/api/channels/workspaces/w1/test'],
+])('a banned person is refused at %s %s, as at the neighbouring routes', async (method, path) => {
+  const app = express();
+  app.use('/api/channels', require('../slack-workspaces'));
+  const res = await request(app)[method](path).set('x-banned', '1');
+  expect(res.status).toBe(403);
+});

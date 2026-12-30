@@ -19,6 +19,18 @@ export type FileStorageClaim = FileStorageScope & {
   token: string;
 };
 
+/** A search upload that holds a provisioning claim, kept so a stuck claim can be explained. */
+export type FileSearchUpload = {
+  token: string;
+  /** Vector namespace the upload writes to. */
+  namespace: string;
+  startedAt: Date;
+  /** The RAG API answered, so the upload is no longer running. */
+  answered?: boolean;
+};
+
+export type FileProvisionClaim = FileStorageClaim & { search?: { namespace: string } };
+
 export type FileProvisionCommit = {
   claim: FileStorageClaim;
   code?: { routeKey: string; ref: CodeEnvRef; legacyRef?: CodeEnvRef };
@@ -29,13 +41,18 @@ export type FileProvisionCommit = {
 };
 
 export type FileStorageDeleteClaim = FileStorageClaim & {
+  /** The caller can still hold a sandbox pointer the original delete has already cleared. */
+  unverifiedCodeRef?: true;
   updatedAt?: Date | string;
   /** The deadline the deleter saw. An expiry-driven delete only claims a file still dated so. */
   expiredAt?: Date | string | null;
+  /** Search uploads without an answer count as finished when they started before this. */
+  searchSettledBefore?: Date;
 };
 
 /** Content snapshot whose primary and secondary storage cleanup must agree. */
 export type FileStorageCleanupParams = {
+  deletionToken?: string;
   file_id: string;
   userId: string;
   tenantId?: string | null;
@@ -64,6 +81,7 @@ export type DeleteFilesOptions = {
 };
 
 export type ClearFileCodeEnvRefsParams = {
+  deletionToken?: string;
   file_id: string;
   userId: string;
   tenantId?: string;
@@ -233,7 +251,12 @@ export interface IMongoFile extends Omit<Document, 'model'> {
   storageRegion?: string;
   storageOperations?: {
     provisioning?: string[];
+    searchUploads?: FileSearchUpload[];
     deleting?: string;
+    heartbeat?: Date;
+    observedToken?: string;
+    firstSeen?: Date;
+    deletionReceipt?: string;
     deletionPending?: boolean;
     deletionComplete?: boolean;
   };

@@ -7,9 +7,10 @@ const { Strategy: SamlStrategy } = require('@node-saml/passport-saml');
 const {
   isEnabled,
   findSamlUser,
+  samlProfile,
   getBalanceConfig,
   provisionSamlUser,
-  isEmailDomainAllowed,
+  isSamlDomainAllowed,
   getAvatarFileStrategy,
   getAvatarSaveParams,
   resolveAppConfigForUser,
@@ -20,6 +21,7 @@ const {
   withSamlRequestCorrelation,
   TRANSIENT_SAML_NAME_ID_FORMAT,
   deleteReplacedAvatar,
+  saveIdentityProviderAvatar,
 } = require('@librechat/api');
 const getLogStores = require('~/cache/getLogStores');
 const { getStrategyFunctions } = require('~/server/services/Files/strategies');
@@ -107,22 +109,6 @@ function getSamlClaim(profile, envVar, defaultKey) {
   return profile[defaultKey];
 }
 
-function getEmail(profile) {
-  return getSamlClaim(profile, 'SAML_EMAIL_CLAIM', 'email');
-}
-
-function getUserName(profile) {
-  return getSamlClaim(profile, 'SAML_USERNAME_CLAIM', 'username');
-}
-
-function getGivenName(profile) {
-  return getSamlClaim(profile, 'SAML_GIVEN_NAME_CLAIM', 'given_name');
-}
-
-function getFamilyName(profile) {
-  return getSamlClaim(profile, 'SAML_FAMILY_NAME_CLAIM', 'family_name');
-}
-
 function getPicture(profile) {
   return getSamlClaim(profile, 'SAML_PICTURE_CLAIM', 'picture');
 }
@@ -141,55 +127,6 @@ const resizeIdentityProviderAvatar = async (url, userId) => {
 };
 
 /**
- * Determines the full name of a user based on SAML profile and environment configuration.
- *
- * @param {Object} profile - The user profile object from SAML Connect
- * @returns {string} The determined full name of the user
- */
-function getFullName(profile) {
-  if (process.env.SAML_NAME_CLAIM) {
-    logger.debug(`[samlStrategy] Using SAML_NAME_CLAIM: ${process.env.SAML_NAME_CLAIM}`);
-    return profile[process.env.SAML_NAME_CLAIM];
-  }
-
-  const givenName = getGivenName(profile);
-  const familyName = getFamilyName(profile);
-
-  if (givenName && familyName) {
-    return `${givenName} ${familyName}`;
-  }
-
-  if (givenName) {
-    return givenName;
-  }
-  if (familyName) {
-    return familyName;
-  }
-
-  return getUserName(profile) || getEmail(profile);
-}
-
-/**
- * Converts an input into a string suitable for a username.
- * If the input is a string, it will be returned as is.
- * If the input is an array, elements will be joined with underscores.
- * In case of undefined or other falsy values, a default value will be returned.
- *
- * @param {string | string[] | undefined} input - The input value to be converted into a username.
- * @param {string} [defaultValue=''] - The default value to return if the input is falsy.
- * @returns {string} The processed input as a string suitable for a username.
- */
-function convertToUsername(input, defaultValue = '') {
-  if (typeof input === 'string') {
-    return input;
-  } else if (Array.isArray(input)) {
-    return input.join('_');
-  }
-
-  return defaultValue;
-}
-
-/**
  * Creates a SAML authentication callback.
  * @param {boolean} [existingUsersOnly=false] - If true, only existing users will be authenticated.
  * @returns {Function} The SAML callback function for passport.
@@ -205,17 +142,23 @@ function createSamlCallback(existingUsersOnly = false) {
       const { nameID } = subject;
       logger.info('[samlStrategy] SAML authentication received');
 
-      const userEmail = getEmail(profile) || '';
+      const fields = samlProfile(profile, {
+        name: process.env.SAML_NAME_CLAIM,
+        given: process.env.SAML_GIVEN_NAME_CLAIM,
+        family: process.env.SAML_FAMILY_NAME_CLAIM,
+        username: process.env.SAML_USERNAME_CLAIM,
+        email: process.env.SAML_EMAIL_CLAIM,
+      });
 
       const baseConfig = await resolvePreAuthAppConfig(getAppConfig);
-      if (!isEmailDomainAllowed(userEmail, baseConfig?.registration?.allowedDomains)) {
+      if (!isSamlDomainAllowed(fields, null, baseConfig)) {
         logger.error(
           '[samlStrategy] Authentication blocked because the email domain is not allowed',
         );
         return done(null, false, { message: 'Email domain not allowed' });
       }
 
-      const found = await findSamlUser({ findUser, nameID, email: userEmail });
+      const found = await findSamlUser({ findUser, nameID, email: fields.email });
       if (found.error) {
         return done(null, false, { message: ErrorTypes.AUTH_FAILED });
       }
@@ -223,16 +166,10 @@ function createSamlCallback(existingUsersOnly = false) {
 
       let appConfig = user ? await resolveAppConfigForUser(getAppConfig, user) : baseConfig;
 
-      if (!isEmailDomainAllowed(userEmail, appConfig?.registration?.allowedDomains)) {
+      if (!isSamlDomainAllowed(fields, user, baseConfig, appConfig)) {
         logger.error("[samlStrategy] Authentication blocked by the account's email-domain policy");
         return done(null, false, { message: 'Email domain not allowed' });
       }
-
-      const fullName = getFullName(profile);
-
-      const username = convertToUsername(
-        getUserName(profile) || getGivenName(profile) || getEmail(profile),
-      );
 
       if (!user && existingUsersOnly) {
         logger.error('[samlStrategy] Admin auth blocked because the user does not exist');
@@ -242,9 +179,7 @@ function createSamlCallback(existingUsersOnly = false) {
       const provisioned = await provisionSamlUser({
         user,
         nameID,
-        email: userEmail,
-        username,
-        name: fullName,
+        ...fields,
         appConfig,
         getBalanceConfig,
         getAppConfig,
@@ -272,23 +207,26 @@ function createSamlCallback(existingUsersOnly = false) {
 
           const fileStrategy = getAvatarFileStrategy(appConfig, process.env.CDN_PROVIDER);
           const { saveBuffer } = getStrategyFunctions(fileStrategy);
-          const imagePath = await saveBuffer(
-            getAvatarSaveParams(fileStrategy, {
+          await saveIdentityProviderAvatar({
+            saveBuffer,
+            params: getAvatarSaveParams(fileStrategy, {
               fileName,
               userId,
               buffer: imageBuffer,
               tenantId: user.tenantId,
             }),
-          );
-          const previous = user.avatar;
-          user = await updateUser(user._id, { avatar: imagePath ?? '' });
-          await deleteReplacedAvatar({
-            previous,
-            next: imagePath,
-            user: { id: userId, tenantId: user.tenantId },
-            config: appConfig,
-            strategy: fileStrategy,
-            getDeleter: (source) => getStrategyFunctions(source).deleteFile,
+            save: async (imagePath) => {
+              const previous = user.avatar;
+              user = await updateUser(user._id, { avatar: imagePath });
+              await deleteReplacedAvatar({
+                previous,
+                next: imagePath,
+                user: { id: userId, tenantId: user.tenantId },
+                config: appConfig,
+                strategy: fileStrategy,
+                getDeleter: (source) => getStrategyFunctions(source).deleteFile,
+              });
+            },
           });
         }
       }

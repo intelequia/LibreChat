@@ -145,7 +145,7 @@ export interface AgentInstallDeps {
   findToken: (query: { userId: string; type: string; identifier: string }) => Promise<unknown>;
   deleteActions: (query: { agentId: string }) => Promise<unknown>;
   /** Encodes an action domain the way agent tool names and action references carry it. */
-  domainParser: (domain: string, inverse?: boolean) => Promise<string | undefined>;
+  domainParser: (domain: string) => Promise<string | undefined>;
   listingMCP: Pick<ListingMCP, 'serverFor' | 'needsAuth'>;
   findMCPServerByServerName: (
     serverName: string,
@@ -189,8 +189,7 @@ interface Resolved {
   /** The skills this install created, the only ones it switches on. */
   fresh: string[];
   needsAuth: boolean;
-  /** A dependency's version moved past the one the user reviewed. */
-  changed?: boolean;
+  failure?: Extract<InstallOutcome, { ok: false }>;
 }
 
 const notAction = (tool: string) => !isActionTool(tool);
@@ -392,9 +391,8 @@ export function createAgentInstaller(deps: AgentInstallDeps): MarketplaceInstall
       return { ok: false, code: ListingErrorCodes.CONTENT_BLOCKED };
     }
     const resolved = await resolve(context);
-    /** A dependency moved past what the user reviewed: they review again rather than get another version. */
-    if (resolved.changed) {
-      return { ok: false, code: ListingErrorCodes.VERSION_CHANGED };
+    if (resolved.failure) {
+      return resolved.failure;
     }
     /**
      * Only skills this update installed start on; a newly bound skill the user already had keeps
@@ -451,8 +449,12 @@ export function createAgentInstaller(deps: AgentInstallDeps): MarketplaceInstall
     }
     const results = settled.flatMap((item) => (item.status === 'fulfilled' ? [item.value] : []));
     for (const { entry, result } of results) {
+      if (result.state === 'forbidden') {
+        resolved.failure = { ok: false, code: ListingErrorCodes.KIND_FORBIDDEN, kind: result.kind };
+        return resolved;
+      }
       if (result.state === 'changed') {
-        resolved.changed = true;
+        resolved.failure = { ok: false, code: ListingErrorCodes.VERSION_CHANGED };
         continue;
       }
       busy ||= result.state === 'pending';
@@ -515,7 +517,7 @@ export function createAgentInstaller(deps: AgentInstallDeps): MarketplaceInstall
     action: AgentActionPayload,
   ): Promise<{ encoded: string; tools: string[] }> {
     const parsed = validateAndParseOpenAPISpec(action.raw_spec);
-    const encoded = await deps.domainParser(action.domain, true);
+    const encoded = await deps.domainParser(action.domain);
     if (!parsed.status || !parsed.spec || !encoded) {
       throw Object.assign(new Error('action spec unavailable'), {
         code: ListingErrorCodes.INVALID,
@@ -759,9 +761,8 @@ export function createAgentInstaller(deps: AgentInstallDeps): MarketplaceInstall
         return { ok: false, code: ListingErrorCodes.CONTENT_BLOCKED };
       }
       const resolved = await resolve(context);
-      /** A dependency moved past what the user reviewed: they review again rather than get another version. */
-      if (resolved.changed) {
-        return { ok: false, code: ListingErrorCodes.VERSION_CHANGED };
+      if (resolved.failure) {
+        return resolved.failure;
       }
       /** Decides whether the copy is created: a lagging secondary must not hide one already made. */
       const existing = await deps.getAgent({ _id: targetId }, { versions: 0 }, { primary: true });

@@ -6,12 +6,14 @@ const {
   getAgentActionWriteStatus,
   planActionSaveForRequest,
   deleteActionForRequest,
+  listEditableAttachedActions,
   legacyActionDomainEncode,
   checkActionOAuthForRequest,
   ACTION_CREDENTIAL_REFRESH_MESSAGE,
   parseActionSaveBody,
   persistAgentAction,
   blockFilteredActionProjection,
+  decryptActionMetadata,
 } = require('@librechat/api');
 const {
   Permissions,
@@ -20,11 +22,7 @@ const {
   PermissionTypes,
   removeNullishValues,
 } = require('librechat-data-provider');
-const {
-  decryptMetadata,
-  encryptMetadata,
-  domainParser,
-} = require('~/server/services/ActionService');
+const { encryptMetadata, domainParser } = require('~/server/services/ActionService');
 const { findAccessibleResources } = require('~/server/services/PermissionService');
 const { attachOwnerContacts } = require('~/server/services/Agents/ownerContact');
 const { instructionsPromptAccess } = require('~/server/services/Agents/instructionsPrompt');
@@ -55,14 +53,7 @@ router.get('/', async (req, res) => {
       requiredPermissions: PermissionBits.EDIT,
     });
 
-    const agentsResponse = await db.getListAgentsByAccess({
-      accessibleIds: editableAgentObjectIds,
-      limit: null,
-    });
-
-    const editableAgentIds = agentsResponse.data.map((agent) => agent.id);
-    const actions =
-      editableAgentIds.length > 0 ? await db.getActions({ agentId: editableAgentIds }) : [];
+    const actions = await listEditableAttachedActions(editableAgentObjectIds, db);
 
     for (const action of actions) {
       if (blockFilteredActionProjection(req.config?.filters, res, action)) {
@@ -114,7 +105,7 @@ router.post(
       const metadata = await encryptMetadata(removeNullishValues(_metadata, true));
       const appConfig = req.config;
 
-      const encodedDomain = await domainParser(metadata.domain, true);
+      const encodedDomain = await domainParser(metadata.domain);
 
       if (!encodedDomain) {
         return res.status(400).json({ message: 'No domain provided' });
@@ -128,7 +119,9 @@ router.post(
       // Permissions already validated by middleware - load agent directly
       initialPromises.push(db.getAgent({ id: agent_id }));
       if (requestedActionId) {
-        initialPromises.push(db.getActions({ actionId: requestedActionId }, true));
+        initialPromises.push(
+          db.getActions({ actionId: requestedActionId }, true, { primary: true }),
+        );
       }
 
       /** @type {[Agent, [Action|undefined]]} */
@@ -161,6 +154,7 @@ router.post(
         },
         appConfig,
         res,
+        { getActions: db.getActions },
       );
       if (!plannedUpdate) return;
       const action_id = plannedUpdate.actionId;
@@ -168,7 +162,7 @@ router.post(
       if (
         blockFilteredActionProjection(req.config?.filters, res, {
           functions: plannedUpdate.tools.map((name) => ({ function: { name } })),
-          metadata: await decryptMetadata(plannedUpdate.metadata),
+          metadata: await decryptActionMetadata(plannedUpdate.metadata),
         })
       ) {
         return;

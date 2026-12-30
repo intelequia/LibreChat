@@ -62,7 +62,7 @@ let app: express.Express;
 function build(
   rules?: number,
   tokens?: TokenUpkeep,
-  projects?: Pick<SubscriptionHandlersDeps, 'projects' | 'getAppConfig'>,
+  extra?: Pick<SubscriptionHandlersDeps, 'projects' | 'getAppConfig' | 'watches'>,
 ): express.Express {
   const handlers = createSubscriptionHandlers({
     subscriptions,
@@ -74,7 +74,7 @@ function build(
     usable,
     visible: async (ids) => new Set(ids),
     ...(tokens && { tokens }),
-    ...projects,
+    ...extra,
   });
   const server = express();
   server.use(express.json());
@@ -165,7 +165,7 @@ beforeEach(async () => {
   grantStates = jest.fn<
     ReturnType<SubscriptionHost['grantStates']>,
     Parameters<SubscriptionHost['grantStates']>
-  >(async () => ({}));
+  >(async () => ({ states: {} }));
   app = build();
 });
 
@@ -643,10 +643,13 @@ describe('the grant', () => {
   });
 
   it("reads every grant of the caller's subscriptions together, as the caller", async () => {
-    grantStates.mockResolvedValueOnce({ one: 'missing', two: 'active' });
+    grantStates.mockResolvedValueOnce({
+      states: { one: 'missing', two: 'active' },
+      ends: { two: 1 },
+    });
     const res = await request(app).get('/subscriptions/grants').set('x-tenant', 'tenant-a');
     expect(res.status).toBe(200);
-    expect(res.body).toEqual({ states: { one: 'missing', two: 'active' } });
+    expect(res.body).toEqual({ states: { one: 'missing', two: 'active' }, ends: { two: 1 } });
     expect(grantStates).toHaveBeenCalledWith({ ownerId: OWNER, tenantId: 'tenant-a' });
     await request(app).get('/subscriptions/grants').set('x-user', OTHER);
     expect(grantStates).toHaveBeenLastCalledWith({ ownerId: OTHER, tenantId: null });
@@ -672,6 +675,68 @@ describe('deleting a subscription', () => {
     expect((await request(app).delete(`/subscriptions/${made.id}`)).status).toBe(204);
     expect(await stored()).toBe(0);
     expect((await request(app).delete(`/subscriptions/${made.id}`)).status).toBe(404);
+  });
+});
+
+describe("the agent's own entry for followed items", () => {
+  it('cannot be turned into one that starts chats', async () => {
+    const entry = await subscriptions.create(OWNER, {
+      agentId: AGENT,
+      connection: (await bind()).toString(),
+      events: ['github.pull_request.closed'],
+      target: 'new',
+      prompt: 'Go on',
+      actors: 'write',
+      bots: false,
+      enabled: true,
+      watch: true,
+      group: { by: 'item', only: true },
+      madeBy: 'agent',
+    });
+    const patch = (change: Record<string, unknown>) =>
+      request(app).patch(`/subscriptions/${entry.id}`).set('x-user', OWNER).send(change);
+
+    for (const group of [{ by: 'item' }, { by: 'event', only: false }, null]) {
+      const refused = await patch({ group });
+      expect(refused.status).toBe(400);
+    }
+    const edited = await patch({ prompt: 'Fix it', group: { by: 'item', only: true } });
+    expect(edited.body).toMatchObject({ prompt: 'Fix it', group: { by: 'item', only: true } });
+  });
+});
+
+describe('deleting a subscription that chats follow items under', () => {
+  const made = async (madeBy?: 'agent') =>
+    subscriptions.create(OWNER, {
+      agentId: AGENT,
+      connection: (await bind()).toString(),
+      events: ['github.pull_request.closed'],
+      target: 'new',
+      prompt: 'Go on',
+      actors: 'any',
+      bots: false,
+      enabled: true,
+      watch: true,
+      ...(madeBy && { madeBy }),
+    });
+
+  it('ends what an agent followed, and leaves the watches of any other', async () => {
+    const end = jest.fn(async () => undefined);
+    const server = build(undefined, undefined, { watches: { end } });
+    const own = await made();
+    expect((await request(server).delete(`/subscriptions/${own.id}`)).status).toBe(204);
+    expect(end).not.toHaveBeenCalled();
+    const agents = await made('agent');
+    expect((await request(server).delete(`/subscriptions/${agents.id}`)).status).toBe(204);
+    expect(end).toHaveBeenCalledWith(agents.id, OWNER);
+  });
+
+  it('is still deleted when they cannot be cleared', async () => {
+    const end = jest.fn(async () => Promise.reject(new Error('down')));
+    const server = build(undefined, undefined, { watches: { end } });
+    const agents = await made('agent');
+    expect((await request(server).delete(`/subscriptions/${agents.id}`)).status).toBe(204);
+    expect(await stored()).toBe(0);
   });
 });
 
@@ -958,6 +1023,23 @@ describe('a subscription to a webhook source', () => {
     expect(res.body).not.toHaveProperty('window');
   });
 
+  it('cannot be limited to chats that follow, and one saved so can still be edited', async () => {
+    const { id } = await source();
+    const only = { group: { by: 'single', only: true } };
+    const refused = await post(id, only);
+    expect([refused.status, refused.body]).toEqual([400, { code: 'subscription_only' }]);
+    expect(await stored()).toBe(0);
+
+    const made = await post(id, { group: { by: 'single' } });
+    expect((await patch(made.body.id, only)).body).toEqual({ code: 'subscription_only' });
+
+    await mongoose.models.AgentEventSubscription.updateOne({ id: made.body.id }, { $set: only });
+    const kept = await patch(made.body.id, { group: { by: 'event', only: true } });
+    expect(kept.status).toBe(200);
+    const freed = await patch(made.body.id, { group: { by: 'event' } });
+    expect(freed.body.group).toEqual({ by: 'event' });
+  });
+
   it("holds a source's events to conditions on the sender's type, and on nothing from the body", async () => {
     const { id } = await source();
     const typed = { match: 'all', rules: [{ field: 'type', op: 'like', value: 'invoice.*' }] };
@@ -1124,6 +1206,77 @@ describe('a subscription on a GitHub token connection', () => {
     expect(res.body).toEqual({ code: 'subscription_invalid' });
   });
 
+  it.each([true, false])(
+    'replaces only a removed connection and preserves enabled=%s',
+    async (enabled) => {
+      const app = build(undefined, upkeep('ok'));
+      const original = await token();
+      const replacement = await token();
+      const made = await request(app)
+        .post('/subscriptions')
+        .send(body(original, { enabled, filters: { repositories: ['octo/widgets'] } }));
+      const path = '/subscriptions/' + made.body.id;
+      const patch = { replacement, expectedRevision: made.body.revision };
+      expect((await request(app).patch(path).send(patch)).status).toBe(400);
+      await connections.withdraw(original);
+      const list = await request(app).get('/subscriptions');
+      expect(list.body.subscriptions[0]).toMatchObject({ connectionRemoved: true });
+      const saved = await request(app).patch(path).send(patch);
+      expect(saved.body).toMatchObject({ connection: replacement, enabled });
+      expect((await request(app).patch(path).send(patch)).status).toBe(409);
+    },
+  );
+
+  it('can turn following from chat back on after the last watch expires', async () => {
+    const app = build(undefined, upkeep('repositories'));
+    const entry = await subscriptions.create(OWNER, {
+      agentId: AGENT,
+      connection: await token(),
+      events: ['github.pull_request.closed'],
+      target: 'new',
+      prompt: 'Go on',
+      actors: 'write',
+      bots: false,
+      enabled: true,
+      watch: true,
+      group: { by: 'item', only: true },
+      madeBy: 'agent',
+    });
+    const path = `/subscriptions/${entry.id}`;
+    await request(app).patch(path).send({ enabled: false }).expect(200);
+    const resumed = await request(app).patch(path).send({ enabled: true }).expect(200);
+    expect(resumed.body).toMatchObject({ enabled: true, group: { only: true } });
+  });
+
+  it('finishes moving a followed pull request after an interrupted replacement', async () => {
+    const app = build(undefined, upkeep('ok'));
+    const original = await token();
+    const replacement = await token();
+    const made = await request(app)
+      .post('/subscriptions')
+      .send(body(original, { filters: { repositories: ['octo/widgets'] } }));
+    const subscription = made.body.id;
+    await connections.withdraw(original);
+    // Restart after the subscription write but before its watches moved.
+    await mongoose.models.AgentEventWatch.collection.insertOne({
+      id: subscription,
+      subscription,
+      user: new mongoose.Types.ObjectId(OWNER),
+      connection: original,
+      label: 'octo/widgets#7',
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+    await mongoose.models.AgentEventSubscription.updateOne(
+      { id: subscription },
+      { $set: { connection: replacement, previousConnection: original }, $inc: { revision: 1 } },
+    );
+    const list = await request(app).get('/subscriptions');
+    expect(list.body.subscriptions[0].connection).toBe(replacement);
+    expect(await mongoose.models.AgentEventWatch.findOne({ subscription })).toMatchObject({
+      connection: replacement,
+    });
+  });
+
   it('is saved only where its token may make its webhooks, and makes them at once', async () => {
     const connection = await token();
     const ok = upkeep('ok');
@@ -1153,6 +1306,7 @@ describe('a subscription on a GitHub token connection', () => {
       ['repositories', 400, { code: 'subscription_repositories' }],
       // Where and what the token lacks go with the code, as names the client words itself.
       [forbidden, 403, { code: 'subscription_hooks', detail: forbidden.detail }],
+      ['private_access', 403, { code: 'subscription_token_access' }],
       ['unavailable', 503, { code: 'connection_unavailable' }],
       // The token connection is no longer held: not a refusal of the token.
       ['connection', 404, { code: 'connection_not_found' }],

@@ -96,14 +96,17 @@ function send(text: string) {
   fireEvent.click(screen.getByRole('button', { name: 'com_nav_send_message' }));
 }
 
-/** The markup without the ids React numbers by position in the tree, which say nothing. */
+/** The markup without what says nothing: the ids React numbers by position in the tree, those a new
+ *  message is given, and the times, since two drawings can fall in different seconds. */
 const markup = () => {
   const ids = new Map<string, string>();
-  return document.body.innerHTML.replace(/:r[0-9a-z]+:/g, (id) => {
-    const known = ids.get(id) ?? `id-${ids.size}`;
-    ids.set(id, known);
-    return known;
-  });
+  return document.body.innerHTML
+    .replace(/<time [^>]*>[^<]*/g, '<time>')
+    .replace(/:r[0-9a-z]+:|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/g, (id) => {
+      const known = ids.get(id) ?? `id-${ids.size}`;
+      ids.set(id, known);
+      return known;
+    });
 };
 
 const draws = async (view: (chat: ChatController) => ReactElement): Promise<string[]> => {
@@ -335,5 +338,36 @@ describe('a host', () => {
     expect(rows.map(({ textContent }) => textContent)).toEqual(['Regions', 'See all chats']);
     fireEvent.click(rows[1]);
     expect(all).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows the unfinished notice on a stopped blank reply in the panel', async () => {
+    routes['GET /api/messages/saved-chat'] = {
+      body: [
+        prompt,
+        {
+          ...reply,
+          text: '',
+          content: [],
+          unfinished: true,
+          error: false,
+        },
+      ],
+    };
+    const chat = createChatController({ defaultTarget: spec });
+    render(
+      <ChatPanelRoot {...connection} chat={chat}>
+        <ChatPanelMain>
+          <ChatPanelThread>
+            <ChatPanelMessages />
+          </ChatPanelThread>
+        </ChatPanelMain>
+      </ChatPanelRoot>,
+    );
+    await ready(chat);
+    act(() => void chat.open('saved-chat'));
+
+    const alerts = await screen.findAllByRole('alert');
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toHaveTextContent('com_ui_response_incomplete');
   });
 });

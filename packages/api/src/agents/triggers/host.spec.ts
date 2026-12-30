@@ -1,5 +1,10 @@
 import { getRequestId, getTenantId, getUserId } from '@librechat/data-schemas';
-import { Constants, EModelEndpoint, ReasoningEffort } from 'librechat-data-provider';
+import {
+  Constants,
+  EModelEndpoint,
+  ReasoningEffort,
+  MANUAL_SUBSCRIPTION_EVENT,
+} from 'librechat-data-provider';
 import type { AgentTriggerExecutionHostDeps, AgentTriggerFetch } from './host';
 import type { AgentTriggerEnvelope } from './envelope';
 import {
@@ -446,6 +451,45 @@ describe('createAgentTriggerExecutionHost fire adapter', () => {
         retryAfter: '2',
       });
     });
+  });
+
+  it.each([
+    ['says so', 503, { 'x-lc-run-not-taken': '1' }, true],
+    ['does not say so', 503, {}, false],
+    ['answers with another status', 502, { 'x-lc-run-not-taken': '1' }, false],
+  ])(
+    'knows that no run process took a run when the route %s',
+    async (_name, status, headers, is) => {
+      const host = createAgentTriggerExecutionHost(
+        deps(fetchMock(async () => response({ code: 'SERVER_NOT_READY' }, { status, headers }))),
+      );
+      await expect(host.dispatch(createFireEnvelope())).rejects.toMatchObject({ notTaken: is });
+    },
+  );
+
+  it('does not know that no run process took a run whose request it cut off itself', async () => {
+    const controller = new AbortController();
+    const fetcher = fetchMock(
+      (_url, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+          controller.abort();
+        }),
+    );
+    const host = createAgentTriggerExecutionHost(deps(fetcher));
+    await expect(
+      host.dispatch(createFireEnvelope(), { signal: controller.signal }),
+    ).rejects.toMatchObject({ notTaken: false, certainty: 'ambiguous' });
+  });
+
+  it('records a refused start in words when its body carries the typed chat text', async () => {
+    const error = JSON.stringify({ type: 'host_error', message: 'Failed to start generation' });
+    const fetcher = fetchMock(async () => response({ error }, { status: 500 }));
+    const host = createAgentTriggerExecutionHost(deps(fetcher));
+
+    await expect(host.dispatch(createFireEnvelope())).rejects.toThrow(
+      'Agent trigger fire was rejected (500): Failed to start generation',
+    );
   });
 
   it('does not mark an authorization rejection retryable', async () => {
@@ -951,6 +995,7 @@ describe('createAgentTriggerExecutionHost continue adapter', () => {
             input: 'durable result',
             parentMessageId: 'response-1',
             codeApprovalMode: mode,
+            codeApprovalModeSentAt: 5,
           }),
         }),
       );
@@ -960,6 +1005,7 @@ describe('createAgentTriggerExecutionHost continue adapter', () => {
       const body = JSON.parse(String(fetcher.mock.calls[0][1]?.body));
       expect(body.codeApprovalMode).toBe(mode);
       if (mode === undefined) expect(body).not.toHaveProperty('codeApprovalMode');
+      expect(body.codeApprovalModeSentAt).toBe(5);
     },
   );
 
@@ -1232,6 +1278,51 @@ describe('createAgentTriggerExecutionHost continue adapter', () => {
     },
   );
 
+  describe('a prepared message while no run process takes it', () => {
+    const waiting = async (headers: Record<string, string>, inDoubt?: true, fails = false) => {
+      const releaseWhileWaiting = jest.fn(async () => {
+        if (fails) throw new Error('store is away');
+      });
+      const releaseOnDefiniteFailure = jest.fn(async () => undefined);
+      const host = createAgentTriggerExecutionHost(
+        deps(
+          fetchMock(async () => response({ code: 'SERVER_NOT_READY' }, { status: 503, headers })),
+          {
+            prepareContinue: async () => ({
+              status: 'ready',
+              input: 'queued message',
+              parentMessageId: 'response-1',
+              releaseOnDefiniteFailure,
+              releaseWhileWaiting,
+            }),
+          },
+        ),
+      );
+      const error = await host
+        .dispatch(createContinueEnvelope(), inDoubt && { inDoubt })
+        .catch((failure: unknown) => failure);
+      expect(releaseOnDefiniteFailure).not.toHaveBeenCalled();
+      return { error, released: releaseWhileWaiting.mock.calls.length };
+    };
+    const says = { 'x-lc-run-not-taken': '1' };
+
+    it('is given back, so that its sender can cancel it', async () => {
+      const { error, released } = await waiting(says);
+      expect(error).toMatchObject({ notTaken: true });
+      expect(released).toBe(1);
+    });
+
+    it('stays claimed when this or an earlier try may have started it', async () => {
+      expect((await waiting({})).released).toBe(0);
+      expect((await waiting(says, true)).released).toBe(0);
+    });
+
+    it('waits also when it cannot be given back', async () => {
+      const { error } = await waiting(says, undefined, true);
+      expect(error).toMatchObject({ notTaken: true });
+    });
+  });
+
   it('releases a prepared durable result after a definite admission rejection', async () => {
     const releaseOnDefiniteFailure = jest.fn(async () => undefined);
     const host = createAgentTriggerExecutionHost(
@@ -1449,6 +1540,27 @@ describe('createAgentTriggerExecutionHost steer adapter', () => {
       generationProtocolVersion: 2,
     });
     expect(mintToken).toHaveBeenCalledWith(envelope.principal, envelope);
+  });
+
+  it.each([
+    ['github.pull_request.opened', 'NO_FREE_PLACE'],
+    [MANUAL_SUBSCRIPTION_EVENT, 'FIRE_REJECTED'],
+  ])('tells a refusal for lack of a place apart for %s', async (type, code) => {
+    const host = createAgentTriggerExecutionHost(
+      deps(fetchMock(async () => response({ type: 'concurrent', limit: 2 }, { status: 429 }))),
+    );
+    const envelope = createAgentTriggerEnvelope({
+      mode: 'fire',
+      requestId: 'request-9',
+      deliveryId: 'delivery-9',
+      receivedAt: 30,
+      principal: { id: 'user-1' },
+      target: { agentId: 'agent-1' },
+      event: { id: 'event-9', type, occurredAt: 21, source: { id: 'sub_1', type: 'subscription' } },
+      input: 'Look at it.',
+    });
+
+    await expect(host.dispatch(envelope)).rejects.toMatchObject({ code, status: 429 });
   });
 
   it('surfaces temporary steer backpressure as a retryable definite rejection', async () => {

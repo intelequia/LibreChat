@@ -1,4 +1,13 @@
-import { Constants, splitToolCallName } from 'librechat-data-provider';
+import {
+  Constants,
+  LIST_SCHEDULES,
+  CREATE_SCHEDULE,
+  CANCEL_SCHEDULE,
+  SUBSCRIBE,
+  UNSUBSCRIBE,
+  FIND_SUBSCRIPTIONS,
+  splitToolCallName,
+} from 'librechat-data-provider';
 
 /**
  * Shared tool-name parsing + friendly-label mapping used by the main
@@ -30,6 +39,12 @@ export type ToolFriendlyNameKey =
   | 'com_ui_tool_name_list_artifacts'
   | 'com_ui_tool_name_inspect_artifact'
   | 'com_ui_tool_name_artifact_guide'
+  | 'com_ui_tool_name_create_schedule'
+  | 'com_ui_tool_name_list_schedules'
+  | 'com_ui_tool_name_cancel_schedule'
+  | 'com_ui_tool_name_find_subscriptions'
+  | 'com_ui_tool_name_subscribe'
+  | 'com_ui_tool_name_unsubscribe'
   | 'com_ui_tool_name_read_file';
 
 let toolFriendlyNameKeys: Readonly<Record<string, ToolFriendlyNameKey>> | undefined;
@@ -64,6 +79,12 @@ export function getToolFriendlyNameKeys(): Readonly<Record<string, ToolFriendlyN
     list_artifacts: 'com_ui_tool_name_list_artifacts',
     inspect_artifact: 'com_ui_tool_name_inspect_artifact',
     artifact_guide: 'com_ui_tool_name_artifact_guide',
+    [CREATE_SCHEDULE]: 'com_ui_tool_name_create_schedule',
+    [LIST_SCHEDULES]: 'com_ui_tool_name_list_schedules',
+    [CANCEL_SCHEDULE]: 'com_ui_tool_name_cancel_schedule',
+    [FIND_SUBSCRIPTIONS]: 'com_ui_tool_name_find_subscriptions',
+    [SUBSCRIBE]: 'com_ui_tool_name_subscribe',
+    [UNSUBSCRIBE]: 'com_ui_tool_name_unsubscribe',
   };
   return toolFriendlyNameKeys;
 }
@@ -98,7 +119,11 @@ export function parseToolName(
     const [toolName, mcpServer = ''] = splitToolCallName(rawName, knownServerNames);
     return { raw: rawName, mcpServer, toolName };
   }
-  const friendlyKey = getToolFriendlyNameKeys()[rawName];
+  const keys = getToolFriendlyNameKeys();
+  /** A model can make up any name, and one like `toString` is on every object. */
+  const friendlyKey = Object.prototype.hasOwnProperty.call(keys, rawName)
+    ? keys[rawName]
+    : undefined;
   return {
     raw: rawName,
     mcpServer: '',

@@ -21,6 +21,27 @@ docker-compose.override.yml
 librechat.yml
 intelequia-config/nginx/certbot
 intelequia-config/azure-artifacts.npmrc
+# Non-runtime CI, test, and tooling trees.
+# Keep otel/ (otel/langfuse-fanout/Dockerfile) and scripts/typecheck.mts (packages/channel-gateway/Dockerfile).
+.github
+e2e
+helm
+formal
+examples
+redis-config
+search
+utils
+scripts/*
+!scripts/typecheck.mts
+bun.lock
+eslint.config.mjs
+eslint-suppressions.json
+docker-compose*.yml
+deploy-compose*.yml
+**/*.spec.*
+**/*.test.*
+**/__tests__
+**/__mocks__
 
 # Ignore all hidden files
 .*

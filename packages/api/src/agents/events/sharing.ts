@@ -8,6 +8,7 @@ import {
 } from 'librechat-data-provider';
 import type { Connection, ConnectionAccess } from 'librechat-data-provider';
 import type { SystemCapability } from '@librechat/data-schemas';
+import { getRunSecrets } from '../host/context';
 
 /** Who asks to use a connection: a subscription's owner, or the caller of a route. */
 export interface SharingUser {
@@ -91,7 +92,7 @@ export interface ConnectionSharing {
    * everyone in its tenant use it: what every connection allowed before connections were
    * shared. A connection already owned is left as its owner shared it.
    */
-  adopt: (connection: Pick<Connection, 'resourceId' | 'createdBy'>) => Promise<void>;
+  adopt: (connection: Pick<Connection, 'resourceId'>) => Promise<void>;
   /**
    * Adopts a connection just bound or added, without failing what made it: one left unadopted
    * by a failure is adopted at the next start, or when its use is first refused.
@@ -102,7 +103,11 @@ export interface ConnectionSharing {
   /** Adopts every connection, in every tenant, that nobody owns yet. Returns how many. */
   migrate: () => Promise<number>;
   /** Whether the user may use the connection: subscribe or watch through it, or run from it. */
-  usable: (connection: Pick<Connection, 'resourceId'>, user: SharingUser) => Promise<boolean>;
+  usable: (
+    connection: Pick<Connection, 'resourceId'>,
+    user: SharingUser,
+    mode?: 'preview' | 'follow',
+  ) => Promise<boolean>;
   /** Which connection ACL resources the caller can read now, without the execution cache. */
   visible: (resourceIds: string[], user: SharingUser) => Promise<ReadonlySet<string>>;
   /**
@@ -133,6 +138,8 @@ export function createConnectionSharing(deps: ConnectionSharingDeps): Connection
   const held = new Map<string, number>();
 
   async function grants(item: Unowned): Promise<void> {
+    const own = getRunSecrets()?.own;
+    if (own) return own({ type: ResourceType.EVENT_CONNECTION, id: item.resourceId });
     // One replica adopts a connection: whoever claims it. Another that read it as unadopted
     // a moment earlier writes nothing, so it cannot undo a share narrowed since.
     if (!(await deps.claim(item.resourceId))) return;
@@ -198,10 +205,10 @@ export function createConnectionSharing(deps: ConnectionSharingDeps): Connection
     await Promise.all(writes);
   }
 
-  async function adopt(connection: Pick<Connection, 'resourceId' | 'createdBy'>): Promise<void> {
+  async function adopt(connection: Pick<Connection, 'resourceId'>): Promise<void> {
     if (!connection.resourceId) return;
     const [item] = await deps.unowned([connection.resourceId]);
-    if (item) await grants(item);
+    if (item) await tenantStorage.run({ tenantId: item.tenantId }, async () => grants(item));
   }
 
   async function welcome(connection: Pick<Connection, 'resourceId' | 'createdBy'>): Promise<void> {
@@ -251,13 +258,17 @@ export function createConnectionSharing(deps: ConnectionSharingDeps): Connection
   async function usable(
     connection: Pick<Connection, 'resourceId'>,
     user: SharingUser,
+    mode?: 'preview' | 'follow',
   ): Promise<boolean> {
     const resourceId = connection.resourceId;
     if (!resourceId || !user.id) return false;
     const key = `${user.tenantId ?? ''}\n${user.id}\n${resourceId}`;
-    const until = held.get(key);
-    if (until != null && until > now()) return true;
-    held.delete(key);
+    // A follow checks the share on both sides of the approval, even inside the delivery TTL.
+    if (!mode) {
+      const until = held.get(key);
+      if (until != null && until > now()) return true;
+      held.delete(key);
+    }
     const capability = ResourceCapabilityMap[ResourceType.EVENT_CONNECTION];
     const bypass = await deps.hasCapability(user, capability).catch((error: unknown) => {
       logger.warn('[events] connection capability check failed, denying bypass', {
@@ -274,6 +285,17 @@ export function createConnectionSharing(deps: ConnectionSharingDeps): Connection
         requiredPermission: PermissionBits.VIEW,
       });
     let allowed = bypass || (await check());
+    if (mode === 'preview') {
+      if (allowed) return true;
+      // Mirror the initial grants of an older connection without claiming or adopting it.
+      const [item] = await deps.unowned([resourceId]);
+      return (
+        item != null &&
+        item.tenantId === user.tenantId &&
+        (item.kind !== 'github_token' ||
+          (Types.ObjectId.isValid(item.createdBy) && item.createdBy === user.id))
+      );
+    }
     if (!allowed) {
       // A connection a replica on an earlier release bound has no owner yet: it is adopted
       // here, as the startup migration would, and asked about again.

@@ -78,7 +78,7 @@ it('keeps failed provider deletes retryable and returns success only after confi
     failedFileIds: ['report'],
   });
   await request(app).delete('/trash/report').expect(503);
-  expect(deps.retryTrashedFile).toHaveBeenCalledWith(file);
+  expect(deps.retryTrashedFile).toHaveBeenCalledWith(file, false);
   deps.processDeleteRequest.mockResolvedValueOnce({
     deletedFileIds: ['report'],
     failedFileIds: [],
@@ -432,4 +432,20 @@ describe('trash purge and composite file sweep shutdown lifecycle', () => {
     await handle.stop();
     expect(claimTrashedFile).not.toHaveBeenCalled();
   });
+});
+
+it('says which files an upload still holds, but only when moving to Trash', async () => {
+  const { app, deps } = setup({ id: 'owner', tenantId: 'tenant' });
+  const getClaimedFiles = jest.fn(async () => [
+    { file_id: 'held', storageOperations: { provisioning: ['old'] } },
+  ]);
+  Object.assign(deps, { getClaimedFiles });
+  deps.trashFile.mockResolvedValue(false);
+  await request(app)
+    .post('/trash')
+    .send({ fileIds: ['held', 'gone'] })
+    .expect(200, { changed: [], failed: ['held', 'gone'], lockedFiles: [{ file_id: 'held' }] });
+  expect(getClaimedFiles.mock.calls).toEqual([
+    [{ userId: 'owner', tenantId: 'tenant', fileIds: ['held', 'gone'] }],
+  ]);
 });

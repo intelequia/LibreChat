@@ -2,12 +2,13 @@ import { z } from 'zod';
 import { logger } from '@librechat/data-schemas';
 import { createHash, randomUUID } from 'node:crypto';
 import { inspectProviderSourceMessageIds } from '@librechat/agents';
-import { responseReasoningLimitsSchema } from 'librechat-data-provider';
 import { AIMessage, isAIMessage } from '@librechat/agents/langchain/messages';
+import { EModelEndpoint, responseReasoningLimitsSchema } from 'librechat-data-provider';
 import type { BaseMessage } from '@librechat/agents/langchain/messages';
 import type { ResponseReasoningLimits } from 'librechat-data-provider';
 import type { EventHandler, ModelEndData } from '@librechat/agents';
 import type { InputItem, ReasoningItem, Response, ResponseReasoningReceipt } from './types';
+import type { TextKey } from '~/protection/private/crypto';
 import type { StreamHandlerConfig } from './handlers';
 import {
   nativeToolPosition,
@@ -16,9 +17,10 @@ import {
   restoreSignedToolTurns,
 } from './replayTurn';
 import { formattedResponseItems, indexSubmittedItems, isResponseItemId } from './replayItem';
+import { createPrivateTextCipher, isTextKey } from '~/protection/private/crypto';
 import { getOpenAITransportTarget } from '~/endpoints/openai/transportIdentity';
 import { getAnthropicBearerClientTarget } from '~/endpoints/anthropic/bearer';
-import { createPrivateTextCipher } from '~/protection/private/crypto';
+import { getWrappedFetch } from '~/endpoints/environment';
 import { responsePrivateReasoning } from './types';
 import { writeEvent } from './handlers';
 
@@ -46,6 +48,8 @@ const nativeState = z.discriminatedUnion('kind', [
     id: nonempty,
     encrypted_content: string.optional(),
     responseId: nonempty.optional(),
+    /** Older records cannot tell whether the provider kept a system message. */
+    instructions: z.boolean().optional(),
     stored: z.boolean(),
   }),
   z.object({
@@ -192,7 +196,10 @@ function providerTarget(agent: AgentView, provider: string, model: string): stri
       const descriptor = Object.getOwnPropertyDescriptor(object(source), name);
       if (!descriptor) continue;
       if (!('value' in descriptor)) return;
-      const transportValue = getOpenAITransportTarget(object(source), name, descriptor.value);
+      const current = name === 'fetch' ? getWrappedFetch(descriptor.value) : descriptor.value;
+      /** `null` only keeps a library from reading its variable: the target is the same as unset. */
+      if (current == null) continue;
+      const transportValue = getOpenAITransportTarget(object(source), name, current);
       const value =
         name === 'createClient' ? getAnthropicBearerClientTarget(transportValue) : transportValue;
       if (!stableTransportValue(value)) return;
@@ -245,7 +252,11 @@ function visibleAnchor(message: MessageView, providerOutput = false): string | u
   }
   if (text) return digest(text);
 }
-function nativeReasoning(output: MessageView, provider: string): NativeState[] | undefined {
+function nativeReasoning(
+  output: MessageView,
+  provider: string,
+  instructions = false,
+): NativeState[] | undefined {
   const metadata = object(output.response_metadata);
   if (typeof metadata.__openai_responses_origin__ === 'string' && Array.isArray(metadata.output)) {
     const states: NativeState[] = [];
@@ -258,7 +269,8 @@ function nativeReasoning(output: MessageView, provider: string): NativeState[] |
         kind: 'openai',
         id: item.id,
         encrypted_content: item.encrypted_content ?? undefined,
-        responseId: metadata.id,
+        responseId: instructions ? undefined : metadata.id,
+        instructions,
         stored: metadata.store === true,
       });
       if (!state.success) return;
@@ -372,8 +384,11 @@ export function createResponseReasoning(
   owner: Owner,
   agent: AgentView,
   sharedHistoryAgents: readonly AgentView[],
-  key: string | undefined,
+  key: TextKey | undefined,
   policy: {
+    /** A later turn may remove the instructions stored behind this response ID. */
+    instructions?: boolean;
+    legacyCheckpoint?: boolean;
     includeEncrypted: boolean;
     store: boolean;
     protectedInput?: boolean;
@@ -433,10 +448,7 @@ export function createResponseReasoning(
     target ?? '',
     id,
   ];
-  const cipher =
-    allowed && target && key && /^[a-f\d]{64}$/i.test(key)
-      ? createPrivateTextCipher(key)
-      : undefined;
+  const cipher = allowed && target && isTextKey(key) ? createPrivateTextCipher(key) : undefined;
   // A stored override can name one limit and leave out the others.
   const limits = responseReasoningLimitsSchema.safeParse(policy.limits ?? {});
   const { retentionDays, maxReplayItems, maxReplayBytes } = limits.success ? limits.data : defaults;
@@ -473,7 +485,7 @@ export function createResponseReasoning(
       const output = raw as MessageView;
       const anchor = visibleAnchor(output, true);
       if (!anchor) return;
-      const states = nativeReasoning(output, provider);
+      const states = nativeReasoning(output, provider, policy.instructions);
       // Provider metadata is optional. A partial set cannot reproduce the original generation.
       if (!states) {
         captured = undefined;
@@ -508,7 +520,17 @@ export function createResponseReasoning(
     },
     prepareProviderPrompt(messages, history, input, previousResponseId, allowPrevious) {
       const modelKwargs = object(params.modelKwargs);
-      if (policy.includeEncrypted && !policy.protectedInput && params.useResponsesApi === true) {
+      // Azure guarantees encrypted reasoning by default only for stateless responses.
+      const azureReplay =
+        cipher &&
+        policy.store &&
+        policy.instructions &&
+        agent.endpoint === EModelEndpoint.azureOpenAI;
+      if (
+        (policy.includeEncrypted || azureReplay) &&
+        !policy.protectedInput &&
+        params.useResponsesApi === true
+      ) {
         const include = modelKwargs.include ?? params.include;
         params.modelKwargs = {
           ...modelKwargs,
@@ -716,6 +738,7 @@ export function createResponseReasoning(
             source &&
             source === previousResponseId &&
             state.stored &&
+            (state.instructions === false || policy.legacyCheckpoint) &&
             state.responseId?.startsWith('resp_') &&
             params.zdrEnabled !== true &&
             object(params.modelKwargs).store !== false
@@ -725,6 +748,14 @@ export function createResponseReasoning(
               anchor: message,
             };
           }
+          // An ID alone depends on the provider still holding the item. On full replay
+          // only send self-contained stored reasoning alongside the rebuilt answer.
+          if (
+            source &&
+            !state.encrypted_content &&
+            (policy.instructions || state.instructions !== false)
+          )
+            continue;
           // The pinned stateless serializer accepts a single reasoning item per AIMessage.
           // Split additional native items without duplicating assistant text or tool calls.
           if (message.additional_kwargs.reasoning) {

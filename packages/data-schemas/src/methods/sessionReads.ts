@@ -17,6 +17,7 @@ import type { createUserGroupMethods } from './userGroup';
 import type { ITransaction } from '~/schema/transaction';
 import type { createAclEntryMethods } from './aclEntry';
 import { getTenantId, getUserId, SYSTEM_TENANT_ID } from '~/config/tenantContext';
+import { buildRetentionVisibilityFilter } from '~/utils/retention';
 
 export interface SessionReaderScope {
   userId: string;
@@ -28,7 +29,6 @@ export interface SessionReaderScope {
 
 export interface SessionReadPosition {
   id: string;
-  createdAt?: string;
 }
 
 type Page<T> = { rows: T[]; next: SessionReadPosition | null };
@@ -39,6 +39,16 @@ type Session = {
   createdAt?: Date;
   updatedAt?: Date;
 };
+/** The owner's own chat, visible in every other way, whose agent they may not use. */
+type LockedSession = Pick<Session, 'conversationId' | 'createdAt' | 'updatedAt'> & { locked: true };
+/** One chat as it was just checked. Only the reader that made it accepts it for a read. */
+export interface SessionAccess {
+  session: Session;
+  /** The whole title, for a question to the owner. `session.title` may be cut. */
+  title: string;
+  /** The owner may not use this chat's agent, so a read of it needs their approval first. */
+  locked: boolean;
+}
 type Agent = { id: string; name: string };
 type Event = {
   messageId: string;
@@ -57,26 +67,34 @@ interface UsageRow {
 
 export interface SessionReadMethods {
   canReadAgentSessions(scope: SessionReaderScope): Promise<boolean>;
+  /** `includeLocked` also names the locked chats, without their title or agent. */
   listReadableSessions(
     scope: SessionReaderScope,
     limit: number,
     after?: SessionReadPosition,
-  ): Promise<Page<Session>>;
+    includeLocked?: boolean,
+  ): Promise<Page<Session | LockedSession>>;
+  /** Finds a chat even when it is locked. The caller must not read a locked one unapproved. */
+  checkSession(scope: SessionReaderScope, conversationId: string): Promise<SessionAccess | null>;
   getReadableSession(scope: SessionReaderScope, conversationId: string): Promise<Session | null>;
   listReadableAgents(
     scope: SessionReaderScope,
     limit: number,
     after?: SessionReadPosition,
   ): Promise<Page<Agent>>;
+  /** Answers `stale` when the row that `after` names is no longer in the chat. */
   listReadableSessionEvents(
     scope: SessionReaderScope,
     conversationId: string,
     limit: number,
     after?: SessionReadPosition,
-  ): Promise<Page<Event> | null>;
+    /** A check this read continues instead of making its own. */
+    access?: SessionAccess,
+  ): Promise<Page<Event> | 'stale' | null>;
   readSessionUsage(
     scope: SessionReaderScope,
     conversationId: string,
+    access?: SessionAccess,
   ): Promise<{ rows: UsageRow[]; capped: boolean } | null>;
 }
 
@@ -132,8 +150,8 @@ function size(limit: number) {
 }
 
 /** Advance over the bounded candidate page, even if no row in it is visible. */
-function page<T extends Row>(rows: T[], limit: number, position: (row: T) => SessionReadPosition) {
-  const next = rows.length > limit ? position(rows[limit - 1]) : null;
+function page<T extends Row>(rows: T[], limit: number): SessionReadPosition | null {
+  const next = rows.length > limit ? { id: String(rows[limit - 1]._id) } : null;
   if (next) rows.pop();
   return next;
 }
@@ -141,6 +159,8 @@ function page<T extends Row>(rows: T[], limit: number, position: (row: T) => Ses
 const string = (path: string) => ({ $cond: [{ $eq: [{ $type: path }, 'string'] }, path, ''] });
 const prefix = (expr: object, limit: number) => ({ $substrCP: [expr, 0, limit] });
 const absent = (field: string) => ({ $eq: [{ $type: `$${field}` }, 'missing'] });
+/** Missing or null, as `{ field: null }` matches in a query. */
+const unset = (field: string) => ({ $eq: [{ $ifNull: [`$${field}`, null] }, null] });
 
 export function createSessionReadMethods(
   mongoose: typeof import('mongoose'),
@@ -156,6 +176,7 @@ function reader(
   deps: Parameters<typeof createSessionReadMethods>[1],
   { timeoutMs, ledgerRows, excerptChars, excerptParts }: TSessionReadBudgets,
 ): SessionReadMethods {
+  const checked = new WeakMap<SessionAccess, SessionRow>();
   const shorter = excerptChars < SESSION_READ_EXCERPT_MAX || excerptParts < SESSION_READ_PARTS_MAX;
   function scopeFor(scope: SessionReaderScope) {
     if (
@@ -176,12 +197,12 @@ function reader(
       agent_id: /^agent_/,
       conversationId: /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i,
       isArchived: { $ne: true },
-      isTemporary: false,
+      ...buildRetentionVisibilityFilter<IConversation>(now),
       subagentThread: { $exists: false },
       agentEventBinding: { $exists: false },
       playgroundPublication: { $exists: false },
       messageDeletionInProgress: { $exists: false },
-      $nor: [{ expiredAt: { $lte: now } }, { retentionDeadline: { $lte: now } }],
+      $nor: [{ retentionDeadline: { $lte: now } }],
     };
   }
 
@@ -222,10 +243,23 @@ function reader(
       .lean<SessionRow>();
   }
 
-  async function authorized(scope: SessionReaderScope, conversationId: string) {
+  async function check(scope: SessionReaderScope, conversationId: string) {
     const row = await find(scope, conversationId);
-    if (!row?.agent_id || !(await visibleIds(scope, [row.agent_id])).has(row.agent_id)) return null;
-    return row;
+    if (!row?.agent_id) return null;
+    return { row, locked: !(await visibleIds(scope, [row.agent_id])).has(row.agent_id) };
+  }
+
+  async function authorized(
+    scope: SessionReaderScope,
+    conversationId: string,
+    access?: SessionAccess,
+  ) {
+    if (access) {
+      const row = checked.get(access);
+      return row?.conversationId === conversationId ? row : null;
+    }
+    const found = await check(scope, conversationId);
+    return found && !found.locked ? found.row : null;
   }
 
   async function current(scope: SessionReaderScope, row: SessionRow) {
@@ -250,7 +284,7 @@ function reader(
         .lean();
       return role?.permissions?.[PermissionTypes.AGENTS]?.[Permissions.USE] === true;
     },
-    async listReadableSessions(scope, limit, after) {
+    async listReadableSessions(scope, limit, after, includeLocked = false) {
       size(limit);
       const Conversation = mongoose.models.Conversation as Model<IConversation>;
       const candidates = await Conversation.find({
@@ -264,7 +298,7 @@ function reader(
         .read('primary')
         .maxTimeMS(timeoutMs)
         .lean<Row[]>();
-      const next = page(candidates, limit, ({ _id }) => ({ id: String(_id) }));
+      const next = page(candidates, limit);
       if (!candidates.length) return { rows: [], next };
       const rows = await Conversation.find({
         ...scopeFor(scope),
@@ -278,7 +312,23 @@ function reader(
         .maxTimeMS(timeoutMs)
         .lean<SessionRow[]>();
       const visible = await visibleIds(scope, [...new Set(rows.map(({ agent_id }) => agent_id!))]);
-      return { rows: rows.filter(({ agent_id }) => visible.has(agent_id!)).map(metadata), next };
+      return {
+        rows: rows.flatMap((row): Array<Session | LockedSession> => {
+          if (visible.has(row.agent_id!)) return [metadata(row)];
+          if (!includeLocked) return [];
+          const { conversationId, createdAt, updatedAt } = row;
+          return [{ conversationId, createdAt, updatedAt, locked: true }];
+        }),
+        next,
+      };
+    },
+    async checkSession(scope, conversationId) {
+      const found = await check(scope, conversationId);
+      if (!found) return null;
+      const { row, locked } = found;
+      const access = { session: metadata(row), title: row.title ?? '', locked };
+      checked.set(access, row);
+      return access;
     },
     async getReadableSession(scope, conversationId) {
       const row = await authorized(scope, conversationId);
@@ -298,7 +348,7 @@ function reader(
         .read('primary')
         .maxTimeMS(timeoutMs)
         .lean<Array<Row & Agent>>();
-      const next = page(rows, limit, ({ _id }) => ({ id: String(_id) }));
+      const next = page(rows, limit);
       const grants = await allowed(
         scope,
         rows.map(({ _id }) => _id),
@@ -310,12 +360,27 @@ function reader(
         next,
       };
     },
-    async listReadableSessionEvents(scope, conversationId, limit, after) {
+    async listReadableSessionEvents(scope, conversationId, limit, after, access) {
       size(limit);
-      const row = await authorized(scope, conversationId);
+      const row = await authorized(scope, conversationId, access);
       if (!row) return null;
       const Message = mongoose.models.Message as Model<IMessage>;
-      const date = after?.createdAt ? new Date(after.createdAt) : undefined;
+      const last = after && {
+        ...scopeFor(scope),
+        conversationId,
+        _id: new Types.ObjectId(after.id),
+        createdAt: { $type: 'date' as const },
+      };
+      const date =
+        last &&
+        (
+          await Message.findOne(last)
+            .select('createdAt')
+            .read('primary')
+            .maxTimeMS(timeoutMs)
+            .lean<Pick<IMessage, 'createdAt'>>()
+        )?.createdAt;
+      if (last && !date) return 'stale';
       const parts = { $cond: [{ $isArray: '$content' }, '$content', []] };
       const excerpt = (chars: number, count: number) => ({
         $cond: [
@@ -345,11 +410,8 @@ function reader(
             ...scopeFor(scope),
             conversationId,
             createdAt: { $type: 'date' },
-            ...(date && {
-              $or: [
-                { createdAt: { $lt: date } },
-                { createdAt: date, _id: { $lt: new Types.ObjectId(after!.id) } },
-              ],
+            ...(last && {
+              $or: [{ createdAt: { $lt: date } }, { createdAt: date, _id: { $lt: last._id } }],
             }),
           },
         },
@@ -362,8 +424,14 @@ function reader(
               $cond: [
                 {
                   $and: [
-                    { $eq: ['$isTemporary', false] },
-                    { $eq: ['$unfinished', false] },
+                    // `buildRetentionVisibilityFilter` as an expression: a hidden row must still page.
+                    {
+                      $or: [
+                        { $eq: ['$isTemporary', false] },
+                        { $and: [unset('isTemporary'), unset('expiredAt')] },
+                      ],
+                    },
+                    { $ne: ['$unfinished', true] },
                     { $ne: ['$error', true] },
                     { $gt: [{ $ifNull: ['$expiredAt', new Date(8640000000000000)] }, new Date()] },
                     absent('snapshotOwner'),
@@ -430,14 +498,11 @@ function reader(
         .read('primary')
         .option({ maxTimeMS: timeoutMs });
       if (!(await current(scope, row))) return null;
-      const next = page(rows, limit, ({ _id, createdAt }) => ({
-        id: String(_id),
-        createdAt: createdAt.toISOString(),
-      }));
+      const next = page(rows, limit);
       return { rows: rows.flatMap(({ event }) => (event ? [event] : [])), next };
     },
-    async readSessionUsage(scope, conversationId) {
-      const row = await authorized(scope, conversationId);
+    async readSessionUsage(scope, conversationId, access) {
+      const row = await authorized(scope, conversationId, access);
       if (!row) return null;
       const Transaction = mongoose.models.Transaction as Model<ITransaction>;
       const rows = await Transaction.find({
@@ -459,4 +524,4 @@ function reader(
   };
 }
 
-type ArrayRow = Row & { createdAt: Date; event: Event | null };
+type ArrayRow = Row & { event: Event | null };

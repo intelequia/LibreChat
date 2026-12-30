@@ -10,13 +10,15 @@ import type { ReactElement } from 'react';
 import type { ChatStream, ChatTransport, ChatStreamStatus } from '../../../core';
 import type { ChatContract } from '../../../react/chat/contract';
 import type { FollowChatOptions } from '../../../react/follow';
+import type { LiveAskPauses } from '../../../react/parts/ask';
 import { inertSeenSource, MessagesHostProvider } from '../../../react/messages/host';
+import { ResumePendingContext, useChatContext } from '../../../react/chat/context';
+import { AskAnswerHostProvider, useLiveAskPauses } from '../../../react/parts/ask';
 import { createMessagePartsHost } from '../../../__fixtures__/partsHost';
 import { useIsMessagesViewReadOnly } from '../../../react/messages/view';
 import { createMessagesHost } from '../../../__fixtures__/messagesHost';
 import { ChatSurfaceProvider } from '../../../react/subagents/provider';
 import { MessagePartsHostProvider } from '../../../react/host';
-import { useChatContext } from '../../../react/chat/context';
 import { initEnglish } from '../../../__fixtures__/i18n';
 import { useFollowChat } from '../../../react/follow';
 import FollowedThread from '../Followed';
@@ -169,11 +171,13 @@ const conversation = { conversationId: 'thread-1', endpoint: 'agents' } as TConv
 
 let contract: ChatContract | undefined;
 let viewReadOnly: boolean | undefined;
+let livePauses: LiveAskPauses | null = null;
 
 /** Reads the chat contract and the view mode the rows see, from inside the list. */
 function ContractProbe(): null {
   contract = useChatContext();
   viewReadOnly = useIsMessagesViewReadOnly();
+  livePauses = useLiveAskPauses();
   return null;
 }
 
@@ -319,6 +323,34 @@ describe('FollowedThread', () => {
     expect(rows()).toEqual(['task-1:user=Research this']);
   });
 
+  it('tells its rows of the questions open in it, not of those in main chat', async () => {
+    const { transport } = createTransport({ active: false });
+    const asking: TMessage = {
+      ...answer('task-1:assistant', 'task-1:user', 'One question first.'),
+      content: [
+        {
+          type: 'ask_user_question',
+          ask_user_question: {
+            actionId: 'action-1',
+            question: { question: 'Which environment?' },
+            tool_call_id: 'call-here',
+          },
+        },
+      ],
+    };
+    mount(
+      <AskAnswerHostProvider
+        saveDrafts={false}
+        liveAskPauses={{ ids: ['call-in-main-chat'], hasUnattributed: true }}
+      >
+        <Pane transport={transport} loadMessages={async () => [brief, asking]} />
+      </AskAnswerHostProvider>,
+    );
+    await waitFor(() => expect(rows()).toHaveLength(2));
+
+    expect(livePauses).toEqual({ ids: ['call-here'], hasUnattributed: false });
+  });
+
   it("leaves the page's end marker and screenshot target to the main list", async () => {
     const { transport } = createTransport({ active: false });
     mount(<Pane transport={transport} loadMessages={async () => [brief]} />);
@@ -423,7 +455,7 @@ describe('FollowedThread', () => {
 
       fireEvent.click(earlier()!);
       expect(await screen.findByRole('alert')).toHaveTextContent(
-        "Earlier messages couldn't be loaded.",
+        "Earlier messages couldn't be loaded",
       );
       expect(rows()).toHaveLength(2);
 
@@ -439,5 +471,26 @@ describe('FollowedThread', () => {
 
       expect(earlier()).not.toBeInTheDocument();
     });
+  });
+
+  it('keeps an outer chat resume flag from hiding notices in a nested thread', async () => {
+    const { transport } = createTransport({ active: false });
+    const stopped: TMessage = {
+      ...answer('task-1:assistant', 'task-1:user', ''),
+      content: [],
+      unfinished: true,
+      error: false,
+    };
+    mount(
+      <ResumePendingContext.Provider value={true}>
+        <Pane transport={transport} loadMessages={async () => [brief, stopped]} />
+      </ResumePendingContext.Provider>,
+    );
+    await waitFor(() => expect(rows()).toHaveLength(2));
+
+    expect(screen.getAllByRole('alert')).toHaveLength(1);
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      'This response stopped before it finished. Regenerate it or send a new message.',
+    );
   });
 });

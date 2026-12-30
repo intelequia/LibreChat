@@ -4,6 +4,7 @@ import {
   Constants,
   ContentTypes,
   A2A_STEP_TOOL,
+  A2A_FILES_TOOL,
   ToolCallTypes,
   WORKSPACE_INTERRUPTED_NOTICE,
   WORKSPACE_QUARANTINED_NOTICE,
@@ -17,6 +18,7 @@ import {
   isImageVisionTool,
   hasToolCallPreview,
   getToolCallPreviewRevision,
+  getPendingToolInput,
   getPendingToolApproval,
 } from 'librechat-data-provider';
 import type { PartMetadata, TMessageContentParts } from 'librechat-data-provider';
@@ -28,8 +30,13 @@ import type {
   PartRenderers,
   ToolRenderProps,
 } from './partTypes';
+import {
+  AttachmentGroup,
+  getDroppedFileReasonKey,
+  isDroppedFileAttachment,
+} from './parts/Attachment';
 import { getActivityLabelPart, getActivityLabelText } from '../core/parts/activityLabels';
-import { HostedQuestion, HostedToolApproval } from './approval/hosted';
+import { HostedQuestion, HostedToolApproval, HostedToolInput } from './approval/hosted';
 import { isBashProgrammaticToolCall } from '../core/parts/routing';
 import { getAskUserQuestionPart } from '../core/parts/questions';
 import Reasoning, { ReasoningMarker } from './parts/Reasoning';
@@ -37,12 +44,12 @@ import BackgroundTaskCall from './parts/BackgroundTaskCall';
 import FileAuthoringCall from './parts/FileAuthoringCall';
 import { getCachedPreview } from '../core/previewCache';
 import { ToolPreparation } from './parts/preparation';
-import { AttachmentGroup } from './parts/Attachment';
 import LockedArtifact from './parts/LockedArtifact';
 import AskUserQuestionCall from './parts/ask/Call';
 import { getPartKeyIndex } from '../core/content';
 import { WebSearchCall } from './parts/WebSearch';
 import ErrorMessage from './errors/ErrorMessage';
+import { isNotRun } from '../core/parts/outcome';
 import ReadFileCall from './parts/ReadFileCall';
 import SubagentCall from './parts/SubagentCall';
 import AgentHandoff from './parts/AgentHandoff';
@@ -427,7 +434,33 @@ const buildTools = (): Record<string, ToolRenderer> => ({
   [A2A_STEP_TOOL]: ({ part: _part, info: _info, matchInfo: _matchInfo, ...props }) => (
     <RemoteStep {...props} />
   ),
+  [A2A_FILES_TOOL]: (props) => <SaveFilesTool {...props} />,
 });
+
+/** Localizes the expanded panel of `a2a_files` from its attachments instead of raw server text. */
+function SaveFilesTool(props: ToolRenderProps): ReactNode {
+  const localize = useLocalize();
+  const { attachments } = props;
+  const hasStructured =
+    attachments != null && attachments.some((attachment) => isDroppedFileAttachment(attachment));
+  if (!hasStructured) {
+    return renderDefaultTool(props);
+  }
+  const localizedOutput = attachments
+    .map((attachment) => {
+      const name = attachment.filename ?? '';
+      if (isDroppedFileAttachment(attachment)) {
+        return `${name}: ${localize(getDroppedFileReasonKey(attachment.droppedReason))}`;
+      }
+      return name;
+    })
+    .filter(Boolean)
+    .join('\n');
+  return renderDefaultTool({
+    ...props,
+    toolCall: { ...props.toolCall, output: localizedOutput },
+  });
+}
 
 const renderDefaultTool: ToolRenderer = ({
   toolCall,
@@ -446,6 +479,7 @@ const renderDefaultTool: ToolRenderer = ({
     name={toolCall.name || ''}
     info={info}
     matchInfo={matchInfo}
+    inputs={toolCall.inputs}
     toolCallId={toolCallId}
     output={toolCall.clientToolCall ? toolCall.output : (toolCall.output ?? '')}
     clientToolCall={toolCall.clientToolCall}
@@ -456,6 +490,7 @@ const renderDefaultTool: ToolRenderer = ({
     isLast={isLast}
     hideAttachments={hideAttachments}
     onExpand={onToolExpand}
+    notRun={isNotRun(toolCall)}
     runStepStatus={
       toolCall.backgroundTask?.cancelled === true ? 'cancelled' : toolCall.runStepStatus
     }
@@ -521,8 +556,8 @@ function WorkspaceNotice({ label }: { label: NoticeLabel }) {
 
 /**
  * Every agent tool call's card sits in its preparation frame, which shows what the tool is doing
- * before it has anything to report. A call paused for approval also gets the controls, whatever
- * card draws it, while it has nothing to show yet.
+ * before it has anything to report. A call paused for approval or by a question of its tool also
+ * gets the controls, whatever card draws it, while it has nothing to show yet.
  */
 const wrapTool = (
   card: ReactNode,
@@ -546,7 +581,14 @@ const wrapTool = (
   );
   const approval = getPendingToolApproval(toolCall);
   if (approval == null) {
-    return framed;
+    return getPendingToolInput(toolCall) != null && toolCall.runStepStatus == null ? (
+      <>
+        {framed}
+        <HostedToolInput inputs={toolCall.inputs} toolCallId={toolCall.id ?? ''} />
+      </>
+    ) : (
+      framed
+    );
   }
   return (
     <>
@@ -678,6 +720,7 @@ const build = (): PartRenderers => ({
         steer={part[ContentTypes.STEER]}
         files={part.files}
         quotes={part.quotes}
+        pluginContext={part.pluginContext}
         steerId={part.steerId}
         createdAt={part.createdAt}
         isSubmitting={isSubmitting}
@@ -794,6 +837,7 @@ const build = (): PartRenderers => ({
           alignRight={isCreatedByUser}
           width={imageFile.width}
           height={imageFile.height}
+          fileId={imageFile.file_id}
         />
       );
     },

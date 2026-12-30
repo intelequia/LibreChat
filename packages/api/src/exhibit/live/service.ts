@@ -33,13 +33,13 @@ import type {
 } from './servers';
 import type { ArtifactCaller, ArtifactFailed, ArtifactOutcome } from '../service';
 import type { OboTokenResolutionReason } from '~/mcp/oauth/obo';
+import type { ApproveTool, ToolRequest } from './approve';
 import type { MCPAgentTools } from '~/mcp/apps/scope';
 import type { AdminAuditEvent } from '~/admin/audit';
 import type { CheckArtifactAccess } from '../access';
 import type { ServerOwner, ToolKind } from './rules';
 import type { MCPDirectTool } from '~/mcp/apps';
 import type { CountCall, Need } from './limits';
-import type { ApproveTool } from './approve';
 import type { Refusal } from './explain';
 import { explainConflict, findConflict, isAllowed, kindOf } from './rules';
 import { digestCall, digestPage, digestSeen, stampOf } from './consent';
@@ -49,6 +49,7 @@ import { OboTokenResolutionError } from '~/mcp/oauth/obo';
 import { OpenIDReauthRequiredError } from '~/utils/oidc';
 import { isAuthorizationRequired } from '~/mcp/errors';
 import { getSafeErrorMetadata } from '~/utils/errors';
+import { isShortNameTaken } from '~/mcp/apps/scope';
 import { checkAccess } from '~/middleware/access';
 import { findOwnTools, namesOf } from './own';
 import { buildArguments } from './arguments';
@@ -438,6 +439,20 @@ export function createLiveService({
     }
   }
 
+  /**
+   * Asks the rules before anything connects to the server, as if no other tool had the short name
+   * of this one. Whether one has is seen in the server's list, for `isStillApproved`.
+   */
+  const isApproved = (session: LiveSession, request: ToolRequest, signal: AbortSignal) =>
+    approveTool(session, { ...request, catalog: [request.tool] }, signal);
+
+  const isStillApproved = async (
+    session: LiveSession,
+    request: ToolRequest,
+    catalog: readonly string[],
+    signal: AbortSignal,
+  ) => !isShortNameTaken(request, catalog) || approveTool(session, { ...request, catalog }, signal);
+
   async function ask(session: LiveSession, live: OpenLive, signal: AbortSignal): Promise<Asked> {
     const { artifact, version, calls, publisher, consent, settings } = live;
     const { artifactId } = artifact;
@@ -455,9 +470,16 @@ export function createLiveService({
       const place = { ...ending, server, purpose: 'ask' as const };
       const looked = await within(session, { artifactId, settings }, place, async (limit) => {
         const request = { server: server.name, tool, args: sampleArguments(call) };
-        return (await approveTool(session, request, limit))
-          ? kindOfTool(await server.use(async ({ findTool }) => findTool(tool), limit))
-          : null;
+        if (!(await isApproved(session, request, limit))) {
+          return null;
+        }
+        return server.use(
+          async ({ findTool, listTools }) =>
+            (await isStillApproved(session, request, listTools(), limit))
+              ? kindOfTool(findTool(tool))
+              : null,
+          limit,
+        );
       });
       if (!looked.ok) {
         return { name, call, code: looked.code };
@@ -483,15 +505,18 @@ export function createLiveService({
     const missing: TLiveQuestion['missing'] = [];
     const offers: TLiveOffer[] = [];
     const offered: Asked['offered'] = [];
+    let isAnswered = true;
     for (const { name, call, code, server, kind, seen } of described) {
       if (!server) {
         missing.push({ name, server: call.server, code });
         continue;
       }
       const { owner, authorId, isShared, getsSignIn } = server;
+      const isSeen = (given: { seen: string }) => seen.includes(given.seen);
       const isTheirs = owner !== 'other' || authorId === session.user.id;
       const ownerName = isTheirs || !authorId ? undefined : names.get(authorId);
-      offered.push({ name, seen, call: digestCall(call) });
+      offered.push({ name, seen: seen[0], call: digestCall(call) });
+      isAnswered &&= answer?.calls.some(isSeen) === true;
       offers.push({
         name,
         server: call.server,
@@ -503,7 +528,7 @@ export function createLiveService({
         isShared,
         ...(getsSignIn && { getsSignIn }),
         kind,
-        isAllowed: known.find((given) => given.seen === seen)?.isAllowed === true,
+        isAllowed: known.find(isSeen)?.isAllowed === true,
       });
     }
     const nameOf = (id: string) => ({ id, ...(names.has(id) && { name: names.get(id) }) });
@@ -515,7 +540,6 @@ export function createLiveService({
       missing,
     };
     const stampFor = (revision: string | null) => stampOf(version.number, about, offered, revision);
-    const isAnswered = (seen: string) => answer?.calls.some((given) => given.seen === seen);
     return {
       offered,
       stampFor,
@@ -523,7 +547,7 @@ export function createLiveService({
         ...about,
         publishedAt: version.createdAt.toISOString(),
         offers,
-        isAnswered: offered.every(({ seen }) => isAnswered(seen)),
+        isAnswered,
         stamp: stampFor(consent?.revision ?? null),
       },
     };
@@ -566,7 +590,7 @@ export function createLiveService({
     const { tool } = declared;
     const hasAllowed = (kind: ToolKind) => {
       const seen = digestSeen(publisher, declared, server, kind);
-      return allowed.some((given) => given.seen === seen);
+      return allowed.some((given) => seen.includes(given.seen));
     };
     if (!KINDS.some(hasAllowed)) {
       return refuse('declined');
@@ -576,7 +600,8 @@ export function createLiveService({
       { artifactId, settings },
       { ...ending, server, purpose: 'run' },
       async (limit): Promise<TLiveAnswer> => {
-        if (!(await approveTool(session, { server: server.name, tool, args }, limit))) {
+        const request = { server: server.name, tool, args };
+        if (!(await isApproved(session, request, limit))) {
           return refuse('not_allowed');
         }
         const isWithin = () =>
@@ -585,13 +610,16 @@ export function createLiveService({
         if (server.isExchanged && !(await isWithin())) {
           return refuse('busy');
         }
-        return server.use(async ({ findTool, callTool }): Promise<TLiveAnswer> => {
+        return server.use(async ({ findTool, listTools, callTool }): Promise<TLiveAnswer> => {
           const kind = kindOfTool(findTool(tool));
           if (!kind) {
             return refuse('not_allowed');
           }
           if (!hasAllowed(kind)) {
             return refuse('declined');
+          }
+          if (!(await isStillApproved(session, request, listTools(), limit))) {
+            return refuse('not_allowed');
           }
           if (!server.isExchanged && !(await isWithin())) {
             return refuse('busy');
@@ -627,20 +655,21 @@ export function createLiveService({
     const place = { ...ending, server, purpose: 'ask' as const };
     const looked = await within(session, { artifactId, settings }, place, async (limit) => {
       const found = await server.use(async ({ findTool, listTools }) => {
-        const names = findOwnTools(listTools(), server.name, agent);
+        const catalog = listTools();
+        const names = findOwnTools(catalog, server.name, agent);
         const tool = names.get(call.tool);
         const usable = [...new Set(names.values())].filter(
           (name) =>
             kindOfTool(findTool(name)) !== null &&
             isAllowed(settings.mcp, server.owner, server.name, name),
         );
-        return { tool, usable };
+        return { tool, usable, catalog };
       }, limit);
-      const { tool, usable } = found;
+      const { tool, usable, catalog } = found;
       if (tool === undefined || !usable.includes(tool)) {
         return { tool: null, usable, isOwn: tool !== undefined };
       }
-      const request = { server: server.name, tool, args: sampleArguments(call) };
+      const request = { server: server.name, tool, args: sampleArguments(call), catalog };
       return (await approveTool(session, request, limit)) ? { tool } : null;
     });
     if (!looked.ok) {

@@ -6,7 +6,7 @@ import { golden, setup } from './harness.mts';
 import { MODELS } from './config.mts';
 import { arrived, ask, askAboutFile, ENTRIES, pdfs, received, Remote, ROUTES } from './remote.mts';
 import { Gate } from './timeline.mts';
-import { text } from './json.mts';
+import { at, text } from './json.mts';
 
 /** Chat Completions and Responses, each as one JSON answer and as a stream. */
 const harness = setup();
@@ -102,6 +102,12 @@ for (const entry of ENTRIES) {
       { text: ['It was refused'] },
     );
     return { answer: await remote.run(entry, ask(route, agent, 'Use the tool')) };
+  });
+
+  golden(harness, name('no-answer'), async (run) => {
+    const agent = await run.agent('main');
+    run.script('main', { finish: 'MALFORMED_FUNCTION_CALL' });
+    return { answer: await remote.run(entry, ask(route, agent, 'Say something')) };
   });
 
   golden(harness, name('question'), async (run) => {
@@ -562,6 +568,18 @@ golden(harness, 'responses-json/stored', async (run) => {
   const body = ask('responses', agent, 'Use the tool', { store: true });
   const answer = await remote.post('responses', body);
   return { answer, read: await remote.get(`/responses/${text(answer.body, 'id')}`) };
+});
+
+/* The settings that an answer reports are those of its run, also when it is read again. */
+golden(harness, 'responses-json/settings', async (run) => {
+  const agent = await run.agent('main', { model_parameters: { temperature: 0.2 } });
+  run.script('main', { text: ['Done'] });
+  const body = ask('responses', agent, 'Hello', { store: true, max_output_tokens: 500 });
+  const answer = await remote.post('responses', body);
+  const read = await remote.get(`/responses/${text(answer.body, 'id')}`);
+  for (const key of ['temperature', 'max_output_tokens'])
+    assert.equal(at(read.body, key), at(answer.body, key), key);
+  return { answer, read };
 });
 
 /* Claude's signed thinking is only good for the model that wrote it. The second turn sends it back;

@@ -1,5 +1,5 @@
 import type { MCPOptions } from 'librechat-data-provider';
-import type { PluginHookPlan, PluginHooksDocument } from '~/agents/hooks';
+import type { PluginHookPlan, PluginHooksDocument, PortableHooks } from '~/agents/hooks';
 import type { MCP_PLUGIN_SOURCE } from '~/utils/env';
 import type { JsonValue } from '~/agents/envelope';
 import type { DeploymentSkill } from '~/skills';
@@ -19,11 +19,15 @@ export type PluginDiagnosticCode =
   | 'path_escape'
   | 'component_location_invalid'
   | 'skill_invalid'
+  | 'skill_file_skipped'
+  | 'skill_renamed'
   | 'mcp_unreadable'
   | 'mcp_invalid_json'
   | 'mcp_invalid'
   | 'mcp_version_mismatch'
   | 'mcp_server_invalid'
+  | 'mcp_server_renamed'
+  | 'mcp_header_ignored'
   | 'mcp_transport_unsupported'
   | 'hooks_invalid'
   | 'hooks_unsupported';
@@ -48,12 +52,17 @@ export interface PluginAuthor {
 export interface PluginManifest {
   $schema: string;
   name: string;
+  /** Presentation name, defined since 1.1.0. */
+  displayName?: string;
   version?: string;
   description?: string;
   author?: PluginAuthor;
   homepage?: string;
   repository?: string;
   license?: string;
+  /** The publisher's own policies, defined since 1.1.0. */
+  privacyPolicyUrl?: string;
+  termsOfServiceUrl?: string;
   keywords?: string[];
   extensions?: Record<string, PluginExtensionData>;
 }
@@ -82,12 +91,17 @@ export interface PluginHookContribution {
 export interface LoadedPlugin {
   /** Filesystem-resolved plugin root. */
   root: string;
-  /** Client-managed persistent data directory supplied to plugin subprocesses. */
-  dataDirectory: string;
+  /**
+   * Client-managed persistent data directory supplied to plugin subprocesses. Absent when it could
+   * not be created; the plugin then has no component that starts a subprocess.
+   */
+  dataDirectory?: string;
   manifest: PluginManifest;
   skills: DeploymentSkill[];
   mcpServers: PluginMcpServer[];
   hooks?: PluginHookContribution;
+  /** The hooks of the portable `hooks.json`, ready to run. */
+  portableHooks?: PortableHooks;
   diagnostics: PluginDiagnostic[];
 }
 

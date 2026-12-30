@@ -53,6 +53,10 @@ export interface GenerationJobMetadata {
   previewTasks?: ChannelRunLiveTask[];
   /** The messages of an A2A client that answered a question, so that a repeat answers no other. */
   a2aAnswers?: string;
+  /** The ticket this run was handed over with, ended for it if its process dies. */
+  runTicketId?: string;
+  /** The run has a stream of its own and writes its answer into the chat it names. */
+  writesChat?: true;
   /** Immutable generation protocol. Missing on legacy records means v1. */
   sessionBudgetExecutionId?: string;
   sessionMessageCapable?: true;
@@ -76,6 +80,8 @@ export interface GenerationJobMetadata {
   /** The code approval mode the run was started or last resumed under, reported to a client
    * that attaches to it. Absent on jobs an older replica started. */
   codeApprovalMode?: CodeApprovalMode;
+  /** Epoch ms that mode was sent, only on the run of a message its owner queued. */
+  codeApprovalModeSentAt?: number;
   /** Authorized first insert for a subscription delivery, absent on legacy jobs. */
   eventProject?: EventProjectBinding;
   /** Exact assistant-message fields authored by the user during this running job. */
@@ -204,6 +210,8 @@ export interface GenerationJobMetadata {
   terminalPersistenceStartedAt?: number;
   /** Set when the job is paused for human review (status === 'requires_action') */
   pendingAction?: Agents.PendingAction;
+  /** Server-only paused remote A2A tasks retained so Stop or expiry can cancel them. */
+  a2aPausedTasks?: Agents.PendingAction['a2aPausedTasks'];
   /** Accepted ask-user answer retained until this generation terminalizes. */
   resolvedAskUserQuestions?: ResolvedAskUserQuestion[];
 }

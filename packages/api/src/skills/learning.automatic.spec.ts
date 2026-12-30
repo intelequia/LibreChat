@@ -9,6 +9,7 @@ import {
   resolveSkillLearningRun,
 } from './learning';
 import { captureChatTurnOrigin } from '~/agents/chat/origin';
+import { learningUse } from '~/skills/learning.helper';
 
 type Input = Parameters<HookCallback<'PreToolUse'>>[0];
 
@@ -17,6 +18,7 @@ const AGENT = {
   id: 'agent_a',
   author: USER,
   skillAuthoringAvailable: true,
+  skillScope: { ids: ['skill_1'], selectedByAgent: true },
   accessibleSkillIds: ['skill_1'],
 };
 const SKILL: SkillLearningTarget = {
@@ -48,6 +50,7 @@ function makeDeps(
   ],
 ): SkillLearningDeps {
   return {
+    checkSkillUse: learningUse,
     findSkillsByName: async () => [row],
     canEditSkill: async () => true,
     getSkillsByIds: async (ids) => ids.map((id) => ({ ...SKILL, _id: id })),
@@ -56,9 +59,13 @@ function makeDeps(
 }
 
 function edit(id = 'call_1', path = 'skills/style/SKILL.md', toolName = 'edit_file'): Input {
+  const toolInput =
+    toolName === 'create_file'
+      ? { path, content: '# Style\n\nUpdated.\n', overwrite: true, title: 'Rewrite style' }
+      : { path, old_text: 'One.', new_text: 'Two.', title: 'Refine style' };
   return {
     toolName,
-    toolInput: { path },
+    toolInput,
     toolUseId: id,
     executingAgentId: AGENT.id,
   } as unknown as Input;

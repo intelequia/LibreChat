@@ -8,6 +8,7 @@ import {
   DEFAULT_MCP_APP_MAX_ACTIVE_VIEWS,
   DEFAULT_MCP_APP_ACTION_PREVIEW_CHARS,
 } from 'librechat-data-provider';
+import type { RunSecrets } from '~/agents/host/context';
 import type * as t from '~/mcp/types';
 import {
   MCPServersRegistry,
@@ -17,6 +18,7 @@ import { ServerConfigsCacheInMemory } from '~/mcp/registry/cache/ServerConfigsCa
 import { MCPCommittedWriteError, MCPInspectionFailedError } from '~/mcp/errors';
 import { getMCPAppToolsPublicationGeneration } from '~/mcp/toolsChanged';
 import { MCPServerInspector } from '~/mcp/registry/MCPServerInspector';
+import { withRunTicket } from '~/agents/host/context';
 import { processMCPEnv } from '~/utils/env';
 
 // Mock MCPServerInspector to avoid actual server connections
@@ -106,6 +108,98 @@ describe('MCPServersRegistry', () => {
   // Tests for getPrivateServerConfig have been removed
   // The new architecture uses getServerConfig() which checks cache first, then DB
   // Private server functionality is now handled by the DB repository (not yet implemented)
+
+  describe('in a process that cannot open stored credentials', () => {
+    const sealed = () => {
+      const made = new MCPServersRegistry(
+        mockMongoose,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        true,
+      );
+      const { get, getAll } = made['dbConfigsRepo'];
+      return { made, reads: [jest.mocked(get), jest.mocked(getAll)] };
+    };
+
+    it('reads the servers once for a run', async () => {
+      const { made, reads } = sealed();
+      const secrets = {} as RunSecrets;
+      const read = async () => {
+        await made.getAllServerConfigs('user-1', undefined, 'USER');
+        await made.getServerConfig('notes', 'user-1', undefined, 'USER');
+      };
+      await withRunTicket('ticket', () => read().then(read), { secrets });
+      reads.forEach((found) => expect(found).toHaveBeenCalledTimes(1));
+      await withRunTicket('other', read, { secrets: {} as RunSecrets });
+      reads.forEach((found) => expect(found).toHaveBeenCalledTimes(2));
+    });
+
+    it.each(['ready', 'missing', 'read error', 'initial read error'] as const)(
+      'does not fall back to YAML after a brokered override is %s',
+      async (state) => {
+        const { made } = sealed();
+        const yaml = {
+          source: 'yaml',
+          type: 'streamable-http',
+          url: 'https://notes.example/mcp',
+        } as const;
+        const narrowed = { ...yaml, source: 'config' as const, toolFilter: { include: ['read'] } };
+        await made['cacheConfigsRepo'].add('notes', yaml);
+        const current = jest.fn(async () => {
+          if (state === 'read error') throw new Error('Cache unavailable');
+          return state === 'ready' ? narrowed : undefined;
+        });
+        Object.assign(made['configCacheRepo'], { getCurrent: current });
+        if (state === 'initial read error') {
+          jest
+            .spyOn(made['configCacheRepo'], 'get')
+            .mockRejectedValueOnce(new Error('Cache unavailable'));
+        }
+        const inspect = jest.fn(async () => undefined);
+        const secrets = { servers: { inspect } } as unknown as RunSecrets;
+
+        await withRunTicket(
+          'ticket',
+          async () => {
+            const candidates = await made.ensureConfigServers({ notes: narrowed });
+            const expected = {
+              toolFilter: { include: ['read'] },
+              ...(state !== 'ready' && { inspectionFailed: true }),
+            };
+            const one = await made.getServerConfig('notes', 'user-1', candidates);
+            const all = await made.getAllServerConfigs('user-1', candidates);
+            expect(one).toMatchObject(expected);
+            expect(all.notes).toMatchObject(expected);
+          },
+          { secrets },
+        );
+        const brokers = state === 'initial read error' ? 0 : 1;
+        expect(inspect).toHaveBeenCalledTimes(brokers);
+        expect(current).toHaveBeenCalledTimes(brokers);
+      },
+    );
+
+    it('reads them again once the web process inspected one', async () => {
+      const { made, reads } = sealed();
+      const inspect = jest.fn(async () => undefined);
+      const secrets = { servers: { inspect } } as unknown as RunSecrets;
+      const failed = { ...testParsedConfig, inspectionFailed: true, source: 'yaml' as const };
+      await made['cacheConfigsRepo'].add('notes', testParsedConfig);
+      await withRunTicket(
+        'ticket',
+        async () => {
+          await made.getAllServerConfigs('user-1');
+          await made.recoverServerConfig('notes', failed, 'user-1');
+          await made.getAllServerConfigs('user-1');
+        },
+        { secrets },
+      );
+      expect(inspect).toHaveBeenCalledWith('notes');
+      expect(reads[1]).toHaveBeenCalledTimes(2);
+    });
+  });
 
   describe('getAllServerConfigs', () => {
     it('should return servers from cache repository', async () => {
@@ -1898,14 +1992,17 @@ describe('MCPServersRegistry', () => {
       ['oauthRefreshWaitTimeout', 25000],
       ['oauthPersistenceWaitTimeout', 60000],
       ['oauthRefreshCoordination', true],
+      ['maxTimeout', 1800000],
+      ['resend', { max: 20, delay: 5000 }],
+      ['protocol', 'auto'],
     ] as const)('retains an admin-only %s override', async (field, value) => {
       await registry['cacheConfigsRepo'].add('langfuse-docs', yamlLangfuseConfig);
       const configServers = await registry.ensureConfigServers({
         'langfuse-docs': { ...yamlLangfuseConfig, [field]: value },
       });
-      expect(configServers['langfuse-docs'][field]).toBe(value);
+      expect(configServers['langfuse-docs'][field]).toEqual(value);
       const result = await registry.getAllServerConfigs('user-1', configServers);
-      expect(result['langfuse-docs'][field]).toBe(value);
+      expect(result['langfuse-docs'][field]).toEqual(value);
     });
 
     it('preserves user-DB tier (source: "user") over config-tier overrides', async () => {
@@ -2035,7 +2132,7 @@ describe('MCPServersRegistry', () => {
       await Promise.resolve();
       rejectOwner(new MCPConfigInitializationCanceledError());
 
-      await expect(canceled).resolves.toEqual({});
+      await expect(canceled).resolves.toMatchObject({ shared: { inspectionFailed: true } });
       await expect(healthy).resolves.toHaveProperty('shared');
       expect(canceledLimitCalls).toHaveBeenCalledTimes(1);
       expect(healthyLimitCalls).toHaveBeenCalledTimes(1);

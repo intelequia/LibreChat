@@ -4,21 +4,26 @@ export * from './bedrock';
 export * from './balance';
 export * from './config';
 export * from './clientLimits';
+export * from './revision';
 export * from './footer';
 export * from './theme';
 export * from './themes';
 export * from './langchain';
 export * from './filters';
 export * from './file-config';
+export * from './imageEdit';
 export * from './resolve-llm-delivery-path';
 /* messages  */
 export * from './messages';
 export * from './previews';
+export * from './command';
+export * from './secret';
 export * from './errors';
 /* run steps */
 export * from './runSteps';
 /* ui parts */
 export * from './parts';
+export * from './input';
 export * from './a2a';
 export * from './reasoning';
 export * from './toolTiming';
@@ -30,6 +35,7 @@ export * from './exhibits';
 export * from './hidden';
 /* schema helpers  */
 export * from './parsers';
+export * from './placeholders';
 /* custom/dynamic configurations  */
 export * from './generate';
 export * from './models';
@@ -67,6 +73,7 @@ export * from './types/insights';
 export * from './types/usage';
 export * from './types/traces';
 export * from './types/transport';
+export * from './grants';
 export * from './handoff';
 export type {
   OutputTextProtectionPolicy,

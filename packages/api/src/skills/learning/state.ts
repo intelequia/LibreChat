@@ -1,5 +1,7 @@
 import type { SkillLearningMode, ResolvedSkillLearningConfig } from 'librechat-data-provider';
+import type { SkillUseCheck, SkillUser } from '../access';
 import type { PolicyAgentTree } from '~/agents/hitl/byom';
+import type { SkillScope } from '~/agents/skills';
 import type { SkillLearningReason } from './mode';
 import type { ServerRequest } from '~/types';
 import { readConfig } from './mode';
@@ -97,11 +99,36 @@ export interface SkillLearningTarget {
   alwaysApply?: boolean | null;
 }
 
+/** Full editable skill snapshot used by the learning gate to validate edits before asking. */
+export interface SkillLearningSnapshot {
+  _id: SkillId;
+  name?: string;
+  description?: string;
+  body?: string;
+  frontmatter?: Record<string, unknown>;
+  alwaysApply?: boolean;
+}
+
 export interface SkillLearningDeps {
+  checkSkillUse: SkillUseCheck;
   /** Every skill with this name in the caller's tenant (names are unique per author only). */
   findSkillsByName: (name: string) => Promise<SkillLearningTarget[]>;
   /** The handler's own EDIT check. */
-  canEditSkill: (params: { req: ServerRequest; skillId: string }) => Promise<boolean>;
+  canEditSkill: (params: {
+    req: ServerRequest;
+    user: SkillUser;
+    skillId: string;
+  }) => Promise<boolean>;
+  /** The handler's own CREATE check, for refusing new-skill writes before asking. */
+  canCreateSkill?: (params: { req: ServerRequest; user: SkillUser }) => Promise<boolean>;
+  /** Reads the current skill body/metadata so `edit_file` header/size errors can fail before asking. */
+  getSkillById?: (id: string) => Promise<SkillLearningSnapshot | null>;
+  /** Looks up an operator-managed deployment skill by name, so read-only targets refuse before asking. */
+  getDeploymentSkillIdByName?: (name: string) => string | undefined;
+  /** Whether skill revision persistence is configured; defaults to true when omitted. */
+  historyConfigured?: boolean;
+  /** Whether skill suggestion persistence is configured; defaults to true when omitted. */
+  suggestionsConfigured?: boolean;
   /** The same rows by id, for skills earlier turns of the branch loaded. */
   getSkillsByIds?: (ids: string[]) => Promise<SkillLearningTarget[]>;
   /** Which of the caller's skills anyone else can edit, in one read (the catalog check). */
@@ -154,6 +181,9 @@ export interface LearningAgent extends PolicyAgentTree<LearningAgent> {
   agentContextAttachments?: readonly unknown[];
   /** Skills the agent's write handler can resolve by name (its catalog scope). */
   accessibleSkillIds?: readonly SkillId[];
+  skillScope?: SkillScope;
+  /** The skills the catalog showed this agent; its scope can hold more. */
+  shownSkillIds?: readonly string[];
   manualSkillPrimes?: readonly PrimedSkill[];
   alwaysApplySkillPrimes?: readonly PrimedSkill[];
 }

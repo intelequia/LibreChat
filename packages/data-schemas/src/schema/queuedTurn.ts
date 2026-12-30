@@ -118,8 +118,14 @@ const queuedTurnSchema: Schema<IAgentQueuedTurnDocument> = new Schema(
     text: { type: String, required: true, maxlength: 32_768 },
     files: { type: [fileRefSchema], default: undefined },
     quotes: { type: [String], default: undefined },
+    /** Set, if only to an empty list, once plugins have read the message. */
+    pluginContext: {
+      type: [{ _id: false, plugin: String, text: String }],
+      default: undefined,
+    },
     manualSkills: { type: [String], default: undefined },
     codeApprovalMode: { type: String, enum: [...CODE_APPROVAL_MODES] },
+    codeApprovalModeSentAt: { type: Date },
     reasoningOverride: { type: reasoningOverrideSchema },
     openidSession: { type: String, select: false },
     sessionTarget: {
@@ -134,6 +140,7 @@ const queuedTurnSchema: Schema<IAgentQueuedTurnDocument> = new Schema(
       default: undefined,
     },
     expectedPredecessorCreatedAt: { type: Number, min: 0 },
+    afterStop: { type: Boolean },
     attempts: { type: Number, required: true, default: 0, min: 0 },
     availableAt: { type: Date, required: true },
     deliveryKey: { type: String, maxlength: 128 },
@@ -160,6 +167,7 @@ const queuedTurnSchema: Schema<IAgentQueuedTurnDocument> = new Schema(
     reconciliationClaimUntil: { type: Date },
     reconciliationAttempts: { type: Number, min: 0 },
     terminalReceipt: { type: terminalReceiptSchema },
+    waiting: { type: Boolean },
   },
   { timestamps: true },
 );

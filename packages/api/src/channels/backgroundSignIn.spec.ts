@@ -68,7 +68,7 @@ beforeAll(async () => {
     replSet: { count: 1 },
     instanceOpts: [{ args: ['--nounixsocket'] }],
   });
-  await mongoose.connect(mongo.getUri());
+  await mongoose.connect(mongo.getUri(), { autoIndex: false, autoCreate: false });
   createModels(mongoose);
   db = createMethods(mongoose);
   storage = createChannelRunStorage(mongoose);
@@ -138,7 +138,7 @@ beforeEach(async () => {
       credentialMode: 'per_user',
       revision: 'channel-revision',
       encryptedBotToken: 'xoxb-test',
-      slack: { teamId: 'T1', appId: 'A1', botUserId: 'UBOT' },
+      slack: { teamId: 'T1', appId: 'A1', botUserId: 'UBOT', appIdVerified: true },
     });
   });
   authority = createChannelAuthority({
@@ -195,7 +195,7 @@ beforeEach(async () => {
       revoke: jest.fn(),
     },
     flowSecret: 'secret',
-    redirectUri: 'https://chat.example.test/oauth/openid/callback',
+    getLogin: () => ({ redirectUri: 'https://chat.example.test/oauth/openid/callback' }),
     clientUrl: 'https://chat.example.test',
   });
 });

@@ -3,14 +3,18 @@ import { createChatExpirationDate, createFallbackRetentionDate } from '@librecha
 import {
   ContentTypes,
   EModelEndpoint,
+  TOOL_DISPATCHER_NAME,
   isAllDataRetention,
   isForcedTemporaryRetention,
 } from 'librechat-data-provider';
 import type {
+  IMessage,
   AppConfig,
+  FilePlace,
   ResponseTurnWrites,
   IAgentEventActorContextMeta,
 } from '@librechat/data-schemas';
+import type { PluginNote } from 'librechat-data-provider';
 import type { Response as HttpResponse } from 'express';
 import type { RequestHandler } from 'express';
 import type {
@@ -19,16 +23,23 @@ import type {
   Usage,
   ResponseAccounting,
   FunctionCallItem,
+  ResponseStatus,
+  ResponseSettings,
 } from './types';
 import type { TurnConversationRequest, ConversationWriteContext } from '~/conversations/save';
 import type { StoredResponseMessage, StoredResponseOutputLayout } from './persistence';
 import type { PersistedReply, ReplyAnnouncement } from '~/conversations/announce';
 import type { getLangfuseTraceMessageFields } from '~/langfuse/destinations';
+import type { GoogleThoughtSignatures } from '~/endpoints/google/signatures';
 import type { ConversationCodeEnvironmentDecision } from '~/code/decision';
 import type { AgentExecutionEnrollment } from '../remote/lifecycle';
 import type { ResponseReasoningReceipt } from './reasoning';
+import type { TurnContextRecord } from '../turnContext/pin';
 import type { McpIdentityAgent } from '../mcpIdentity';
+import type { SkillPrimeContentPart } from '../skills';
+import type { EventTrigger } from '../events/turn';
 import type { InternalMessage } from './service';
+import type { UsageRecord } from '../meter';
 import {
   ResponsePersistenceError,
   selectResponseHistory,
@@ -36,18 +47,29 @@ import {
   projectResponseInputContent,
   pendingResponseCalls,
 } from './persistence';
+import {
+  responseForwards,
+  responseCacheReset,
+  responseContextMeta,
+  responseSignatures,
+  responseUsageRecord,
+} from './types';
 import { resolveResponseMcpServerNames, resolveInputMcpServerNames } from '../mcpIdentity';
 import { resolvePersistableCodeEnvironmentDecision } from '~/code/decision';
+import { getContextUpdates, getTurnSentAt } from '../contextUpdates';
+import { getContentFilterError } from '~/middleware/contentFilter';
 import { getConversationWriteContext } from '~/conversations/save';
 import { captureResponseProjectionState } from './projectionState';
 import { isTemporaryTurn } from '~/conversations/retention';
 import { getPrivateResponseReasoning } from './reasoning';
+import { TURN_CONTEXT_SELECT } from '~/messages/history';
 import { sendResponsesErrorResponse } from './service';
 import { getSafeErrorMetadata } from '~/utils/errors';
 import { describeTextParts } from './annotations';
+import { pickReportedSettings } from './settings';
 import { storedClientToolCalls } from './stored';
 import { storedFinishReason } from './segments';
-import { responseContextMeta } from './types';
+import { submittedFiles } from './replayItem';
 
 /** Names the conversation of an agent that has no name. */
 export const UNTITLED_RESPONSE = 'Open Responses Conversation';
@@ -74,12 +96,53 @@ export function withResponsePersistenceErrors(handler: RequestHandler): RequestH
   };
 }
 
-export interface ResponseHistoryMessage extends StoredResponseMessage {
+/** What web chat stores beside the text of a person's message. */
+export interface WebMessageExtras {
+  files?: { file_id: string }[];
+  quotes?: string[];
+  trigger?: EventTrigger;
+  pluginContext?: PluginNote[];
+}
+
+/** Reads the extras of a stored message. */
+function readWebExtras({
+  files,
+  quotes,
+  trigger,
+}: Pick<IMessage, 'files' | 'quotes' | 'trigger'>): WebMessageExtras {
+  const known = (files ?? []).flatMap((file) =>
+    file != null &&
+    typeof file === 'object' &&
+    'file_id' in file &&
+    typeof file.file_id === 'string'
+      ? [{ file_id: file.file_id }]
+      : [],
+  );
+  return {
+    ...(known.length && { files: known }),
+    ...(quotes?.length && { quotes }),
+    ...(trigger && { trigger }),
+  };
+}
+
+export interface ResponseHistoryMessage
+  extends StoredResponseMessage,
+    Pick<
+      IMessage,
+      | 'files'
+      | 'quotes'
+      | 'trigger'
+      | 'pluginContext'
+      | 'contextUpdates'
+      | 'contextAnchor'
+      | 'tokenCount'
+    > {
   content?: unknown;
   metadata?: Record<string, unknown>;
   contextMeta?: Partial<IAgentEventActorContextMeta>;
   responseFileReplay?: string;
   expiredAt?: Date | null;
+  createdAt?: Date | string;
   isUserSubmitted?: boolean;
   userSubmittedPaths?: string[];
   userSubmittedMessageFieldPaths?: { path: string; field: string }[];
@@ -92,10 +155,19 @@ export type ForegroundHistoryMessage = InternalMessage &
     | 'isCreatedByUser'
     | 'text'
     | 'contextMeta'
+    | 'createdAt'
+    | 'metadata'
+    | 'tokenCount'
+    | 'contextUpdates'
+    | 'contextAnchor'
     | 'isUserSubmitted'
     | 'userSubmittedPaths'
     | 'userSubmittedMessageFieldPaths'
-  > & { pendingClientCalls?: FunctionCallItem[]; responseReasoning?: ResponseReasoningReceipt[] };
+  > &
+  WebMessageExtras & {
+    pendingClientCalls?: FunctionCallItem[];
+    responseReasoning?: ResponseReasoningReceipt[];
+  };
 
 const responseOrigin = z.object({ responseId: z.string(), callIds: z.array(z.string()).min(1) });
 
@@ -197,6 +269,8 @@ export async function loadForegroundResponseHistory(
     userId: string;
     previousResponseId?: string;
     ownBranch?: boolean;
+    /** Also reads what the messages announced to the model (`promptCache.stableContext`). */
+    withContext?: boolean;
   },
   deps: {
     getMessages: (
@@ -210,8 +284,11 @@ export async function loadForegroundResponseHistory(
   },
 ): Promise<ForegroundHistoryMessage[]> {
   try {
+    const query = { conversationId: input.conversationId, user: input.userId };
     const messages = selectResponseHistory(
-      (await deps.getMessages({ conversationId: input.conversationId, user: input.userId })) ?? [],
+      (await (input.withContext
+        ? deps.getMessages(query, TURN_CONTEXT_SELECT)
+        : deps.getMessages(query))) ?? [],
       input.previousResponseId,
       input.ownBranch,
     );
@@ -284,8 +361,20 @@ export async function loadForegroundResponseHistory(
         ...(message.contextMeta &&
           !message.isUserSubmitted &&
           !message.isCreatedByUser && { contextMeta: message.contextMeta }),
+        ...(message.metadata?.thoughtSignatures != null && {
+          metadata: { thoughtSignatures: message.metadata.thoughtSignatures },
+        }),
         messageId: message.messageId,
         isCreatedByUser: message.isCreatedByUser === true,
+        ...(message.createdAt && { createdAt: message.createdAt }),
+        ...(message.isCreatedByUser && !message.isUserSubmitted && readWebExtras(message)),
+        ...(input.withContext && {
+          tokenCount: message.tokenCount,
+          contextUpdates: message.contextUpdates,
+          contextAnchor: message.contextAnchor,
+        }),
+        ...(message.isCreatedByUser &&
+          message.pluginContext?.length && { pluginContext: message.pluginContext }),
         ...(message.text !== undefined && { text: message.text }),
         ...(typeof message.isUserSubmitted === 'boolean' && {
           isUserSubmitted: message.isUserSubmitted,
@@ -309,13 +398,18 @@ export function projectStoredResponseMessage(
   privateReasoning: ResponseReasoningReceipt[] = getPrivateResponseReasoning(response),
   /** The API key that receives this answer. */
   keyId?: string,
+  /** The skills that the person picked for this turn, shown before the answer as in web chat. */
+  skillCards?: readonly SkillPrimeContentPart[],
 ): ReturnType<typeof projectResponseMessage> & {
   parentMessageId: string;
   contextMeta?: IAgentEventActorContextMeta;
-  metadata: {
+  metadata: UsageRecord & {
+    promptCacheReset?: string[];
+    thoughtSignatures?: GoogleThoughtSignatures;
     responseReceipt: Pick<Response, 'accounting' | 'usage' | 'status' | 'error' | 'background'> & {
       keyId?: string;
       toolsJson?: string;
+      settings?: Partial<ResponseSettings>;
       incompleteDetails?: Response['incomplete_details'];
       previousResponseId: Response['previous_response_id'];
       createdAt: number;
@@ -325,14 +419,24 @@ export function projectStoredResponseMessage(
   };
 } {
   const pending = pendingResponseCalls(response);
+  const message = projectResponseMessage(response, mcpServerNames);
+  const settings = pickReportedSettings(response);
+  if (skillCards) message.content.unshift(...skillCards);
+  // The chat says why it ended, as after a failed answer there.
+  if (response.status === 'failed' && response.error)
+    message.content.push({ type: ContentTypes.ERROR, error: response.error.message });
   return {
-    ...projectResponseMessage(response, mcpServerNames),
+    ...message,
     ...(response[responseContextMeta] && { contextMeta: response[responseContextMeta] }),
     parentMessageId,
     metadata: {
+      ...(response[responseCacheReset] && { promptCacheReset: response[responseCacheReset] }),
+      ...(response[responseSignatures] && { thoughtSignatures: response[responseSignatures] }),
+      ...response[responseUsageRecord],
       responseReceipt: {
         ...(keyId && { keyId }),
         ...(response.tools?.length && { toolsJson: JSON.stringify(response.tools) }),
+        ...(settings && { settings }),
         outputLayout: response.output
           .flatMap((item): StoredResponseOutputLayout[] => {
             const cut = item.status === 'incomplete' && { status: item.status };
@@ -354,6 +458,9 @@ export function projectStoredResponseMessage(
                       ...(item.type === 'function_call' && pending.has(item.call_id)
                         ? { pendingClientTool: true }
                         : {}),
+                      ...(item.type === 'function_call' &&
+                        item.name !== TOOL_DISPATCHER_NAME &&
+                        response[responseForwards]?.has(item.call_id) && { forwarded: true }),
                     }),
               },
             ];
@@ -386,8 +493,14 @@ export async function saveForegroundResponseInputs<WriteContext>(
   input: {
     context: WriteContext;
     conversationId: string;
-    messages: (InternalMessage & { messageId: string; parentMessageId: string })[];
+    messages: (InternalMessage & {
+      messageId: string;
+      parentMessageId: string;
+      pluginContext?: PluginNote[];
+    })[];
     agentId: string;
+    /** The turn, when its prompt can state when its messages were sent. */
+    turn?: Parameters<typeof getTurnSentAt>[0];
     mcpServerNamesByIndex?: ReadonlyArray<Readonly<Record<string, string>> | undefined>;
   },
   deps: {
@@ -405,18 +518,27 @@ export async function saveForegroundResponseInputs<WriteContext>(
           responseClientToolOrigin?: InternalMessage['clientToolOrigin'];
         };
         text: string;
+        pluginContext?: PluginNote[];
         content: Exclude<InternalMessage['content'], string>;
         sender: string;
         endpoint: string;
         model: string;
       },
-      options: { context: string; responseFileReplay?: string },
+      options: {
+        context: string;
+        responseFileReplay?: string;
+        namedFiles?: readonly FilePlace[];
+        createdAtOnInsert?: Date;
+        contextUpdates?: IMessage['contextUpdates'];
+      },
     ) => Promise<unknown>;
   },
 ): Promise<void> {
   for (let index = 0; index < input.messages.length; index++) {
     const message = input.messages[index];
     const mcpServerNames = input.mcpServerNamesByIndex?.[index];
+    const sentAt = getTurnSentAt(input.turn, index);
+    const contextUpdates = getContextUpdates(input.turn, message.messageId);
     await requireResponseStorageWrite(
       deps.saveMessage(
         input.context,
@@ -441,13 +563,17 @@ export async function saveForegroundResponseInputs<WriteContext>(
                   message.clientToolOrigin,
                   mcpServerNames,
                 ),
+          ...(message.pluginContext?.length && { pluginContext: message.pluginContext }),
           sender: inputSenders[message.role],
           endpoint: EModelEndpoint.agents,
           model: input.agentId,
         },
         {
           context: 'Responses API - save response input',
+          ...(sentAt && { createdAtOnInsert: sentAt }),
+          ...(contextUpdates && { contextUpdates }),
           ...(message.responseFileReplay && { responseFileReplay: message.responseFileReplay }),
+          ...(message[submittedFiles] && { namedFiles: message[submittedFiles] }),
         },
       ),
       { messageId: message.messageId, conversationId: input.conversationId },
@@ -474,10 +600,13 @@ interface ForegroundTerminalFrame<Saved> {
 /** What saves a turn and announces its reply, known before the run has any output. */
 export type OpenResponseTurn = Required<
   Pick<ForegroundTerminalFrame<unknown>, 'prepare' | 'afterCommit'>
->;
+> & {
+  /** Stores the turn of a run that failed, in a conversation that is written while it is answered. */
+  saveFailed: (error: unknown) => Promise<void>;
+};
 
 export interface ForegroundResponseTerminal<Saved> {
-  /** Names the turn of a run that starts now, so that its output is kept if it is stopped. */
+  /** Names the turn of a run that starts now, so that it is kept if it is stopped or fails. */
   open: (turn: OpenResponseTurn) => void;
   onSettlementError: (error: unknown) => void;
   beforeSettle: (
@@ -497,6 +626,8 @@ export interface ResponseTerminalCompletion<Execution = AgentExecutionEnrollment
   /** Keeps the output of a run that was stopped, while the provider still owns cleanup, and with
    *  `prepareTurn` its turn in the conversation. */
   prepareStopped: (prepareTurn?: OpenResponseTurn['prepare']) => Promise<void>;
+  /** Keeps the output and the turn of a run that failed, for the end that `afterSettle` stores. */
+  keepFailed: (error: unknown, prepareTurn: OpenResponseTurn['prepare']) => Promise<void>;
   afterSettle: (execution: Execution, error: unknown) => Promise<Response | void>;
 }
 
@@ -536,11 +667,12 @@ export function createResponseTerminal<
   logger: Diagnostics;
   completion?: ResponseTerminalCompletion<Execution>;
 }): Omit<ForegroundResponseTerminal<Saved>, 'afterSettle'> & {
-  afterSettle: (execution: Execution, error: unknown) => Promise<void>;
+  afterSettle: (execution: Execution, error: unknown) => Promise<ResponseStatus | void>;
 } {
   let staged: ForegroundTerminalFrame<Saved> | undefined;
   let opened: OpenResponseTurn | undefined;
   let stopped = false;
+  let keptFailure = false;
   let phase: 'open' | 'staged' | 'prepared' | 'done' = 'open';
   const fail = (cancelled = false): void => {
     const frame = staged;
@@ -624,7 +756,29 @@ export function createResponseTerminal<
         );
         return;
       }
-      if (!staged) return;
+      if (!staged) {
+        if (error == null || execution.signal.aborted || !opened) return;
+        if (!completion && requestedStore !== true) return;
+        // What the content policy refuses is not stored, as in web chat.
+        if (getContentFilterError(error)) return;
+        const kept = completion
+          ? completion.keepFailed(error, opened.prepare)
+          : opened.saveFailed(error);
+        execution.track(
+          kept.then(
+            () => {
+              keptFailure = true;
+            },
+            (saveError) => {
+              logger.error(
+                '[Responses API] Error keeping a failed turn',
+                getSafeErrorMetadata(saveError),
+              );
+            },
+          ),
+        );
+        return;
+      }
       if (phase !== 'staged') throw new Error('Response persistence was already prepared');
       phase = 'prepared';
       context.stored = false;
@@ -638,13 +792,13 @@ export function createResponseTerminal<
       // Account/conversation cleanup must still see this generation until all data writes finish.
       execution.track(persist(staged));
     },
-    async afterSettle(execution: Execution, error: unknown): Promise<void> {
+    async afterSettle(execution: Execution, error: unknown): Promise<ResponseStatus | void> {
       if (completion) {
         const canonical = await completion.afterSettle(execution, error);
         // A run that was stopped before it wrote anything has no reply to announce.
         const afterCommit = stopped
           ? canonical?.output.length && opened?.afterCommit
-          : staged?.afterCommit;
+          : (staged ?? (keptFailure ? opened : undefined))?.afterCommit;
         if (canonical && afterCommit) {
           try {
             await afterCommit(canonical);
@@ -657,7 +811,7 @@ export function createResponseTerminal<
         }
         staged = undefined;
         phase = 'done';
-        return;
+        return canonical ? canonical.status : undefined;
       }
       if (!staged) return;
       if (phase !== 'prepared' || error != null || execution.terminalOutcome !== 'complete') {
@@ -705,7 +859,7 @@ export interface ResponsePersistenceDependencies {
   saveMessage: (
     context: ConversationWriteContext,
     message: InputMessage | OutputMessage,
-    options: { context: string },
+    options: { context: string; createdAtOnInsert?: Date },
   ) => Promise<StoredReply | null>;
   saveConvo: (
     context: ConversationWriteContext,
@@ -746,8 +900,14 @@ export interface ResponseStageInput {
   mcpIdentityRoots?: readonly (McpIdentityAgent | null | undefined)[];
   mcpServerNames?: ReadonlyMap<string, string> | Readonly<Record<string, string>>;
   clientToolNames?: ReadonlySet<string>;
+  /** The skills that the person picked for this turn, which the next one reads again. */
+  skillCards?: readonly SkillPrimeContentPart[];
+  /** What this turn told the model and the next one starts from. */
+  turnContext?: TurnContextRecord;
   /** The files the run made, once they are saved; nothing when it made none. */
   files?: () => Promise<unknown[] | undefined>;
+  /** Whether the messages of the turn are stored already. Nothing when no write of them began. */
+  asked?: () => Promise<boolean> | undefined;
   /** Told once the turn is in its conversation, finished or paused. Must not throw. */
   onStored?: (response: Response) => void;
   transport:
@@ -771,6 +931,10 @@ export interface ResponseTurnIntent {
     clientToolOrigin?: InternalMessage['clientToolOrigin'];
     responseFileReplay?: string;
     mcpServerNames?: Record<string, string>;
+    /** When it was sent, if the prompt states that. Absent in older intents. */
+    sentAt?: string;
+    /** The changes that the prompt announced with it. Absent in older intents. */
+    contextUpdates?: IMessage['contextUpdates'];
   }[];
   parentMessageId: string;
   mcpServerNames?: Record<string, string>;
@@ -786,6 +950,7 @@ export interface ResponseTurnIntent {
     langfuseRunId?: string;
   };
   visibleOutputTokens?: number;
+  skillCards?: readonly SkillPrimeContentPart[];
   attachments?: unknown[];
 }
 
@@ -803,7 +968,10 @@ export function createResponsePersistence(
     mcpIdentityRoots,
     mcpServerNames,
     clientToolNames,
+    skillCards,
+    turnContext,
     files,
+    asked,
   }: Omit<ResponseStageInput, 'terminal' | 'response' | 'transport' | 'onStored'>,
   deps: ResponsePersistenceDependencies,
 ) {
@@ -849,6 +1017,9 @@ export function createResponsePersistence(
       model: agent.model,
     };
   };
+  /** Without its anchor the next turn starts from a new one, which costs a prompt cache but no
+   *  answer, so a failure, which is logged, does not fail the turn. */
+  const storeAnchor = async () => turnContext?.storeAnchor().catch(() => undefined);
   return {
     /** `saved`: the questions and files of the turn are stored already, as after a pause. */
     async prepare(result: Response, { saved = false }: { saved?: boolean } = {}): Promise<string> {
@@ -874,8 +1045,12 @@ export function createResponsePersistence(
         projectionState: captureResponseProjectionState(result),
         inputs: inputs.map((message, index) => {
           const inputServerNames = inputServerNamesByIndex?.[index];
+          const sentAt = getTurnSentAt(request, index);
+          const contextUpdates = getContextUpdates(request, message.messageId);
           return {
             index,
+            ...(contextUpdates && { contextUpdates }),
+            ...(sentAt && { sentAt: sentAt.toISOString() }),
             ...(message.responseFileReplay && { responseFileReplay: message.responseFileReplay }),
             messageId: message.messageId,
             parentMessageId: message.parentMessageId,
@@ -907,11 +1082,13 @@ export function createResponsePersistence(
           agentId: agent.id,
         }),
         visibleOutputTokens,
+        ...(skillCards && { skillCards }),
         ...(attachments && { attachments }),
       };
       return JSON.stringify(intent);
     },
-    async announceCanonical(result: Response): Promise<void> {
+    async completeCanonical(result: Response): Promise<void> {
+      await storeAnchor();
       await deps.announceReply({
         userId: request.user?.id,
         conversationId,
@@ -923,6 +1100,7 @@ export function createResponsePersistence(
             resolveOutputServerNames(result),
             undefined,
             keyId,
+            skillCards,
           ),
           isTemporary: isTemporaryTurn(request),
         },
@@ -930,6 +1108,7 @@ export function createResponsePersistence(
       });
     },
     async saveConversation(): Promise<void> {
+      await asked?.();
       await requireResponseStorageWrite(
         deps.saveConvo(context, conversationFields(), {
           context: 'Responses API - save conversation',
@@ -941,16 +1120,19 @@ export function createResponsePersistence(
       );
     },
     async saveInput(): Promise<void> {
+      if (await asked?.()) return;
       await saveForegroundResponseInputs(
         {
           context,
           conversationId,
           messages,
           agentId,
+          turn: request,
           ...(inputServerNamesByIndex ? { mcpServerNamesByIndex: inputServerNamesByIndex } : {}),
         },
         { saveMessage: deps.saveMessage },
       );
+      await storeAnchor();
     },
     async saveOutput(result: Response): Promise<StoredReply> {
       const attachments = await files?.();
@@ -970,6 +1152,7 @@ export function createResponsePersistence(
               resolveOutputServerNames(result),
               undefined,
               keyId,
+              skillCards,
             ),
             isCreatedByUser: false,
             ...traceFields,
@@ -1014,7 +1197,7 @@ export function stageResponseResult(
     prepare: (result) => persistence.prepare(result),
     afterCommit: async (result) => {
       onStored?.(result);
-      await persistence.announceCanonical(result);
+      await persistence.completeCanonical(result);
     },
     afterStore: async (saved) => {
       onStored?.(response);

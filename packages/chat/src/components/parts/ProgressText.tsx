@@ -1,4 +1,4 @@
-import { useCallback, useRef } from 'react';
+import { useCallback, useContext, useRef } from 'react';
 import { useStore } from 'jotai';
 import { ChevronDown } from 'lucide-react';
 import { isReportableRunStepDuration } from 'librechat-data-provider';
@@ -11,13 +11,16 @@ import {
   PopoverTrigger,
   disclosureChevronVariants,
 } from '@librechat/client';
-import type { ReactElement, ReactNode, RefObject } from 'react';
+import type { ReactElement, ReactNode, Ref } from 'react';
 import type { ToolCallPhase } from '../../core/parts/toolCallPhase';
 import { PROGRESS_TEXT_CONTENT, PROGRESS_TEXT_WRAPPER, ROW_GLYPH_SLOT } from './rows';
+import { ToolDisclosureKeyContext } from '../../react/parts/disclosure';
 import { getRunStepDurationLabels } from '../messages/duration';
 import { phaseReceipts } from '../../react/stream/receipt';
+import { useKeptFocus } from '../../react/parts/memory';
 import { ElapsedTimer } from '../messages/Elapsed';
 import { useToolPreparation } from './preparation';
+import { QuietNote, useToolNote } from './note';
 import CancelledIcon from './CancelledIcon';
 import { useFailedReveal } from './reveal';
 
@@ -34,7 +37,7 @@ const Wrapper = ({
   children,
 }: {
   popover: boolean;
-  rootRef: RefObject<HTMLDivElement>;
+  rootRef: Ref<HTMLDivElement>;
   children: ReactNode;
 }): ReactElement => {
   if (popover) {
@@ -137,6 +140,8 @@ export default function ProgressText({
   }
   const localPhaseStart = receivedAt ?? phaseTimer.current?.receivedAt;
   const rootRef = useRef<HTMLDivElement>(null);
+  const partKey = useContext(ToolDisclosureKeyContext);
+  const setRoot = useKeptFocus(partKey == null ? undefined : `row:${partKey}`, rootRef);
   /** A header above asked for its failures. This control is the disclosure
    *  every card renders, so answering here reaches a failed bash, code,
    *  memory or file card the same as a generic one: open through the card's
@@ -169,7 +174,8 @@ export default function ProgressText({
   const text = isRunning ? (authText ?? preparationText ?? inProgressText) : finishedText;
   const icon = phase === 'cancelled' ? <CancelledIcon /> : (iconProp ?? null);
   const showShimmer = isRunning;
-  const errorSuffix = phase === 'failed' ? localize('com_ui_tool_failed') : undefined;
+  const note = useToolNote();
+  const errorSuffix = phase === 'failed' ? (note ?? localize('com_ui_tool_failed')) : undefined;
   const hasSubtitle = keepEmptySubtitle ? subtitle != null : Boolean(subtitle);
   /**
    * Shown only on a settled, successful card. While the step is still running
@@ -218,7 +224,7 @@ export default function ProgressText({
         ];
 
   return (
-    <Wrapper popover={popover} rootRef={rootRef}>
+    <Wrapper popover={popover} rootRef={setRoot}>
       <Button
         type="button"
         variant="disclosure"
@@ -261,6 +267,7 @@ export default function ProgressText({
         {errorSuffix && (
           <span className="text-status-error shrink-0 font-normal">· {verdict || errorSuffix}</span>
         )}
+        {phase === 'completed' && note && <QuietNote>{note}</QuietNote>}
         {/* Pinned to the row's end so every row's time and chevron line up. */}
         <span className="ms-auto flex shrink-0 items-center gap-2">
           {timer}

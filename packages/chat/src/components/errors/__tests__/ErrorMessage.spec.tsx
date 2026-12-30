@@ -2,7 +2,12 @@
  * @jest-environment jsdom
  */
 import { fireEvent, render, screen } from '@testing-library/react';
-import { EModelEndpoint, ErrorTypes, ViolationTypes } from 'librechat-data-provider';
+import {
+  APPROVAL_EXPIRED_ERROR,
+  EModelEndpoint,
+  ErrorTypes,
+  ViolationTypes,
+} from 'librechat-data-provider';
 import type { Agent, TEndpointsConfig, TMessage } from 'librechat-data-provider';
 import type { MessagePartsHost, SetKeyDialogProps } from '../../../react/host';
 import type { ErrorEnvironment } from '../../../core/errors';
@@ -34,6 +39,13 @@ function draw(node: React.ReactNode, host: Partial<MessagePartsHost> = {}) {
 const text = (payload: Record<string, unknown>) => JSON.stringify(payload);
 
 describe('an error with no host members', () => {
+  it('says in its own words that a request expired, naming no provider', () => {
+    draw(<ErrorText text={APPROVAL_EXPIRED_ERROR} message={row} />);
+
+    expect(screen.getByText('This request expired before it was answered.')).toBeInTheDocument();
+    expect(screen.queryByText(/could not complete|provider/i)).not.toBeInTheDocument();
+  });
+
   it('states a key failure in the generic sentence and offers no fix', () => {
     draw(<ErrorText text={text({ type: ErrorTypes.NO_USER_KEY })} message={row} />);
 
@@ -163,6 +175,27 @@ describe('an error with the host members', () => {
   });
 });
 
+describe('a failure LibreChat raised itself', () => {
+  const message = 'Agent "Helper" is configured to use MCP tools, but none are available.';
+  const failure = text({
+    type: 'host_error',
+    code: 'AGENT_EXPECTED_MCP_TOOLS_UNAVAILABLE',
+    message,
+  });
+
+  it.each([
+    ['at the start of a turn', failure],
+    ['inside a run', `An error occurred while processing the request: ${failure}`],
+    ['on a refused start', getStreamStartFailureText({ error: failure })],
+  ])('names no provider %s', (_when, stored) => {
+    draw(<ErrorText text={stored} message={row} />);
+
+    expect(screen.getByText('This request could not be completed.')).toBeInTheDocument();
+    expect(screen.getByText(message)).toBeInTheDocument();
+    expect(screen.queryByText(/OpenAI|provider/)).not.toBeInTheDocument();
+  });
+});
+
 describe('error text', () => {
   it('shows a content-filter block with its rule label, not as a provider failure', () => {
     /* The body `contentFilterBlockResponse` answers a filtered chat start with. */
@@ -184,6 +217,54 @@ describe('error text', () => {
     ).toBeInTheDocument();
     expect(screen.queryByText(/could not complete this request/)).not.toBeInTheDocument();
     expect(screen.queryByText('content_filter_block')).not.toBeInTheDocument();
+  });
+
+  it.each([
+    [{ rule: 'payment_card' }, 'Found: payment card number. Remove it and try again.'],
+    [{ rule: 'phone_north_america' }, 'Found: phone number. Remove it and try again.'],
+    [{ label: 'project name' }, 'Found: project name. Remove it and try again.'],
+    [
+      { rule: 'private-text' },
+      'Private details could not be protected. Nothing was sent to the model.',
+    ],
+    [{ rule: 'constructor' }, 'The sentence of the server.'],
+    [{}, 'The sentence of the server.'],
+  ])('says in the language of the reader what was found: %j', (found, sentence) => {
+    const block = getStreamStartFailureText({
+      error: 'content_filter_block',
+      message: 'The sentence of the server.',
+      ...found,
+    });
+    draw(<ErrorText text={block} message={row} />);
+
+    expect(screen.getByText(sentence)).toBeInTheDocument();
+  });
+
+  it.each([
+    ['the text a failed run keeps', (text: string) => text],
+    ['a failed start that carries it', (error: string) => getStreamStartFailureText({ error })],
+  ])('says that a run was stopped, not that its message was not sent: %s', (_name, wrap) => {
+    const text = wrap(
+      JSON.stringify({
+        error: 'content_filter_block',
+        message: 'Submitted content contains a phone number. Remove it and try again.',
+        source: 'memory',
+        field: 'value',
+        rule: 'phone_international',
+        started: true,
+      }),
+    );
+    draw(<ErrorText text={text} message={row} />);
+
+    expect(screen.getByText('This response was stopped by a content filter.')).toBeInTheDocument();
+    expect(screen.getByText('Found: phone number. Remove it and try again.')).toBeInTheDocument();
+  });
+
+  it('shows the sentence that an older server kept of a refused run', () => {
+    const text = 'Submitted content contains a phone number. Remove it and try again.';
+    draw(<ErrorText text={text} message={row} />);
+
+    expect(screen.getByText(text, { exact: false })).toBeInTheDocument();
   });
 
   it('says a chat start refused for its agent is an access problem, not a provider failure', () => {
@@ -332,6 +413,97 @@ describe('error text', () => {
 
     const action = screen.getByRole('button');
     expect(action).toHaveClass('max-w-full', 'whitespace-normal', 'h-auto');
+  });
+
+  it('names a remote A2A or coding runtime agent instead of its unused stored provider', () => {
+    const a2aAgent = {
+      id: 'agent_a2a',
+      name: 'Atlas Live A2A',
+      provider: 'openAI',
+      model: 'gpt-x',
+      runtime: 'a2a',
+    } as unknown as Agent;
+    const codingAgent = {
+      id: 'agent_coding',
+      name: 'Codex Runner',
+      provider: 'openAI',
+      model: 'gpt-x',
+      runtime: 'other',
+    } as unknown as Agent;
+    const unnamedA2A = {
+      id: 'agent_a2a_unnamed',
+      name: '  ',
+      provider: 'openAI',
+      model: 'gpt-x',
+      runtime: 'a2a',
+    } as unknown as Agent;
+    const normalAgent = {
+      id: 'agent_normal',
+      name: 'Local Helper',
+      provider: 'openAI',
+      model: 'gpt-x',
+    } as Agent;
+    const agentsMap = {
+      agent_a2a: a2aAgent,
+      agent_coding: codingAgent,
+      agent_a2a_unnamed: unnamedA2A,
+      agent_normal: normalAgent,
+    };
+    const host = {
+      useErrorEnvironment: () => environment({ agentsMap, savedAgents: agentsMap }),
+      renderSetKeyDialog: () => <div role="dialog">key dialog</div>,
+    };
+
+    const reason = 'The run stopped before it finished';
+    const { rerender } = draw(
+      <ErrorText text={reason} message={{ endpoint: EModelEndpoint.agents, model: 'agent_a2a' }} />,
+      host,
+    );
+    expect(screen.getByText('Atlas Live A2A could not complete this request.')).toBeInTheDocument();
+    expect(screen.queryByText(/OpenAI/)).not.toBeInTheDocument();
+
+    rerender(
+      <MessagePartsHostProvider host={createMessagePartsHost(host)}>
+        <ErrorText
+          text={reason}
+          message={{ endpoint: EModelEndpoint.agents, model: 'agent_coding' }}
+        />
+      </MessagePartsHostProvider>,
+    );
+    expect(screen.getByText('Codex Runner could not complete this request.')).toBeInTheDocument();
+    expect(screen.queryByText(/OpenAI/)).not.toBeInTheDocument();
+
+    rerender(
+      <MessagePartsHostProvider host={createMessagePartsHost(host)}>
+        <ErrorText
+          text={reason}
+          message={{ endpoint: EModelEndpoint.agents, model: 'agent_a2a_unnamed' }}
+        />
+      </MessagePartsHostProvider>,
+    );
+    expect(screen.getByText('The remote agent could not complete the task.')).toBeInTheDocument();
+    expect(screen.queryByText(/OpenAI/)).not.toBeInTheDocument();
+
+    rerender(
+      <MessagePartsHostProvider host={createMessagePartsHost(host)}>
+        <ErrorText
+          text={text({ type: ErrorTypes.NO_USER_KEY })}
+          message={{ endpoint: EModelEndpoint.agents, model: 'agent_a2a' }}
+        />
+      </MessagePartsHostProvider>,
+    );
+    expect(screen.getByText('An API key is required to send messages.')).toBeInTheDocument();
+    expect(screen.queryByRole('button')).not.toBeInTheDocument();
+
+    rerender(
+      <MessagePartsHostProvider host={createMessagePartsHost(host)}>
+        <ErrorText
+          text={reason}
+          message={{ endpoint: EModelEndpoint.agents, model: 'agent_normal' }}
+        />
+      </MessagePartsHostProvider>,
+    );
+    expect(screen.getByText('OpenAI could not complete this request.')).toBeInTheDocument();
   });
 });
 

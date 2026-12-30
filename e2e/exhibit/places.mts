@@ -121,16 +121,34 @@ export const placeFixtures: Record<string, Fixture> = {
     placeOf('last'),
   ]),
   misspelt: page('Misspelt', [placeOf('note')], { names: ['nota'] }),
-  /** Makes the same places over and over, and then some of its own making. */
+  /**
+   * Makes the same places over and over, and then some of its own making. Three of four go only
+   * once they have loaded, so LibreChat has heard of more of them than may be open at once. Among
+   * so many, WebKit now and then never starts to load one, so that one goes after a while.
+   */
   greedy: page('Greedy', [placeOf('note'), placeOf('secret')], {
     script: `(async () => {
       const main = document.querySelector('main');
-      for (let i = 0; i < 200; i++) {
+      const pause = () => new Promise((resolve) => setTimeout(resolve, 20));
+      const frameOf = (place) => place.shadowRoot.querySelector('iframe');
+      let loaded = 0;
+      const load = (place) => new Promise((resolve) => {
+        const timer = setTimeout(resolve, 5000);
+        frameOf(place).addEventListener('load', () => {
+          clearTimeout(timer);
+          document.body.dataset.loaded = ++loaded;
+          resolve();
+        }, { once: true });
+      });
+      while (!frameOf(document.querySelector('librechat-artifact'))) await pause();
+      for (let i = 0; i < 100; i++) {
         const place = document.createElement('librechat-artifact');
         place.setAttribute('name', i % 2 ? 'note' : 'secret');
+        document.body.dataset.made = i + 1;
         main.append(place);
-        await new Promise((resolve) => setTimeout(resolve, 20));
-        if (i < 198) place.remove();
+        if (i % 4) await load(place);
+        await pause();
+        if (i < 98) place.remove();
       }
       const forge = (i) => '<script>const { port2 } = new MessageChannel();' +
         'top.postMessage({ method: "exhibit/embed", params: { ticket: "made-up-' + i + '", name: "note" } }, "*", [port2]);<' + '/script>';
@@ -138,7 +156,7 @@ export const placeFixtures: Record<string, Fixture> = {
         const frame = document.createElement('iframe');
         frame.srcdoc = forge(i);
         document.body.append(frame);
-        await new Promise((resolve) => setTimeout(resolve, 20));
+        await pause();
       }
       document.title = 'done';
       document.querySelector('h1').textContent = 'done';

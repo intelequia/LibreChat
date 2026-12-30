@@ -2,9 +2,11 @@ import { useMemo } from 'react';
 import { History } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import {
+  Alert,
   EmptyState,
   Button,
   Checkbox,
+  Chip,
   ControlCombobox,
   Input,
   Label,
@@ -28,18 +30,19 @@ import {
   ranWithoutTools,
   replyLabel,
   runLabel,
-  runLabels,
   runReason,
 } from '~/components/SidePanel/Agents/Events/labels';
 import { WorkspaceFields } from '~/components/SidePanel/Agents/Events/Workspaces';
 import { ConnectionLabel, ProviderIcon } from '~/components/Events/Provider';
 import Conditions from '~/components/SidePanel/Agents/Events/Conditions';
+import { eventLabelOf, followOnlyNote, replyNote } from './eventForm';
 import GuardedLink from '~/components/Workspace/Page/GuardedLink';
+import { RowHead } from '~/components/Workspace/Page/Section';
 import { activityHref } from '~/components/Workspace/paths';
 import { useEventRuns } from '~/data-provider/Events';
 import { useClockFormat, useLocalize } from '~/hooks';
-import { eventLabelOf, replyNote } from './eventForm';
-import { cn, getMessageTimestamp } from '~/utils';
+import { getMessageTimestamp } from '~/utils';
+import { classifyRun } from './activityRows';
 
 export type EventFormModel = ReturnType<typeof useEventForm>;
 
@@ -64,7 +67,7 @@ export function EventConnectionField({
     [f.connectionItems],
   );
 
-  if (!f.isNew) {
+  if (!f.isNew && !f.replacing) {
     const status = f.choice?.status;
     return (
       <div className="border-border-light bg-surface-secondary flex items-center gap-2 rounded-lg border px-3 py-2">
@@ -72,47 +75,50 @@ export function EventConnectionField({
           <ConnectionLabel connection={f.choice} />
         </span>
         {f.choice != null && (
-          <span
-            className={cn(
-              'shrink-0 rounded-full px-2 py-0.5 text-xs font-medium',
-              status === 'suspended'
-                ? 'bg-status-warning-subtle text-status-warning'
-                : 'bg-status-success-subtle text-status-success',
-            )}
-          >
+          <Chip tone={status === 'suspended' ? 'warning' : 'success'} className="shrink-0">
             {localize(
               status === 'suspended'
                 ? 'com_ui_events_connection_suspended'
                 : 'com_ui_automations_connected',
             )}
-          </span>
+          </Chip>
         )}
       </div>
     );
   }
 
+  const hint = f.current?.enabled
+    ? 'com_ui_events_replace_connection'
+    : 'com_ui_events_replace_paused';
   return (
-    <div className="flex flex-col gap-1.5">
-      <Label htmlFor={`${id}-connection`} variant="secondary">
-        {localize('com_ui_events_connection')}
-      </Label>
-      <ControlCombobox
-        selectedValue={f.connection}
-        displayValue={items.find((item) => item.value === f.connection)?.label ?? ''}
-        selectPlaceholder={localize('com_ui_events_connection_pick')}
-        searchPlaceholder={localize('com_ui_events_connection_pick')}
-        setValue={f.setConnection}
-        items={items}
-        ariaLabel={localize('com_ui_events_connection')}
-        selectId={`${id}-connection`}
-        isCollapsed={false}
-        showCarat={true}
-        placement="bottom-start"
-        portal={portal}
-        matchTriggerWidth={true}
-        variant="field"
-      />
-    </div>
+    <>
+      {f.replacing && (
+        <Alert variant="warning">
+          {localize(items.length === 0 ? 'com_ui_events_connect_first' : hint)}
+        </Alert>
+      )}
+      <div className="flex flex-col gap-1.5">
+        <Label htmlFor={`${id}-connection`} variant="secondary">
+          {localize('com_ui_events_connection')}
+        </Label>
+        <ControlCombobox
+          selectedValue={f.replacing && f.choice == null ? '' : f.connection}
+          displayValue={items.find((item) => item.value === f.connection)?.label ?? ''}
+          selectPlaceholder={localize('com_ui_events_connection_pick')}
+          searchPlaceholder={localize('com_ui_events_connection_pick')}
+          setValue={f.setConnection}
+          items={items}
+          ariaLabel={localize('com_ui_events_connection')}
+          selectId={`${id}-connection`}
+          isCollapsed={false}
+          showCarat={true}
+          placement="bottom-start"
+          portal={portal}
+          matchTriggerWidth={true}
+          variant="field"
+        />
+      </div>
+    </>
   );
 }
 
@@ -216,7 +222,13 @@ export function EventConditionsFields({
             {localize('com_ui_events_filters')}
           </legend>
           {f.shape.filters.map((key) => {
-            const note: TranslationKeys | undefined = filterNotes[key];
+            const note: TranslationKeys | undefined =
+              key === 'repositories' &&
+              f.choice?.kind === 'github_token' &&
+              f.actors === 'write' &&
+              f.filters[key]?.includes('/*')
+                ? 'com_ui_events_private_organization'
+                : filterNotes[key];
             return (
               <div key={key} className="space-y-1">
                 <Label htmlFor={`${id}-${key}`} variant="secondary">
@@ -267,6 +279,15 @@ export function EventDeliveryFields({
   readOnly: boolean;
 }) {
   const localize = useLocalize();
+  const agentEntry = f.current?.madeBy === 'agent';
+  /** The agent's own entry only ever adds to the chats that follow: nothing to choose. */
+  const follows = agentEntry && f.current?.group?.only === true;
+  const onlyNote = followOnlyNote({
+    followable: f.shape.watch,
+    only: f.only,
+    watch: f.watch,
+    agentEntry,
+  });
   return (
     <div className="flex flex-col gap-4">
       {f.shape.codeWorkspaces === true && f.agentId !== '' && (
@@ -297,11 +318,12 @@ export function EventDeliveryFields({
         </div>
       )}
 
-      {f.groups != null && f.group != null && (
+      {f.groups != null && f.group != null && !follows && (
         <fieldset
           data-testid="event-group"
           className="space-y-2"
-          aria-describedby={`${id}-group-note`}
+          /* While only followed chats get events, what a grouping starts is not true. */
+          aria-describedby={f.group.only === true ? undefined : `${id}-group-note`}
         >
           <legend className="text-text-primary text-xs font-medium">
             {localize('com_ui_events_group')}
@@ -319,7 +341,7 @@ export function EventDeliveryFields({
             }))}
             wrap
           />
-          {f.groups.includes(f.group.by) && (
+          {f.group.only !== true && f.groups.includes(f.group.by) && (
             <p id={`${id}-group-note`} className="text-text-secondary text-xs">
               {localize(groupWords(f.group.by, f.provider).note)}
             </p>
@@ -328,13 +350,20 @@ export function EventDeliveryFields({
             <Checkbox
               id={`${id}-only`}
               checked={f.only}
+              disabled={!f.onlyOffered}
               aria-labelledby={`${id}-only-label`}
+              aria-describedby={onlyNote == null ? undefined : `${id}-only-note`}
               onCheckedChange={(checked) => f.setOnly(checked === true)}
             />
             <Label id={`${id}-only-label`} htmlFor={`${id}-only`} className="text-sm">
               {localize('com_ui_events_group_only')}
             </Label>
           </div>
+          {onlyNote != null && (
+            <p id={`${id}-only-note`} className="text-text-secondary text-xs">
+              {localize(onlyNote)}
+            </p>
+          )}
         </fieldset>
       )}
 
@@ -423,30 +452,43 @@ export function EventDeliveryFields({
 export function EventRecentRuns({
   subscription,
   headingId,
+  page = false,
 }: {
   subscription: Subscription;
   headingId: string;
+  /** On the full page the heading is a row like the others of its section. */
+  page?: boolean;
 }) {
   const localize = useLocalize();
   const { i18n } = useTranslation();
   const hour12 = useClockFormat();
   const runs = useEventRuns(subscription.id, 3);
   const items = runs.data ?? [];
+  const title = localize('com_ui_automations_recent_runs');
+  const all = (
+    <Button asChild variant={page ? 'ghost' : 'section-add'} size="xs">
+      <GuardedLink
+        to={activityHref(`automation=${encodeURIComponent(`event:${subscription.id}`)}`)}
+      >
+        {localize('com_ui_automations_view_all')}
+      </GuardedLink>
+    </Button>
+  );
 
   return (
     <section aria-labelledby={headingId} className="flex flex-col gap-1.5">
-      <div className="flex items-center justify-between gap-2">
-        <Label id={headingId} variant="section">
-          {localize('com_ui_automations_recent_runs')}
-        </Label>
-        <Button asChild variant="section-add" size="xs">
-          <GuardedLink
-            to={activityHref(`automation=${encodeURIComponent(`event:${subscription.id}`)}`)}
-          >
-            {localize('com_ui_automations_view_all')}
-          </GuardedLink>
-        </Button>
-      </div>
+      {page ? (
+        <RowHead id={headingId} label={title}>
+          {all}
+        </RowHead>
+      ) : (
+        <div className="flex items-center justify-between gap-2">
+          <Label id={headingId} variant="section">
+            {title}
+          </Label>
+          {all}
+        </div>
+      )}
       {runs.isLoading && (
         <p role="status" className="text-text-secondary text-xs">
           {localize('com_ui_events_run_loading')}
@@ -474,14 +516,9 @@ export function EventRecentRuns({
           {items.map((run, index) => {
             const reason = runReason(run);
             const fired = getMessageTimestamp(run.firedAt, i18n.language, hour12);
-            const statusText = localize(runLabel(run, runLabels));
+            const statusText = localize(runLabel(run));
             const conversation = CHAT_RUNS.has(run.status) ? run.conversationId : undefined;
-            let dotClass = 'bg-status-warning';
-            if (run.status === 'success' && !ranWithoutTools(run)) {
-              dotClass = 'bg-status-success';
-            } else if (run.status === 'error' || run.status === 'refused') {
-              dotClass = 'bg-status-error';
-            }
+            const { tone } = classifyRun(run);
             return (
               <li
                 key={run.key}
@@ -489,22 +526,16 @@ export function EventRecentRuns({
                 className="flex flex-col gap-0.5 py-0.5 text-xs"
               >
                 <div className="flex items-center gap-2">
-                  <span
-                    aria-hidden="true"
-                    className={cn('size-2 shrink-0 rounded-full', dotClass)}
-                  />
-                  {conversation ? (
-                    <GuardedLink
-                      to={`/c/${encodeURIComponent(conversation)}`}
-                      aria-label={`${statusText}: ${localize('com_ui_events_run_open')}`}
-                      className="text-text-primary min-w-0 flex-1 truncate font-medium underline underline-offset-2"
-                    >
-                      {statusText}
-                    </GuardedLink>
-                  ) : (
-                    <span className="text-text-primary min-w-0 flex-1 truncate font-medium">
-                      {statusText}
-                    </span>
+                  <Chip tone={ranWithoutTools(run) ? 'warning' : tone}>{statusText}</Chip>
+                  {conversation && (
+                    <Button asChild variant="ghost" size="xs">
+                      <GuardedLink
+                        to={`/c/${encodeURIComponent(conversation)}`}
+                        className="text-text-primary no-underline"
+                      >
+                        {localize('com_ui_automations_open_chat')}
+                      </GuardedLink>
+                    </Button>
                   )}
                   {fired != null && (
                     <TooltipAnchor
@@ -512,7 +543,7 @@ export function EventRecentRuns({
                       render={
                         <time
                           dateTime={fired.iso}
-                          className="text-text-secondary shrink-0 whitespace-nowrap tabular-nums"
+                          className="text-text-secondary ms-auto shrink-0 whitespace-nowrap tabular-nums"
                         >
                           {fired.relative}
                         </time>
@@ -520,11 +551,11 @@ export function EventRecentRuns({
                     />
                   )}
                 </div>
-                {reason != null && <p className="text-text-secondary ps-4">{localize(reason)}</p>}
+                {reason != null && <p className="text-text-secondary">{localize(reason)}</p>}
                 {run.reply != null && (
                   <p
                     data-testid={index === 0 ? 'event-last-reply' : undefined}
-                    className="text-text-secondary ps-4"
+                    className="text-text-secondary"
                   >
                     {localize(replyLabel(run.reply))}
                   </p>

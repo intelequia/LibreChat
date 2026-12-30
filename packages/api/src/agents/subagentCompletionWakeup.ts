@@ -11,8 +11,8 @@ import type { AgentContinueTriggerEnvelope } from './triggers/envelope';
 import type { AgentTriggerDispatchContext } from './triggers/dispatch';
 import type { AgentTriggerEnqueueOptions } from './triggers/delivery';
 import type { QueuedTurnPrecedenceMethods } from './precedence';
+import { completionParent, COMPLETION_MESSAGE_SELECT, turnBegan } from './completionBranch';
 import { resolveScheduleMCPCompletion } from '~/schedules/authorization/continuation';
-import { completionParent, COMPLETION_MESSAGE_SELECT } from './completionBranch';
 import { WAITING_RETRY_CAP_MS, waitingRetryAfter } from './triggers/backoff';
 import { TERMINAL_PERSISTENCE_TIMEOUT_MS } from '~/stream/internal/timing';
 import { boundedSubagentTaskResult } from './subagentTaskRouting';
@@ -616,6 +616,7 @@ export function createSubagentCompletionWakeupResolver({
 
     const userId = envelope.principal.userId;
     const tenantId = envelope.principal.tenantId;
+    const codeApprovalModeSentAt = now();
     const [parent, child, taskMessages, queuedTurnDeferral] = await Promise.all([
       methods.getConvo(userId, envelope.target.conversationId),
       methods.getConvo(userId, registration.threadId),
@@ -746,11 +747,21 @@ export function createSubagentCompletionWakeupResolver({
         status: 404,
       });
     }
+    const expected = epoch ?? parentJob?.createdAt;
     if (!ownsParent && target.status === 'unsafe') {
+      const { conversationId } = envelope.target;
+      if (await turnBegan({ getGenerationJob, getGenerationEpoch }, conversationId, expected)) {
+        throw executionError('Another turn began in the parent conversation.', {
+          code: 'PARENT_NOT_READY',
+          retryable: true,
+          status: 409,
+          retryAfter: '1',
+          deferWithoutAttempt: true,
+        });
+      }
       return { status: 'settled' };
     }
     const parentMessageId = target.status === 'ready' ? target.id : anchor;
-    const expected = epoch ?? parentJob?.createdAt;
     const predecessor =
       !ownsParent && expected != null ? { expectedPredecessorCreatedAt: expected } : {};
 
@@ -811,6 +822,7 @@ export function createSubagentCompletionWakeupResolver({
       ...predecessor,
       ...(scheduleMCPIdentity && { scheduleMCPIdentity }),
       ...(parent.codeApprovalMode != null && { codeApprovalMode: parent.codeApprovalMode }),
+      codeApprovalModeSentAt,
       input: renderWakeupInput(registration, resultTaskId, claim.message, orchestrationSnapshot),
       releaseOnDefiniteFailure: async () => {
         await methods.releaseSubagentTaskResultClaim({

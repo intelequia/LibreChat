@@ -134,6 +134,7 @@ describe('messageFilterPii middleware', () => {
       message: 'Submitted content contains a private value. Remove it and try again.',
       source: 'skill',
       field: 'name',
+      label: 'private value',
     });
     expect(JSON.stringify(capturedRes.body)).not.toContain(submittedName);
   });
@@ -599,7 +600,7 @@ describe('messageFilterPii middleware', () => {
     expect(capturedRes.status).toBe(400);
     expect(capturedRes.body).toEqual({
       error: 'message_filter_pii_block',
-      message: 'Message contains a Org token. Remove it and try again.',
+      message: 'Message contains an Org token. Remove it and try again.',
     });
   });
 

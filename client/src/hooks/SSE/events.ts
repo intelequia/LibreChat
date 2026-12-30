@@ -1,14 +1,20 @@
 import { useMemo, useState, useCallback } from 'react';
 import { useSetAtom } from 'jotai';
 import { useQueryClient } from '@tanstack/react-query';
-import { ErrorTypes, QueryKeys } from 'librechat-data-provider';
-import { classifyErrorText, getStreamStartFailureText } from '@librechat/chat';
+import { ErrorTypes, QueryKeys, dataService } from 'librechat-data-provider';
 import {
   useUsageHandler,
   toResumableUsage,
   useEventHandlers,
   showStopButtonByIndex,
 } from '@librechat/chat/react';
+import {
+  isStartRefusal,
+  classifyErrorText,
+  readPluginRefusal,
+  isInitialNewConversation,
+  getStreamStartFailureText,
+} from '@librechat/chat';
 import type { ResumableRun, ResumableEvents, ResumableUsage } from '@librechat/chat';
 import type { EventSubmission, TSubmission } from 'librechat-data-provider';
 import type { EventHandlerParams } from '@librechat/chat/react';
@@ -17,6 +23,7 @@ import type { TResData, TFinalResData } from '~/common';
 import { markStreamStartFailedMetadata } from '~/utils';
 import { staleEventRuns } from '~/data-provider/Events';
 import { reopenTermsOnRefusal } from '~/utils/terms';
+import { isNotFoundError } from '~/utils/errors';
 import useLocalize from '~/hooks/useLocalize';
 
 /** The codes a send fails with when its agent is refused or no longer exists. */
@@ -48,10 +55,42 @@ const refetchRefusedAgents = (
   }
 };
 
-const getStreamStartFailureData = (errorData?: unknown, termsRefusalText?: string): TResData =>
+/** The server's refusal of a send whose project is gone or no longer open to the sender. */
+const projectRefusal = 'Conversation context unavailable';
+
+/**
+ * A send refused for its project proves the project the pane holds stale. Refetching it lets the
+ * route drop the scope, so the next send is not refused the same way. Returns whether it was.
+ */
+const refetchRefusedProject = (
+  queryClient: QueryClient,
+  { conversation }: Pick<TSubmission, 'conversation'>,
+  errorData: unknown,
+): boolean => {
+  const projectId = conversation?.chatProjectId;
+  if (!projectId || (errorData as { error?: unknown } | undefined)?.error !== projectRefusal) {
+    return false;
+  }
+  /* A missing project stays missing, so only other failures are worth asking again. */
+  queryClient
+    .fetchQuery([QueryKeys.project, projectId], () => dataService.getProjectById(projectId), {
+      staleTime: 0,
+      retry: (failures, error) => !isNotFoundError(error) && failures < 3,
+    })
+    .catch(() => undefined);
+  void queryClient.invalidateQueries([QueryKeys.projects]);
+  return true;
+};
+
+const getStreamStartFailureData = (
+  errorData?: unknown,
+  refusalText?: string,
+  /** Files are not why a project refusal happened, so the card offers nothing about them. */
+  projectRefused?: boolean,
+): TResData =>
   ({
-    text: termsRefusalText ?? getStreamStartFailureText(errorData),
-    metadata: markStreamStartFailedMetadata(),
+    text: refusalText ?? getStreamStartFailureText(errorData),
+    metadata: markStreamStartFailedMetadata(projectRefused ? { projectRefused } : undefined),
   }) as unknown as TResData;
 
 /**
@@ -83,6 +122,7 @@ export default function useResumableEvents({
     stepHandler: rawStepHandler,
     finalHandler,
     errorHandler,
+    refusedHandler,
     clearStepMaps,
     messageHandler,
     createdHandler,
@@ -134,17 +174,46 @@ export default function useResumableEvents({
   const events = useMemo<ResumableEvents>(
     () => ({
       stepHandler,
-      showStartFailure: (failedSubmission, errorData, reason) => {
+      showStartFailure: (failedSubmission, errorData, reason, startError, startOptions) => {
+        const submission = failedSubmission as EventSubmission;
+        const refusal = readPluginRefusal(errorData);
+        if (refusal != null) {
+          refusedHandler({ refusal, submission });
+          return;
+        }
         let text: string | undefined;
+        let projectRefused = false;
         if (reason === 'recovery_held') {
           text = localize('com_ui_steer_recovery_held');
         } else if (reopenTermsOnRefusal(queryClient, errorData)) {
           text = localize('com_error_terms_not_accepted');
+        } else if (refetchRefusedProject(queryClient, failedSubmission, errorData)) {
+          text = localize('com_ui_project_not_found');
+          projectRefused = true;
         }
-        refetchRefusedAgents(queryClient, failedSubmission, getStreamStartFailureText(errorData));
+        const failureText = getStreamStartFailureText(errorData);
+        refetchRefusedAgents(queryClient, failedSubmission, failureText);
+        const isComposerSend =
+          !isAddedRequest &&
+          failedSubmission.isRegenerate !== true &&
+          failedSubmission.isContinued !== true &&
+          failedSubmission.editOf == null &&
+          failedSubmission.userMessage.imageEdit == null &&
+          failedSubmission.queuedMessageOrigin == null;
+        if (
+          reason !== 'recovery_held' &&
+          isComposerSend &&
+          isStartRefusal(startError, errorData, {
+            isNewConversation: isInitialNewConversation(failedSubmission),
+            hadNetworkRetry: startOptions?.hadNetworkRetry,
+          })
+        ) {
+          refusedHandler({ error: text ?? failureText, plain: text != null, submission });
+          return;
+        }
         errorHandler({
-          data: getStreamStartFailureData(errorData, text),
-          submission: failedSubmission as EventSubmission,
+          data: getStreamStartFailureData(errorData, text, projectRefused),
+          submission,
         });
       },
       finalHandler: (data, finalSubmission) => {
@@ -172,9 +241,11 @@ export default function useResumableEvents({
     [
       localize,
       queryClient,
+      isAddedRequest,
       stepHandler,
       finalHandler,
       errorHandler,
+      refusedHandler,
       createdHandler,
       attachmentHandler,
       titleHandler,

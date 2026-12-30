@@ -1,6 +1,8 @@
 import {
   slackBotScopes,
   slackBotEvents,
+  slackBotHandle,
+  nameSlackManifest,
   slackWorkspaceBotEvents,
   slackWorkspaceBotScopes,
   DEFAULT_CHANNEL_GATEWAY_POLICY,
@@ -21,16 +23,6 @@ function titlePrefix(title: string): { name: string; description: string } {
   return { name: name || description, description };
 }
 
-function botDisplayName(title: string): string {
-  const normalized = title
-    .toLowerCase()
-    .replace(/[^a-z0-9._-]+/g, '_')
-    .replace(/^_+/, '');
-  let end = normalized.length;
-  while (normalized.charCodeAt(end - 1) === 95) end--;
-  return normalized.slice(0, Math.min(end, 80)) || 'librechat_agent';
-}
-
 /** Declarative installation requirements only; generating a manifest grants no Slack access. */
 export function buildSlackChannelManifest(input: {
   name: string;
@@ -40,6 +32,7 @@ export function buildSlackChannelManifest(input: {
   gatewayUrl?: string;
   /** The gateway's setting: Slack's agent view and its scope and stop event come only with it. */
   nativeSessions?: boolean;
+  requireSlackLinkEmailMatch?: boolean;
 }): SlackChannelManifest {
   const sessions = input.nativeSessions ?? DEFAULT_CHANNEL_GATEWAY_POLICY.nativeSessions;
   const socket = (input.transport ?? DEFAULT_CHANNEL_GATEWAY_POLICY.transport) === 'socket_mode';
@@ -57,7 +50,7 @@ export function buildSlackChannelManifest(input: {
   return {
     display_information: { name },
     features: {
-      bot_user: { display_name: botDisplayName(title) },
+      bot_user: { display_name: slackBotHandle(title) },
       ...(sessions ? { agent_view: { agent_description: description } } : {}),
       app_home: {
         home_tab_enabled: true,
@@ -76,7 +69,7 @@ export function buildSlackChannelManifest(input: {
     },
     oauth_config: {
       scopes: {
-        bot: slackBotScopes(sessions),
+        bot: slackBotScopes(sessions, input.requireSlackLinkEmailMatch),
       },
     },
     settings: {
@@ -120,13 +113,14 @@ function httpsBaseUrl(value: string, label: string): string {
 
 /**
  * Declarative installation manifest for a Shared Slack App.
- * Without `appId`, omits webhook URLs so Slack's `new_app=1` wizard creates the app before Slack
- * assigns an app ID; with `appId` and HTTPS callback bases, includes the tenant/app webhook routes.
+ * With `tenantId` and HTTPS callback bases, includes the webhook routes: the tenant's own before
+ * Slack has assigned an app ID, and the tenant/app routes with `appId`. With neither, omits them.
  */
 export function buildSlackWorkspaceManifest(input: {
   name?: string;
   redirectUri: string;
   nativeSessions?: boolean;
+  requireSlackLinkEmailMatch?: boolean;
   tenantId?: string;
   appId?: string;
   eventsBaseUrl?: string;
@@ -135,8 +129,6 @@ export function buildSlackWorkspaceManifest(input: {
 }): SlackWorkspaceManifest {
   const sessions = input.nativeSessions ?? DEFAULT_CHANNEL_GATEWAY_POLICY.nativeSessions;
   const redirectUri = slackPublicURL(input.redirectUri).toString();
-  const title = input.name?.trim() || 'LibreChat';
-  const { name, description } = titlePrefix(title);
   let webhooks:
     | {
         event_subscriptions: { bot_events: string[]; request_url: string };
@@ -144,7 +136,7 @@ export function buildSlackWorkspaceManifest(input: {
       }
     | undefined;
   let slashCommands: SlackWorkspaceManifest['features']['slash_commands'];
-  if (input.appId !== undefined) {
+  if (input.tenantId !== undefined || input.appId !== undefined) {
     if (!input.tenantId || !input.eventsBaseUrl || !input.interactionsBaseUrl) {
       throw new Error(
         'Shared Slack app webhook manifest requires tenantId, eventsBaseUrl, and interactionsBaseUrl',
@@ -152,7 +144,9 @@ export function buildSlackWorkspaceManifest(input: {
     }
     const eventsBase = httpsBaseUrl(input.eventsBaseUrl, 'Slack events URL');
     const interactionsBase = httpsBaseUrl(input.interactionsBaseUrl, 'Slack interactivity URL');
-    const binding = `${encodeURIComponent(input.tenantId)}/${encodeURIComponent(input.appId)}`;
+    const tenant = encodeURIComponent(input.tenantId);
+    const binding =
+      input.appId === undefined ? tenant : `${tenant}/${encodeURIComponent(input.appId)}`;
     webhooks = {
       event_subscriptions: {
         bot_events: slackWorkspaceBotEvents(sessions),
@@ -175,11 +169,11 @@ export function buildSlackWorkspaceManifest(input: {
       ];
     }
   }
-  return {
-    display_information: { name },
+  const manifest: SlackWorkspaceManifest = {
+    display_information: { name: '' },
     features: {
-      bot_user: { display_name: botDisplayName(title) },
-      ...(sessions ? { agent_view: { agent_description: description } } : {}),
+      bot_user: { display_name: '' },
+      ...(sessions ? { agent_view: { agent_description: '' } } : {}),
       app_home: {
         home_tab_enabled: true,
         messages_tab_enabled: true,
@@ -191,7 +185,7 @@ export function buildSlackWorkspaceManifest(input: {
     oauth_config: {
       redirect_urls: [redirectUri],
       scopes: {
-        bot: slackWorkspaceBotScopes(sessions),
+        bot: slackWorkspaceBotScopes(sessions, input.requireSlackLinkEmailMatch),
       },
     },
     settings: {
@@ -201,4 +195,5 @@ export function buildSlackWorkspaceManifest(input: {
       token_rotation_enabled: false,
     },
   };
+  return nameSlackManifest(manifest, input.name ?? '');
 }

@@ -16,6 +16,7 @@ import {
 } from 'librechat-data-provider';
 import type * as t from 'librechat-data-provider';
 import type { LocalizeFunction } from '~/common';
+import { canWriteAccountStorage } from './storageOwner';
 import { getTimestampedValue } from './timestamps';
 import { getAgentAvatarUrl } from './agents';
 
@@ -109,7 +110,7 @@ export function updateLastSelectedModel({
   endpoint: string;
   model?: string;
 }) {
-  if (!model) {
+  if (!model || !canWriteAccountStorage()) {
     return;
   }
   /* Note: an empty string value is possible */
@@ -561,6 +562,57 @@ export function getModelSpecPreset(modelSpec?: t.TModelSpec) {
 }
 
 /**
+ * Resolves the sole visible enforced model spec naming a saved agent.
+ * Returns `undefined` when specs are not enforced, when zero or several specs match,
+ * or when the matched spec name collides with another entry in the list.
+ */
+export function resolveAgentSpec(
+  modelSpecs?: Pick<NonNullable<t.TStartupConfig['modelSpecs']>, 'enforce' | 'list'>,
+  agentId?: string | null,
+): t.TModelSpec | undefined {
+  const list = modelSpecs?.list;
+  if (
+    !modelSpecs?.enforce ||
+    !list?.length ||
+    !agentId ||
+    agentId === Constants.EPHEMERAL_AGENT_ID
+  ) {
+    return undefined;
+  }
+
+  let matched: t.TModelSpec | undefined;
+  for (const spec of list) {
+    if (
+      spec.showInMenu === false ||
+      !isAgentsEndpoint(resolveModelSpecEndpoint(spec)) ||
+      spec.preset?.agent_id !== agentId
+    ) {
+      continue;
+    }
+    if (matched != null) {
+      return undefined;
+    }
+    matched = spec;
+  }
+
+  if (!matched?.name) {
+    return undefined;
+  }
+
+  let count = 0;
+  for (const spec of list) {
+    if (spec.name === matched.name) {
+      count += 1;
+      if (count > 1) {
+        return undefined;
+      }
+    }
+  }
+
+  return matched;
+}
+
+/**
  * The model spec a saved preset keeps when it is applied: the spec it was saved from,
  * while that spec is still offered and still serves the preset's endpoint and model
  * (or agent). Otherwise `null`, so a stale or repointed name never reaches the
@@ -638,6 +690,16 @@ export function mergeQuerySettingsWithSpec(
   specPreset: t.TPreset | undefined,
   querySettings: t.TPreset,
 ): t.TPreset {
+  // An implicit agents preset belongs to its target, including its instructions and workspace.
+  if (
+    querySettings.spec == null &&
+    isAgentsEndpoint(specPreset?.endpoint) &&
+    querySettings.agent_id &&
+    querySettings.agent_id !== specPreset?.agent_id
+  ) {
+    return { ...querySettings, ...specDisplayFieldReset };
+  }
+
   const changesEndpoint =
     querySettings.endpoint != null && querySettings.endpoint !== specPreset?.endpoint;
   return {

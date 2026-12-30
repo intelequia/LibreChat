@@ -277,6 +277,8 @@ beforeAll(async () => {
     summarization: () => ({}),
     getSkillMethods: () => db,
     getSkillToolDeps: () => ({
+      /* Access is faked by `findAccessibleResources`; the use check has its own table. */
+      checkSkillUse: () => ({ user: async () => null, accept: async () => true }),
       getSkillByName: db.getSkillByName,
       listSkillFiles: db.listSkillFiles,
       uploadRegistry: createCodeApiUploadRegistry(),
@@ -307,7 +309,8 @@ beforeAll(async () => {
     withDeploymentSkillIds: (ids: object[]) => ids,
     getTokenConfigStore: () => undefined,
     getMCPManager: () => ({}),
-    getKey: () => undefined,
+    getTextKey: () => undefined,
+    getUsageKey: () => undefined,
     agentLogHandler: { handle: () => undefined },
     contextualizeModelUsage: (usage: object) => usage,
   } as unknown as RemoteAgentWiring);
@@ -401,7 +404,12 @@ function createServices(): RemoteAgentServices {
       getToolContext: () => agentToolContexts.get(primaryConfig.id)!,
     }),
     buildScopedContext: async () => new Map(),
-    openMemories: () => async () => ({ contents: [] }),
+    openMemories: () => ({
+      load: async () => undefined,
+      read: async () => ({ contents: [] }),
+      rights: async () => ({ allowed: false, reader: 'key' }),
+    }),
+    openTurnContext: async () => undefined,
     applyContext: (apply, params, deps) => apply({ ...params, req: bare }, deps),
     files: (host) => ({ ...host, req: bare }),
   };
@@ -466,6 +474,7 @@ function responsesOutput(): { output: RemoteResponsesOutput; answers: unknown[] 
     createRuntime: ({ generateResponseId }) => ({
       background: false,
       responseId: generateResponseId?.() ?? 'resp_plain',
+      failed: (failed) => ({ ...failed, status: 'failed' }),
       hooks: {},
       inputChain: (chain) => ({ ...chain, lastStoredId: chain.parentMessageId }),
       graphOptions: async () => ({}),

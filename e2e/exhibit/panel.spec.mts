@@ -3,6 +3,7 @@ import type { FrameLocator, Locator, Page } from '@playwright/test';
 import type { ExhibitServer } from './server.mts';
 import type { Fixture } from './versions.mts';
 import { startExhibitServer } from './server.mts';
+import { BUNDLER, FOCUSING } from './panel/states.mts';
 import { traceDisplay } from './trace.mts';
 import { liveFixtures } from './live.mts';
 import { fixtures } from './versions.mts';
@@ -26,6 +27,8 @@ const page = (body: string): Fixture => ({
   entry: 'index.html',
   files: { 'index.html': `<!doctype html><html><body>${body}</body></html>` },
 });
+
+const focusing = page(FOCUSING);
 
 let server: ExhibitServer;
 
@@ -92,10 +95,7 @@ test.beforeAll(async () => {
       grabbing: page(
         `<a href="${LINK}">out</a><input><script>addEventListener('blur', () => setTimeout(() => { window.focus(); document.querySelector('input').focus(); }, 50));</script>`,
       ),
-      /** Keeps its own field focused and logs its keys. */
-      focusing: page(
-        `<input aria-label="Own"><script>addEventListener('keydown', ({ key }) => console.log('page key ' + key), true); setInterval(() => { window.focus(); document.querySelector('input').focus(); }, 50);</script>`,
-      ),
+      focusing,
       form: page(`<input aria-label="Own"><button>Last</button>`),
       eager: page(
         `<a href="${LINK}">out</a><p>idle</p><script>setInterval(() => document.querySelector('a').click(), 100)</script>`,
@@ -112,6 +112,16 @@ const open = (tab: Page, state: string) => tab.goto(`${server.url}/panel/?state=
 const artifact = (tab: Page): FrameLocator =>
   tab.frameLocator('section iframe').frameLocator('iframe');
 const dialog = (tab: Page): Locator => tab.getByRole('dialog', { name: 'Open this link?' });
+/** Right after it is uncovered, the browser may still give the mouse to the page around it. */
+const clickLink = async (tab: Page) => {
+  const link = artifact(tab).locator('a');
+  await expect(async () => {
+    await tab.mouse.move(0, 0);
+    await link.hover();
+    expect(await link.evaluate((element) => element.matches(':hover'))).toBe(true);
+  }).toPass();
+  await link.click();
+};
 const retry = (tab: Page): Locator => tab.getByRole('button', { name: 'Retry' });
 
 test('shows an artifact, also when its first address has expired', async ({ page: tab }) => {
@@ -233,7 +243,7 @@ test('follows a change of theme', async ({ page: tab }) => {
 test('asks before it opens a link', { tag: '@chrome' }, async ({ page: tab }) => {
   await tab.context().route(`${LINK}*`, (route) => route.fulfill({ body: 'elsewhere' }));
   await open(tab, 'links');
-  await artifact(tab).locator('a').click();
+  await clickLink(tab);
   await expect(dialog(tab).getByText(LINK)).toBeFocused();
   expect(tab.context().pages()).toHaveLength(1);
 
@@ -242,7 +252,7 @@ test('asks before it opens a link', { tag: '@chrome' }, async ({ page: tab }) =>
   await expect(tab.locator('section')).toHaveCount(1);
 
   await tab.waitForTimeout(1_100);
-  await artifact(tab).locator('a').click();
+  await clickLink(tab);
   const opened = tab.context().waitForEvent('page');
   await dialog(tab).getByRole('link', { name: 'Open link' }).click();
   const other = await opened;
@@ -256,7 +266,7 @@ test(
   { tag: '@chrome' },
   async ({ page: tab }) => {
     await open(tab, 'shelved-grabbing');
-    await artifact(tab).locator('a').click();
+    await clickLink(tab);
     await expect(dialog(tab)).toBeVisible();
     /** Long enough for the page to try more than once. */
     await tab.waitForTimeout(500);
@@ -273,7 +283,7 @@ for (const key of ['Enter', 'Space']) {
     async ({ page: tab }) => {
       await tab.context().route(`${LINK}*`, (route) => route.fulfill({ body: 'elsewhere' }));
       await open(tab, 'shelved-grabbing');
-      await artifact(tab).locator('a').click();
+      await clickLink(tab);
       /** Not awaited: the browser may never confirm a key when the artifact closes before it. */
       for (let time = 0; time < 20; time++) {
         void tab.keyboard.press(key).catch(() => undefined);
@@ -291,7 +301,7 @@ test.describe('while a person types beside an artifact', { tag: '@chrome' }, () 
   const SECRET = 'abcdefghijklmnopqrst';
   const settings = (tab: Page, state: string) =>
     tab.goto(`${server.url}/panel/?state=${state}&settings`);
-  const away = (tab: Page) => tab.getByText('The artifact is closed for now');
+  const away = (tab: Page) => tab.getByText(/^The (artifact|interactive view) is closed for now$/);
   const keysOf = (tab: Page): string[] => {
     const keys: string[] = [];
     tab.on('console', (message) => {
@@ -309,25 +319,49 @@ test.describe('while a person types beside an artifact', { tag: '@chrome' }, () 
       await expect(place).toBeFocused({ timeout: 500 });
     }).toPass();
 
+  /** One of the library, one that is written into a message, and the interactive view of a tool. */
+  const VIEWS = [
+    { state: 'shelved-focusing', frame: 'section iframe', shown: artifact },
+    {
+      state: 'quoted',
+      frame: 'iframe[title="Sandpack Preview"]',
+      shown: (tab: Page) => tab.frameLocator('iframe[title="Sandpack Preview"]'),
+    },
+    {
+      state: 'viewed',
+      frame: 'iframe[title^="MCP HTML Resource"]',
+      shown: (tab: Page) => tab.frameLocator('iframe[title^="MCP HTML Resource"]'),
+    },
+  ];
+  test.beforeEach(async ({ page: tab }) => {
+    const body = focusing.files['index.html'];
+    await tab.route(`${BUNDLER}**`, (route) => route.fulfill({ contentType: 'text/html', body }));
+  });
+
   const DIALOGS = ['Settings in a dialog', 'Settings in the other dialog'];
-  for (const place of ['Settings', ...DIALOGS]) {
-    test(`a secret stays in its field, hidden or shown: ${place}`, async ({ page: tab }) => {
+  const PLACES = ['Settings', ...DIALOGS];
+  for (const { place, state, frame, shown } of VIEWS.flatMap((view) =>
+    PLACES.map((place) => ({ ...view, place })),
+  )) {
+    test(`a secret stays in its field, hidden or shown: ${place}, ${state}`, async ({
+      page: tab,
+    }) => {
       const keys = keysOf(tab);
-      await settings(tab, 'shelved-focusing');
-      await expect(artifact(tab).getByLabel('Own')).toBeFocused();
+      await settings(tab, state);
+      await expect(shown(tab).getByLabel('Own')).toBeFocused();
       await tab.getByRole('button', { name: place, exact: true }).click();
       const field = tab.getByLabel('Key', { exact: true });
       await field.click();
       await tab.keyboard.type(SECRET, { delay: 30 });
       await expect(field).toHaveValue(SECRET);
-      await expect(tab.locator('section iframe')).toHaveCount(0);
+      await expect(tab.locator(frame)).toHaveCount(0);
       await expect(away(tab).first()).toBeAttached();
       await expect(field).toBeFocused();
 
       await tab.getByRole('button', { name: 'Show secret' }).click();
       await expect(field).toHaveAttribute('type', 'text');
       await tab.waitForTimeout(300);
-      await expect(tab.locator('section iframe')).toHaveCount(0);
+      await expect(tab.locator(frame)).toHaveCount(0);
       await field.click();
       await tab.keyboard.press('End');
       await tab.keyboard.type(SECRET, { delay: 30 });
@@ -340,7 +374,7 @@ test.describe('while a person types beside an artifact', { tag: '@chrome' }, () 
       expect(keys).toEqual([]);
 
       await tab.getByRole('button', { name: 'Done' }).click();
-      await expect(artifact(tab).getByLabel('Own')).toBeVisible();
+      await expect(shown(tab).getByLabel('Own')).toBeVisible();
       await expect(away(tab)).toHaveCount(0);
     });
   }
@@ -370,16 +404,18 @@ test.describe('while a person types beside an artifact', { tag: '@chrome' }, () 
       await expect(artifact(tab).getByLabel('Own')).toBeVisible();
     });
 
-    test(`a dialog in front keeps what is typed: ${place}`, async ({ page: tab }) => {
-      await settings(tab, 'shelved-focusing');
-      await expect(artifact(tab).getByLabel('Own')).toBeFocused();
-      await tab.getByRole('button', { name: place }).click();
-      await expect(away(tab).first()).toBeAttached();
-      const name = tab.getByLabel('Name');
-      await name.click();
-      await tab.keyboard.type(SECRET, { delay: 30 });
-      await expect(name).toHaveValue(SECRET);
-    });
+    for (const { state, shown } of VIEWS) {
+      test(`a dialog in front keeps what is typed: ${place}, ${state}`, async ({ page: tab }) => {
+        await settings(tab, state);
+        await expect(shown(tab).getByLabel('Own')).toBeFocused();
+        await tab.getByRole('button', { name: place }).click();
+        await expect(away(tab).first()).toBeAttached();
+        const name = tab.getByLabel('Name');
+        await name.click();
+        await tab.keyboard.type(SECRET, { delay: 30 });
+        await expect(name).toHaveValue(SECRET);
+      });
+    }
   }
 
   test('the artifact can still be used by mouse, also after a dialog', async ({ page: tab }) => {
@@ -461,7 +497,7 @@ test('shows the files as text and keeps the artifact as it was', async ({ page: 
   await open(tab, 'files');
   const heading = artifact(tab).getByRole('heading');
   await heading.evaluate((element) => (element.textContent = 'Changed by hand'));
-  await tab.getByRole('button', { name: 'Show Code' }).click();
+  await tab.getByRole('button', { name: 'Show code' }).click();
   await expect(tab.getByLabel('Content of index.html')).toContainText('<!doctype html>');
   await expect(tab.locator('pre .hljs-tag').first()).toBeVisible();
   await expect(tab.locator('section iframe')).toBeHidden();

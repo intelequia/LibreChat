@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { logger } from '@librechat/data-schemas';
+import { isCommandSecretsPublicKey } from '@librechat/code/secrets';
 import {
   CODE_ENVIRONMENT_COMMAND_TIMEOUT_HARD_MAX_MS,
   CODE_WORKSPACE_ID_PATTERN,
@@ -13,6 +14,8 @@ import type { WorkspaceEditFileFeature } from './edits';
 import { WORKSPACE_EDIT_FILE_FEATURES } from './edits';
 
 const CODE_BRIDGE_REQUEST_TIMEOUT_MS = 10_000;
+/** A bridge host whose clock steps back reports a just-renewed lease as longer than it is. */
+const CODE_BRIDGE_MAX_LEASE_MS = 60_000;
 // Covers 32 roots with 32 bounded action names and escaped metadata per root.
 const CODE_BRIDGE_STATUS_RESPONSE_MAX_BYTES = 256 * 1024;
 
@@ -51,6 +54,8 @@ export type CodeBridgeWorkerStatus = {
   editFileFeatures?: WorkspaceEditFileFeature[];
   /** Negotiated command features; unknown names are dropped. */
   commandFeatures?: WorkspaceCommandFeature[];
+  /** The key of this start of the worker, to seal the secrets of a command with. */
+  commandSecrets?: { publicKey: string };
   maxCommandTimeoutMs?: number;
 };
 
@@ -290,6 +295,14 @@ function knownFeatures<T extends string>(known: readonly T[], value: unknown): T
   return known.filter((feature) => value.includes(feature));
 }
 
+/** Another version is one that this server cannot seal for, which is the same as none. */
+function readCommandSecretsKey(value: unknown): CodeBridgeWorkerStatus['commandSecrets'] {
+  if (typeof value !== 'object' || value == null) return undefined;
+  if (!('version' in value) || value.version !== 1 || !('publicKey' in value)) return undefined;
+  const { publicKey } = value;
+  return isCommandSecretsPublicKey(publicKey) ? { publicKey } : undefined;
+}
+
 function validWorkspaceCapabilities(value: unknown): value is {
   protocolVersion: 1;
   /** Raw advertised names; read through `knownWorkspaceOperations`. */
@@ -298,6 +311,7 @@ function validWorkspaceCapabilities(value: unknown): value is {
   programmaticLanguages?: unknown;
   editFileFeatures?: unknown;
   commandFeatures?: unknown;
+  commandSecrets?: unknown;
 } {
   if (value == null || typeof value !== 'object' || Array.isArray(value)) return false;
   const capabilities = value as Record<string, unknown>;
@@ -465,8 +479,7 @@ export async function getCodeBridgeWorkerStatus({
       status.leaseExpiresInMs == null ||
       (typeof status.leaseExpiresInMs === 'number' &&
         Number.isSafeInteger(status.leaseExpiresInMs) &&
-        status.leaseExpiresInMs > 0 &&
-        status.leaseExpiresInMs <= 60_000);
+        status.leaseExpiresInMs > 0);
     const validCommandTimeout =
       status.maxCommandTimeoutMs == null ||
       (typeof status.maxCommandTimeoutMs === 'number' &&
@@ -505,7 +518,12 @@ export async function getCodeBridgeWorkerStatus({
     }
     let workspaceStatus: Pick<
       CodeBridgeWorkerStatus,
-      'operations' | 'workspaces' | 'programmaticLanguages' | 'editFileFeatures' | 'commandFeatures'
+      | 'operations'
+      | 'workspaces'
+      | 'programmaticLanguages'
+      | 'editFileFeatures'
+      | 'commandFeatures'
+      | 'commandSecrets'
     > = {};
     if (validWorkspaceCapabilities(capabilities?.workspaceTools)) {
       workspaceStatus = {
@@ -540,6 +558,10 @@ export async function getCodeBridgeWorkerStatus({
       if (commandFeatures.length > 0) {
         workspaceStatus.commandFeatures = commandFeatures;
       }
+      const commandSecrets = readCommandSecretsKey(capabilities.workspaceTools.commandSecrets);
+      if (commandSecrets) {
+        workspaceStatus.commandSecrets = commandSecrets;
+      }
     } else if (validLegacyWorkspaceCapabilities(capabilities?.workspaceTools)) {
       workspaceStatus = {
         operations: knownWorkspaceOperations(capabilities.workspaceTools.operations) ?? [],
@@ -552,7 +574,7 @@ export async function getCodeBridgeWorkerStatus({
         : {}),
       ...(typeof status.leaseExpiresInMs !== 'number'
         ? {}
-        : { leaseExpiresInMs: status.leaseExpiresInMs }),
+        : { leaseExpiresInMs: Math.min(status.leaseExpiresInMs, CODE_BRIDGE_MAX_LEASE_MS) }),
       ...(typeof status.maxCommandTimeoutMs !== 'number'
         ? {}
         : { maxCommandTimeoutMs: status.maxCommandTimeoutMs }),

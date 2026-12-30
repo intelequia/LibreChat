@@ -27,12 +27,20 @@ describe('OAuthError', () => {
   it('announces the failed sign-in with the flow it names', () => {
     renderAt('/oauth/error?error=callback_failed&flow=flow-a');
     expect(mockAnnounce).toHaveBeenCalledTimes(1);
-    expect(mockAnnounce).toHaveBeenCalledWith({ outcome: 'failed', flowId: 'flow-a' });
+    expect(mockAnnounce).toHaveBeenCalledWith({
+      outcome: 'failed',
+      flowId: 'flow-a',
+      error: 'callback_failed',
+    });
   });
 
   it('announces a failure without a flow when the redirect names none', () => {
     renderAt('/oauth/error?error=invalid_state');
-    expect(mockAnnounce).toHaveBeenCalledWith({ outcome: 'failed', flowId: undefined });
+    expect(mockAnnounce).toHaveBeenCalledWith({
+      outcome: 'failed',
+      flowId: undefined,
+      error: 'invalid_state',
+    });
   });
 
   it('maps a known error code to its message', () => {
@@ -41,8 +49,16 @@ describe('OAuthError', () => {
     expect(screen.getByText('com_ui_oauth_error_invalid_state')).toBeInTheDocument();
   });
 
+  it('names the server where the redirect does', () => {
+    renderAt('/oauth/error?error=issuer_mismatch&serverName=databricks');
+    expect(screen.getByText('databricks')).toBeInTheDocument();
+    expect(screen.getByText('com_ui_oauth_error_issuer_mismatch')).toBeInTheDocument();
+  });
+
   it.each([
+    ['csrf_validation_failed', 'com_ui_oauth_error_session_required'],
     ['access_denied', 'com_ui_oauth_error_access_denied'],
+    ['issuer_mismatch', 'com_ui_oauth_error_issuer_mismatch'],
     ['invalid_scope', 'com_ui_oauth_error_invalid_scope'],
     ['invalid_client', 'com_ui_oauth_error_invalid_client'],
     ['unauthorized_client', 'com_ui_oauth_error_unauthorized_client'],

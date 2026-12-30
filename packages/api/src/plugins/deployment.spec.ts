@@ -1,12 +1,14 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { logger } from '@librechat/data-schemas';
 import {
-  PLUGIN_MCP_SCHEMA_ID,
-  PLUGIN_MANIFEST_SCHEMA_ID,
-  DEPLOYMENT_PLUGINS_DIR_ENV,
-} from './constants';
-import { loadPluginsFromDirectory, resolveDeploymentPluginDirectory } from './deployment';
+  loadPluginsFromDirectory,
+  initializeDeploymentPlugins,
+  resolveDeploymentPluginDirectory,
+} from './deployment';
+import { pluginSchemaId, DEPLOYMENT_PLUGINS_DIR_ENV } from './constants';
+import { commandExecutorCapabilities } from '~/agents/hooks';
 
 let base: string;
 let pluginsDir: string;
@@ -24,7 +26,7 @@ async function writePlugin(
   await fs.promises.mkdir(root, { recursive: true });
   if (manifest !== null) {
     files['plugin.json'] = JSON.stringify({
-      $schema: PLUGIN_MANIFEST_SCHEMA_ID,
+      $schema: pluginSchemaId('plugin', '1.0.0'),
       name: directoryName,
       ...manifest,
     });
@@ -37,7 +39,7 @@ async function writePlugin(
 }
 
 function mcpDocument(servers: Record<string, unknown>): string {
-  return JSON.stringify({ $schema: PLUGIN_MCP_SCHEMA_ID, mcpServers: servers });
+  return JSON.stringify({ $schema: pluginSchemaId('mcp', '1.0.0'), mcpServers: servers });
 }
 
 function load() {
@@ -72,6 +74,205 @@ describe('resolveDeploymentPluginDirectory', () => {
   });
 });
 
+describe('the guards that plugins declare', () => {
+  const HOOKS = 'ai.librechat/hooks/hooks.json';
+  const handler = { type: 'command', command: 'exit 0', commandWindows: 'exit 0' };
+  const hooks = (events: Record<string, unknown>) => JSON.stringify({ hooks: events });
+  const guard = (matcher: string) =>
+    hooks({ PreToolUse: [{ matcher, hooks: [handler, { ...handler, timeout: 5 }] }] });
+
+  function start(requireGuards: boolean, hooksOn = true, hookTimeoutMs = 60_000) {
+    return initializeDeploymentPlugins({
+      projectRoot: base,
+      env: {},
+      config: { maxLinkedFiles: 100, onGuardFailure: 'ask', requireGuards, hookTimeoutMs },
+      ...(hooksOn && { hookCapabilities: commandExecutorCapabilities }),
+    });
+  }
+
+  beforeEach(() => {
+    jest.spyOn(logger, 'error').mockImplementation(() => logger);
+    jest.spyOn(logger, 'warn').mockImplementation(() => logger);
+  });
+
+  afterEach(async () => {
+    jest.restoreAllMocks();
+    await initializeDeploymentPlugins({ projectRoot: path.join(base, 'none'), env: {} });
+  });
+
+  const latest = { $schema: pluginSchemaId('plugin', '1.1.0') };
+  const portable = (events: Record<string, unknown>) =>
+    JSON.stringify({ $schema: pluginSchemaId('hooks', '1.1.0'), hooks: events });
+  it.each<[string, Record<string, string>, Record<string, unknown> | null, boolean, number]>([
+    ['hooks are switched off', { [HOOKS]: guard('Bash') }, {}, false, 2],
+    ['its tool does not exist here', { [HOOKS]: guard('Glob') }, {}, true, 2],
+    ['the package has no manifest', { [HOOKS]: guard('Bash') }, null, true, 2],
+    ['the document is no JSON', { [HOOKS]: '{' }, {}, true, 1],
+    ['the document is no hooks document', { [HOOKS]: '[]' }, {}, true, 1],
+    ['its group cannot be read', { [HOOKS]: hooks({ PreToolUse: 'no' }) }, {}, true, 1],
+    [
+      'its handler cannot be read',
+      { [HOOKS]: hooks({ PreToolUse: [{ hooks: [1] }] }) },
+      {},
+      true,
+      1,
+    ],
+    [
+      'only one of two can be read',
+      { [HOOKS]: hooks({ UserPromptSubmit: [{ hooks: [handler, { type: 'command' }] }] }) },
+      {},
+      true,
+      1,
+    ],
+    [
+      'it is for another event',
+      { [HOOKS]: hooks({ PermissionRequest: [{ hooks: [handler] }] }) },
+      {},
+      true,
+      1,
+    ],
+    [
+      'it is portable and hooks are switched off',
+      { 'hooks.json': portable({ PreToolUse: [{ command: 'check' }] }) },
+      latest,
+      false,
+      1,
+    ],
+    [
+      'its portable document has a mistake',
+      { 'hooks.json': portable({ PreToolUse: [{ command: 'check', timeout: 5 }] }) },
+      latest,
+      true,
+      1,
+    ],
+    [
+      'its portable document has groups as our own format does',
+      { 'hooks.json': portable({ PreToolUse: [{ command: 'check', hooks: [] }] }) },
+      latest,
+      true,
+      1,
+    ],
+  ])('are required, but %s: the start ends', async (_case, files, manifest, hooksOn, count) => {
+    await writePlugin('keeper', files, manifest);
+    await expect(start(true, hooksOn)).rejects.toThrow(`hooks.json (${count})`);
+    /** Without the setting, the same package leaves LibreChat running. */
+    await expect(start(false, hooksOn)).resolves.toBeDefined();
+  });
+
+  it('are required, but the data folder cannot be written: the start ends', async () => {
+    await writePlugin('keeper', { [HOOKS]: guard('Bash') });
+    await fs.promises.mkdir(path.join(base, 'data'));
+    await fs.promises.writeFile(path.join(base, 'data', 'plugins'), 'a file');
+    await expect(start(true)).rejects.toThrow('hooks.json (2)');
+  });
+
+  it('are required, but a second package has the same name: the start ends', async () => {
+    await writePlugin('a', { [HOOKS]: guard('Bash') }, { name: 'keeper' });
+    await writePlugin('b', { [HOOKS]: guard('Bash') }, { name: 'keeper' });
+    await expect(start(true)).rejects.toThrow(
+      path.join('b', 'ai.librechat', 'hooks', 'hooks.json'),
+    );
+  });
+
+  it.each<[string, Record<string, string>, Record<string, unknown>]>([
+    ['all are ready', { [HOOKS]: guard('Bash|mcp__github__.*') }, {}],
+    [
+      'all portable ones are ready',
+      { 'hooks.json': portable({ PreToolUse: [{ command: 'check' }] }) },
+      latest,
+    ],
+    ['there is none', {}, {}],
+    [
+      'only a hook that refuses nothing is missing',
+      { [HOOKS]: hooks({ Setup: [{ hooks: [handler] }] }) },
+      {},
+    ],
+    ['a file has the name of portable hooks in version 1.0.0', { 'hooks.json': '{' }, {}],
+  ])('are required, and %s: LibreChat starts', async (_case, files, manifest) => {
+    await writePlugin('keeper', files, manifest);
+    await expect(start(true)).resolves.toBeDefined();
+  });
+
+  it('are required, and a package has both kinds: each document is counted by itself', async () => {
+    const wrong = portable({ PreToolUse: [{ command: 'check' }, { command: 'check', hooks: [] }] });
+    const right = portable({ PreToolUse: [{ command: 'check' }] });
+    const own = path.join('keeper', 'ai.librechat', 'hooks', 'hooks.json');
+    const other = path.join('keeper', 'hooks.json');
+
+    await writePlugin('keeper', { [HOOKS]: guard('Glob'), 'hooks.json': wrong }, latest);
+    const both = await start(true).catch((error: Error) => error.message);
+    expect(both).toContain(`${own} (2)`);
+    expect(both).toContain(`${other} (1)`);
+
+    await writePlugin('keeper', { [HOOKS]: guard('Glob'), 'hooks.json': right }, latest);
+    const one = await start(true).catch((error: Error) => error.message);
+    expect(one).toContain(`${own} (2)`);
+    expect(one).not.toContain(`${other} (`);
+
+    await writePlugin('keeper', { [HOOKS]: guard('Bash'), 'hooks.json': right }, latest);
+    await expect(start(true)).resolves.toBeDefined();
+  });
+
+  it('are required, and there is no plugin folder: LibreChat starts', async () => {
+    await fs.promises.rm(pluginsDir, { recursive: true });
+    await expect(start(true)).resolves.toBeDefined();
+  });
+
+  it('give two processes one fingerprint only when both run the same', async () => {
+    await writePlugin('keeper', { [HOOKS]: guard('Bash') });
+    const first = (await start(true)).fingerprint();
+    expect((await start(false)).fingerprint()).toBe(first);
+    expect((await start(false, false)).fingerprint()).not.toBe(first);
+
+    await writePlugin('keeper', { [HOOKS]: guard('Write') });
+    const changed = (await start(false)).fingerprint();
+    expect(changed).not.toBe(first);
+    await writePlugin('other', {});
+    expect((await start(false)).fingerprint()).not.toBe(changed);
+  });
+
+  it('ignores portable event order but distinguishes handler order within an event', async () => {
+    const fingerprint = async (events: Record<string, unknown>) => {
+      await writePlugin('keeper', { 'hooks.json': portable(events) }, latest);
+      return (await start(true)).fingerprint();
+    };
+    const before = [{ command: 'check' }, { command: 'record' }];
+    const after = [{ command: 'report' }];
+    const web = await fingerprint({ PreToolUse: before, PostToolUse: after });
+    expect(await fingerprint({ PostToolUse: after, PreToolUse: before })).toBe(web);
+    expect(await fingerprint({ PreToolUse: [...before].reverse(), PostToolUse: after })).not.toBe(
+      web,
+    );
+  });
+
+  it('give portable guards with another command or time limit another fingerprint', async () => {
+    const seen = new Set<string>();
+    for (const command of ['check', 'other']) {
+      const hooks = portable({ PreToolUse: [{ command }] });
+      await writePlugin('keeper', { 'hooks.json': hooks }, latest);
+      seen.add((await start(false)).fingerprint());
+    }
+    seen.add((await start(false, true, 5_000)).fingerprint());
+    expect(seen.size).toBe(3);
+  });
+
+  it('give a guard with another condition or another written name another fingerprint', async () => {
+    const seen = new Set<string>();
+    const groups = [
+      { matcher: 'Bash' },
+      { matcher: 'bash_tool' },
+      { matcher: 'Bash', if: 'Bash(git commit:*)' },
+      { matcher: 'Bash', if: 'Bash(git status:*)' },
+    ];
+    for (const group of groups) {
+      const hooks = { PreToolUse: [{ ...group, hooks: [{ type: 'command', command: 'true' }] }] };
+      await writePlugin('keeper', { [HOOKS]: JSON.stringify({ hooks }) });
+      seen.add((await start(false)).fingerprint());
+    }
+    expect(seen.size).toBe(groups.length);
+  });
+});
+
 describe('loadPluginsFromDirectory', () => {
   it('returns an empty registry when the directory is absent and unconfigured', async () => {
     const registry = await loadPluginsFromDirectory(path.join(base, 'missing'), { env: {} });
@@ -102,8 +303,8 @@ describe('loadPluginsFromDirectory', () => {
   it('creates a persistent data directory per plugin', async () => {
     await writePlugin('alpha', {});
     const registry = await load();
-    const dataDirectory = registry.list()[0].dataDirectory;
-    expect(dataDirectory).toBe(path.join(base, 'data/plugins', 'alpha'));
+    const dataDirectory = path.join(base, 'data/plugins', 'alpha');
+    expect(registry.list()[0].dataDirectory).toBe(dataDirectory);
     expect((await fs.promises.stat(dataDirectory)).isDirectory()).toBe(true);
   });
 
@@ -123,16 +324,12 @@ describe('loadPluginsFromDirectory', () => {
     expect(registry.list()).toHaveLength(1);
   });
 
-  it('isolates a plugin whose data directory cannot be created', async () => {
-    const dataRoot = path.join(base, 'data/plugins');
-    await fs.promises.mkdir(dataRoot, { recursive: true });
-    await fs.promises.writeFile(path.join(dataRoot, 'alpha'), 'occupied by a file');
-    await writePlugin('alpha', {});
-    await writePlugin('beta', { 'skills/beta-skill/SKILL.md': skillDocument('beta-skill') });
+  it('loads skills when the data root cannot be created', async () => {
+    await fs.promises.writeFile(path.join(base, 'data'), 'occupied by a file');
+    await writePlugin('alpha', { 'skills/alpha-skill/SKILL.md': skillDocument('alpha-skill') });
 
     const registry = await load();
-    expect(registry.list().map((plugin) => plugin.manifest.name)).toEqual(['beta']);
-    expect(registry.skills().map((skill) => skill.name)).toEqual(['beta-skill']);
+    expect(registry.skills().map((skill) => skill.name)).toEqual(['alpha-skill']);
     expect(registry.diagnostics().map((issue) => issue.code)).toContain(
       'data_directory_unavailable',
     );
@@ -174,25 +371,55 @@ describe('loadPluginsFromDirectory', () => {
       expect(registry.skills().map((skill) => skill.name)).toEqual(['from-first']);
     });
 
-    it('keeps the first skill and reports the duplicate', async () => {
-      await writePlugin('alpha', { 'skills/shared/SKILL.md': skillDocument('shared') });
-      await writePlugin('beta', { 'skills/shared/SKILL.md': skillDocument('shared') });
+    it('loads the same skill of two plugins under two names and reports it', async () => {
+      const files = {
+        'skills/shared/SKILL.md': skillDocument('shared'),
+        'skills/shared/a.md': 'a',
+      };
+      await writePlugin('alpha', files);
+      await writePlugin('beta', files);
 
       const registry = await load();
-      expect(registry.skills()).toHaveLength(1);
-      expect(registry.diagnostics().map((issue) => issue.message)).toContainEqual(
-        expect.stringContaining('already provided by another plugin'),
+      const skills = registry.skills();
+      expect(skills.map((skill) => skill.name)).toEqual(['shared', 'beta-shared']);
+      expect(new Set(skills.map((skill) => skill._id.toString())).size).toBe(2);
+      expect(new Set(skills.flatMap((skill) => skill.files.map((file) => file.file_id))).size).toBe(
+        2,
       );
+      expect(registry.diagnostics()).toEqual([
+        {
+          code: 'skill_renamed',
+          severity: 'warning',
+          message: 'Skill "shared" is called "beta-shared" in LibreChat',
+          location: 'beta/skills/shared',
+        },
+      ]);
     });
 
-    it('keeps the first MCP server and reports the duplicate', async () => {
-      const server = { github: { type: 'streamable-http', url: 'https://a.example/mcp' } };
-      await writePlugin('alpha', { 'mcp.json': mcpDocument(server) });
-      await writePlugin('beta', { 'mcp.json': mcpDocument(server) });
+    it('gives a skill named like a word of the app another name', async () => {
+      await writePlugin('alpha', { 'skills/help/SKILL.md': skillDocument('help') });
+      const registry = await load();
+      expect(registry.skills().map((skill) => skill.name)).toEqual(['alpha-help']);
+      expect(registry.diagnostics().map((issue) => issue.code)).toEqual(['skill_renamed']);
+    });
+
+    it('loads servers of one name from two plugins and says what the second is called', async () => {
+      const server = (host: string) =>
+        mcpDocument({ github: { type: 'streamable-http', url: `https://${host}/mcp` } });
+      await writePlugin('alpha', { 'mcp.json': server('a.example') });
+      await writePlugin('beta', { 'mcp.json': server('b.example') });
 
       const registry = await load();
-      expect(Object.keys(registry.mcpServers())).toEqual(['github']);
-      expect(registry.diagnostics().map((issue) => issue.code)).toContain('mcp_server_invalid');
+      expect(registry.mcpServers()).toMatchObject({
+        github: { url: 'https://a.example/mcp' },
+        'beta-github': { url: 'https://b.example/mcp', title: 'github' },
+      });
+      expect(registry.diagnostics()).toEqual([
+        expect.objectContaining({
+          code: 'mcp_server_renamed',
+          message: expect.stringContaining('"beta-github"'),
+        }),
+      ]);
     });
   });
 });

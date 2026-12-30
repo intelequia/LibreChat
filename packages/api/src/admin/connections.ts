@@ -26,6 +26,7 @@ import { allowsKind, eventSettings } from '~/agents/events/settings';
 import { createProviders } from '~/agents/events/providers';
 import { ProviderError } from '~/agents/events/provider';
 import { getSafeErrorMetadata } from '~/utils/errors';
+import { DEFAULT_GITHUB_HOST } from '~/pulls/github';
 import { createAdminAuditEmitter } from './audit';
 
 type Env = Readonly<Record<string, string | undefined>>;
@@ -113,6 +114,7 @@ function view(connection: ConnectionView): AdminConnection {
     installation: connection.installation,
     account: { id: connection.account.id, name: connection.account.name },
     status: connection.status,
+    ...(connection.removing && { removing: true }),
     ...(connection.operatorSuspended !== undefined && {
       operatorSuspended: connection.operatorSuspended,
     }),
@@ -121,6 +123,13 @@ function view(connection: ConnectionView): AdminConnection {
     ...(connection.name != null && { name: connection.name }),
     ...(connection.integration != null && { integration: connection.integration }),
   };
+}
+
+/** github.com answers every account's picture by its id. Ids of another GitHub host are not its. */
+function pictureOf({ provider, account }: ConnectionView, host?: string): string | undefined {
+  return provider === 'github' && host === DEFAULT_GITHUB_HOST && /^\d+$/.test(account.id)
+    ? `https://avatars.githubusercontent.com/u/${account.id}?s=64`
+    : undefined;
 }
 
 function refuse(
@@ -374,8 +383,10 @@ export function createAdminConnectionHandlers(deps: AdminConnectionDeps): {
       connections: found.map((connection, i) => {
         const entry = shared?.[i];
         const held = hooks?.get(connection.id);
+        const avatar = pictureOf(connection, events?.github?.host);
         return {
           ...view(connection),
+          ...(avatar != null && { avatar }),
           ...(entry && { access: entry }),
           ...(held && { hooks: held }),
         };

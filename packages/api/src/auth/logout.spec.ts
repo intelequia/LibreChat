@@ -76,6 +76,25 @@ describe('createLogoutCookieClearing', () => {
     expect(cleared).toEqual(['refreshToken', 'session_hint']);
   });
 
+  it.each<[string, Record<string, string>]>([
+    ['a connection was started', { oauth_session: 'bound' }],
+    ['a provider sign-in named somebody', { oauth_signed_in: 'named' }],
+  ])('ends the OAuth sign-ins the browser still has under way when %s', (_case, held) => {
+    const { res } = run(held);
+
+    const cleared = (res.clearCookie as jest.Mock).mock.calls.map(
+      ([name, options]) => `${name} ${options.path}`,
+    );
+    expect(cleared).toEqual([
+      'oauth_session /api',
+      'oauth_signed_in /api',
+      'oauth_csrf /api/mcp',
+      'oauth_csrf /api/actions',
+      'oauth_csrf /api/integrations/oauth/callback',
+      'oauth_csrf /api/pull-requests/oauth/callback',
+    ]);
+  });
+
   it('drops a later clear of a session cookie the browser did not send', () => {
     const { res, setHeader } = run({ refreshToken: 'refresh', 'connect.sid': 's%3Aold' });
 
@@ -219,7 +238,7 @@ describe('createLogoutUser', () => {
   beforeAll(async () => {
     process.env.JWT_REFRESH_SECRET = 'logout-spec-refresh-secret';
     server = await MongoMemoryServer.create();
-    await mongoose.connect(server.getUri());
+    await mongoose.connect(server.getUri(), { autoIndex: false, autoCreate: false });
     createModels(mongoose);
   }, 60000);
 

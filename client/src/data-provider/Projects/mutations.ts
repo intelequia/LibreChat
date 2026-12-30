@@ -1,8 +1,10 @@
 import { useCallback } from 'react';
+import { useStore } from 'jotai';
 import { useRecoilCallback } from 'recoil';
 import { useToastContext } from '@librechat/client';
-import { dataService, QueryKeys } from 'librechat-data-provider';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { Constants, dataService, QueryKeys } from 'librechat-data-provider';
+import { getReasoningStateKey, heldSendFamily } from '@librechat/chat/react';
 import type {
   TChatProject,
   TConversation,
@@ -11,6 +13,7 @@ import type {
   TUpdateChatProjectRequest,
   TAssignConversationToProjectRequest,
   TAssignConversationToProjectResponse,
+  TMessage,
 } from 'librechat-data-provider';
 import type { QueryClient, UseMutationResult } from '@tanstack/react-query';
 import { enqueue, updateConvoInAllQueries, invalidateConversationLists } from '~/utils';
@@ -52,19 +55,19 @@ export const useUpdateProjectMutation = (): UseMutationResult<
 };
 
 /** Takes the open chat out of a project in this tab; the server has done so for the stored chats. */
-const useClearActiveProject = (): ((projectId: string) => Promise<boolean>) =>
+const useClearActiveProject = (): ((projectId: string) => Promise<string | null>) =>
   useRecoilCallback(
     ({ snapshot, set }) =>
       async (projectId: string) => {
         const conversation = await snapshot.getPromise(store.conversationByIndex(0));
         if (!conversation?.conversationId || conversation.chatProjectId !== projectId) {
-          return false;
+          return null;
         }
         set(store.updateConversationSelector(conversation.conversationId), {
           ...conversation,
           chatProjectId: null,
         });
-        return true;
+        return conversation.conversationId;
       },
     [],
   );
@@ -73,21 +76,32 @@ const useClearActiveProject = (): ((projectId: string) => Promise<boolean>) =>
 export const useLostProject = (): ((projectId: string) => void) => {
   const localize = useLocalize();
   const queryClient = useQueryClient();
+  const jotaiStore = useStore();
   const { showToast } = useToastContext();
   const clear = useClearActiveProject();
   return useCallback(
     (projectId) => {
       void clear(projectId).then((cleared) => {
-        if (!cleared) {
-          return;
-        }
-        showToast({ message: localize('com_ui_project_access_lost'), status: 'info' });
+        /* The server returned the person's chats to their own list, open or not. */
         queryClient.invalidateQueries([QueryKeys.projects]);
         invalidateConversationLists(queryClient);
         queryClient.invalidateQueries([QueryKeys.pinnedConversations]);
+        if (!cleared) {
+          return;
+        }
+        /** An unsent turn in a chat that was never saved is in no list, and says why on its own. */
+        const unsent =
+          cleared === Constants.NEW_CONVO &&
+          Boolean(
+            queryClient.getQueryData<TMessage[]>([QueryKeys.messages, cleared])?.length ||
+              jotaiStore.get(heldSendFamily(getReasoningStateKey(cleared, 0))),
+          );
+        if (!unsent) {
+          showToast({ message: localize('com_ui_project_access_lost'), status: 'info' });
+        }
       });
     },
-    [clear, localize, queryClient, showToast],
+    [clear, jotaiStore, localize, queryClient, showToast],
   );
 };
 

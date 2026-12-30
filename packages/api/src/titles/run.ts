@@ -9,11 +9,13 @@ import type { CollectedCharge } from '~/agents/chat/usage';
 import type { ServerRequest } from '~/types/http';
 import type { RequestBody } from '~/types';
 import { getProviderConfig, resolveTitleConfig } from '~/endpoints/config/providers';
+import { getSideCallParameters, keepSideCallOptions } from '~/agents/sideCall';
 import { requirePrivateTextAdmission } from '~/protection/private/submission';
 import { getBalanceConfig, getTransactionsConfig } from '~/app/config';
 import { getAgentRegion } from '~/endpoints/bedrock/initialize';
 import { createSafeAgent, createSafeUser } from '~/utils/env';
 import { resolveRequestTenantId } from '~/middleware/tenant';
+import { removeDeniedProviderTools } from '~/agents/search';
 import { prepareTitleClientOptions } from '~/agents/client';
 import { resolveConfigHeaders } from '~/utils/headers';
 import { createUsageCollector } from '~/agents/usage';
@@ -94,12 +96,19 @@ export async function generateRunTitle(
 
   const configured = config.titleModel !== Constants.CURRENT_MODEL ? config.titleModel : undefined;
   const model = configured || agent.model || agent.model_parameters?.model;
+  const sideCall = { model, source, parameters: config.titleModelParameters };
   const options = await source.getOptions({
     req,
     endpoint,
-    model_parameters: { model, ...getAgentRegion(agent, endpoint) },
+    model_parameters: {
+      ...getSideCallParameters(sideCall),
+      model,
+      ...getAgentRegion(agent, endpoint),
+    },
     db,
   });
+
+  removeDeniedProviderTools(appConfig?.endpoints?.[EModelEndpoint.agents]?.toolApproval, options);
 
   let provider = options.provider ?? source.overrideProvider ?? agent.provider;
   if (endpoint === EModelEndpoint.azureOpenAI) {
@@ -112,6 +121,7 @@ export async function generateRunTitle(
     llmConfig: options.llmConfig as Record<string, unknown>,
     configOptions: options.configOptions as Record<string, unknown> | undefined,
     titleMethod,
+    kept: keepSideCallOptions({ ...sideCall, provider, llmConfig: options.llmConfig }),
   });
   if (
     provider === Providers.GOOGLE &&

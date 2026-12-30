@@ -408,22 +408,22 @@ describe('Conversation Operations', () => {
     });
 
     it('returns the durable conversation when the optional reply stamp fails', async () => {
-      const read = Conversation.collection.findOne.bind(Conversation.collection);
-      const find = jest
-        .spyOn(Conversation.collection, 'findOne')
-        .mockImplementation((filter, options) => {
+      const write = Conversation.collection.findOneAndUpdate.bind(Conversation.collection);
+      const stamp = jest
+        .spyOn(Conversation.collection, 'findOneAndUpdate')
+        .mockImplementation((filter, update, options?: FindOneAndUpdateOptions) => {
           if (options?.projection?.lastResponseAt === 1)
-            throw new Error('reply stamp read unavailable');
-          return read(filter, options);
+            throw new Error('reply stamp write unavailable');
+          return write(filter, update, options ?? {});
         });
       let result;
       try {
         result = await saveConvo(mockCtx, mockConversationData, {
           stampReply: true,
-          replyMessageId: 'reply-failed-read',
+          replyMessageId: 'reply-failed-write',
         });
       } finally {
-        find.mockRestore();
+        stamp.mockRestore();
       }
 
       expect(result).toMatchObject({
@@ -436,6 +436,39 @@ describe('Conversation Operations', () => {
       expect(saved?.title).toBe(mockConversationData.title);
       expect(saved?.lastResponseAt).toBeUndefined();
     });
+
+    it.each(['updatedAt', 'lastResponseAt'])(
+      'retries against a newer %s written between the save and reply stamp',
+      async (field) => {
+        const { conversationId } = mockConversationData;
+        const newer = new Date(Date.now() + 60_000);
+        const write = Conversation.collection.findOneAndUpdate.bind(Conversation.collection);
+        jest
+          .spyOn(Conversation.collection, 'findOneAndUpdate')
+          .mockImplementationOnce(async (filter, update, options?: FindOneAndUpdateOptions) => {
+            const saved = await write(filter, update, options ?? {});
+            await Conversation.collection.updateOne(
+              { conversationId },
+              { $set: { [field]: newer } },
+            );
+            return saved;
+          });
+
+        const result = await saveConvo(mockCtx, mockConversationData, {
+          stampReply: true,
+          replyMessageId: 'reply-after-race',
+          omitMessages: true,
+        });
+
+        expect(result?.lastResponseAt?.getTime()).toBeGreaterThan(newer.getTime());
+        expect(result?.messages).toBeUndefined();
+        expect(await Conversation.findOne({ conversationId }).lean()).toMatchObject({
+          lastResponseAt: result?.lastResponseAt,
+          updatedAt: result?.lastResponseAt,
+          lastResponseMessageId: 'reply-after-race',
+        });
+      },
+    );
 
     it('advances past a future stamp when a save host clock is behind', async () => {
       await saveConvo(
@@ -5013,6 +5046,112 @@ describe('Conversation Operations', () => {
       expect(tag?.count).toBe(2);
     });
 
+    it('counts a bookmark once per chat when two deletes overlap', async () => {
+      await ConversationTag.create({ user: 'user123', tag: 'work', count: 3, position: 1 });
+      await ConversationTag.create({ user: 'user123', tag: 'urgent', count: 1, position: 2 });
+      const [first, second, kept] = [uuidv4(), uuidv4(), uuidv4()];
+      await Conversation.create(
+        [
+          { conversationId: first, tags: ['work'] },
+          { conversationId: second, tags: ['work', 'urgent'] },
+          { conversationId: kept, tags: ['work'] },
+        ].map((chat) => ({ ...chat, user: 'user123', endpoint: EModelEndpoint.openAI })),
+      );
+
+      /* The batch has read both chats; the single delete takes the first before it removes any. */
+      await deleteConvos(
+        'user123',
+        { conversationId: { $in: [first, second] } },
+        {
+          beforeDelete: async () => {
+            await deleteConvos('user123', { conversationId: first });
+          },
+        },
+      );
+
+      const counts = await ConversationTag.find({ user: 'user123' }).sort({ position: 1 }).lean();
+      expect(counts.map(({ tag, count }) => [tag, count])).toEqual([
+        ['work', 1],
+        ['urgent', 0],
+      ]);
+    });
+
+    it('finishes the chats already removed when a later delete command fails', async () => {
+      /* Chats without a bookmark are deleted after the bookmarked ones, in any read order. */
+      const chats = [
+        { conversationId: uuidv4(), tags: ['work'] },
+        { conversationId: uuidv4(), tags: ['work'] },
+        { conversationId: uuidv4(), tags: [] },
+      ];
+      const projects = await ChatProject.create(
+        chats.map(({ conversationId }) => ({
+          user: 'user123',
+          name: conversationId,
+          conversationCount: 1,
+        })),
+      );
+      await Conversation.create(
+        chats.map((chat, index) => ({
+          ...chat,
+          user: 'user123',
+          endpoint: EModelEndpoint.openAI,
+          chatProjectId: String(projects[index]._id),
+        })),
+      );
+      await Conversation.create({
+        conversationId: uuidv4(),
+        user: 'user123',
+        endpoint: EModelEndpoint.agents,
+        subagentThread: {
+          rootConversationId: chats[1].conversationId,
+          parentConversationId: chats[1].conversationId,
+          parentMessageId: uuidv4(),
+          parentToolCallId: 'tool-1',
+          subagentType: 'agent-child',
+          subagentKind: 'agent' as const,
+          depth: 1,
+        },
+      });
+      const grants = mongoose.models.ToolApprovalGrant.collection;
+      await grants.insertMany(
+        chats.map(({ conversationId }) => ({ user: 'user123', conversationId })),
+      );
+      const original = Conversation.deleteMany.bind(Conversation);
+      const pass = ((...args: Parameters<typeof original>) =>
+        original(...args)) as unknown as typeof Conversation.deleteMany;
+      const failure = jest
+        .spyOn(Conversation, 'deleteMany')
+        .mockImplementationOnce(pass)
+        .mockImplementationOnce(pass)
+        .mockRejectedValueOnce(new Error('delete unavailable'));
+
+      /* Another delete takes the first chat, so the command for its bookmarks removes only one. */
+      await expect(
+        deleteConvos(
+          'user123',
+          { conversationId: { $in: chats.map(({ conversationId }) => conversationId) } },
+          {
+            beforeDelete: async (ids) => {
+              if (!ids.includes(chats[0].conversationId)) return;
+              await deleteConvos('user123', { conversationId: chats[0].conversationId });
+            },
+          },
+        ),
+      ).rejects.toThrow('delete unavailable');
+      failure.mockRestore();
+
+      const kept = await Conversation.find({ user: 'user123' }).lean<IConversation[]>();
+      expect(kept).toHaveLength(1);
+      expect(
+        (await grants.find({ user: 'user123' }).toArray()).map((g) => g.conversationId),
+      ).toEqual(kept.map(({ conversationId }) => conversationId));
+
+      await deleteConvos('user123', {});
+
+      const counts = await ChatProject.find({ user: 'user123' }).lean<IChatProject[]>();
+      expect(counts.map(({ conversationCount }) => conversationCount)).toEqual([0, 0, 0]);
+    });
+
     it('still decrements tag counts AND returns the deleted ids when message deletion fails', async () => {
       await ConversationTag.create({ user: 'user123', tag: 'work', count: 2, position: 1 });
       const convoId = uuidv4();
@@ -5229,19 +5368,12 @@ describe('Conversation Operations', () => {
           chatProjectId: project._id!.toString(),
         })),
       );
-      const countDocumentsSpy = jest
-        .spyOn(Conversation, 'countDocuments')
-        .mockRejectedValueOnce(new Error('transient project refresh failure'));
+      jest.spyOn(Conversation, 'aggregate').mockImplementationOnce(() => {
+        throw new Error('transient project refresh failure');
+      });
 
-      try {
-        const result = await archiveAllConvos('user123');
-        expect(result.archivedCount).toBe(projects.length);
-        /** Ten in the first batch and one in the second, then a replay of the one that
-         * failed: nothing else in the run is still competing with it by then. */
-        expect(countDocumentsSpy).toHaveBeenCalledTimes(projects.length + 1);
-      } finally {
-        countDocumentsSpy.mockRestore();
-      }
+      const result = await archiveAllConvos('user123');
+      expect(result.archivedCount).toBe(projects.length);
 
       const refreshed = await ChatProject.find({ user: 'user123' }).lean<IChatProject[]>();
       expect(refreshed).toHaveLength(projects.length);
@@ -7469,7 +7601,12 @@ describe('Conversation Operations', () => {
           },
           interrupt: {
             id: `interrupt-${suffix}`,
-            payload: { type: 'ask_user_question', actionId: `action-${suffix}` },
+            payload: {
+              type: 'ask_user_question',
+              actionId: `action-${suffix}`,
+              args: { filter: {} },
+              toolApprovalBindings: {},
+            },
           },
           suspensionDigest: `digest-${suffix}`,
         });
@@ -7551,7 +7688,7 @@ describe('Conversation Operations', () => {
           }),
         ).resolves.toEqual({ status: 'stored' });
         await expect(methods.getAgentEventActorSnapshot(owner)).resolves.toMatchObject({
-          suspension: { kind: 'human_decision' },
+          suspension: { kind: 'human_decision', suspension: first },
         });
         await expect(
           methods.storeAgentEventActorSuspension({
@@ -12248,5 +12385,81 @@ describe('conversation context anchor', () => {
       },
     ]);
     expect(await readStored(imported)).not.toHaveProperty('contextAnchor');
+  });
+});
+
+describe('the start of a chat', () => {
+  const user = 'user-start';
+  const stored = (conversationId: string) =>
+    Conversation.findOne({ user, conversationId }).select('+startDue').lean();
+  const save = (
+    conversationId: string,
+    metadata?: Parameters<ConversationMethods['saveConvo']>[2],
+  ) => methods.saveConvo({ userId: user }, { conversationId, title: 'Chat' }, metadata);
+
+  beforeEach(() => Conversation.deleteMany({ user }));
+
+  it('is due in a chat that is copied or imported, for one caller only', async () => {
+    const conversationId = uuidv4();
+    await methods.bulkSaveConvos([{ user, conversationId, endpoint: EModelEndpoint.agents }]);
+    expect(await methods.getConvo(user, conversationId)).not.toHaveProperty('startDue');
+    expect(await methods.claimSessionStart('someone-else', conversationId)).toBe(false);
+
+    const claims = await Promise.all(
+      Array.from({ length: 5 }, () => methods.claimSessionStart(user, conversationId)),
+    );
+    expect(claims.filter(Boolean)).toHaveLength(1);
+    expect(await methods.claimSessionStart(user, conversationId)).toBe(false);
+
+    /** Saving the same rows again starts nothing. */
+    await methods.bulkSaveConvos([{ user, conversationId, endpoint: EModelEndpoint.agents }]);
+    expect(await methods.claimSessionStart(user, conversationId)).toBe(false);
+  });
+
+  it('is due in a chat that is saved without a turn, and not in one that a turn saves', async () => {
+    const [later, now] = [uuidv4(), uuidv4()];
+    await save(later, { startsLater: true });
+    await save(now);
+    expect(await stored(later)).toHaveProperty('startDue', true);
+    expect(await stored(now)).not.toHaveProperty('startDue');
+    await save(now, { startsLater: true });
+    expect(await methods.claimSessionStart(user, now)).toBe(false);
+  });
+
+  it('keeps what plugins said for a first turn that fails, and out of what people get', async () => {
+    const [conversationId, copied] = [uuidv4(), uuidv4()];
+    const messages = createMessageMethods(mongoose);
+    const notes = [{ plugin: 'Style', text: 'Be kind.', isStart: true }];
+    await methods.bulkSaveConvos([{ user, conversationId, endpoint: EModelEndpoint.agents }]);
+    await methods.saveStartNotes('someone-else', conversationId, notes);
+    expect(await messages.findStartNotes(user, conversationId)).toEqual([]);
+
+    await methods.saveStartNotes(user, conversationId, notes);
+    expect(await messages.findStartNotes(user, conversationId)).toEqual(notes);
+    expect(await messages.findStartNotes('someone-else', conversationId)).toEqual([]);
+    expect(await methods.getConvo(user, conversationId)).not.toHaveProperty('startNotes');
+
+    await methods.saveConvo(
+      { userId: user },
+      { conversationId, startNotes: [] },
+      { unsetFields: { startNotes: 1 } },
+    );
+    expect(await messages.findStartNotes(user, conversationId)).toEqual(notes);
+    await methods.bulkSaveConvos([{ user, conversationId: copied, startNotes: notes }]);
+    expect(await messages.findStartNotes(user, copied)).toEqual([]);
+  });
+
+  it('is no field that a save can set or clear', async () => {
+    const conversationId = uuidv4();
+    await methods.saveConvo({ userId: user }, { conversationId, startDue: true });
+    expect(await stored(conversationId)).not.toHaveProperty('startDue');
+    const copied = uuidv4();
+    await methods.bulkSaveConvos([{ user, conversationId: copied, startDue: false }]);
+    await methods.saveConvo(
+      { userId: user },
+      { conversationId: copied, startDue: false },
+      { unsetFields: { startDue: 1 } },
+    );
+    expect(await methods.claimSessionStart(user, copied)).toBe(true);
   });
 });

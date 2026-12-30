@@ -1,7 +1,8 @@
 import { EXHIBITS_CONFIG_KEY } from 'librechat-data-provider';
 import type { AppConfig } from '@librechat/data-schemas';
-import type { SlotGrant, SlotTicket, ViewGrant } from './token';
+import type { ServedGrant, SlotGrant, SlotTicket, ViewGrant } from './token';
 import type { ContentAddress, Shown } from './content';
+import { isLegacyCredential } from '../../credentials';
 import { resolveArtifactOrigin } from './address';
 import { createViewTokens } from './token';
 import { contentOf } from './content';
@@ -45,8 +46,12 @@ export const configuredOrigin = (
     appUrls: [env.DOMAIN_CLIENT, env.DOMAIN_SERVER].filter(isUrl),
   });
 
+/** A retired default is not this server's own key, so it neither signs nor opens an address. */
+const ownKey = (key?: string): string | undefined =>
+  isLegacyCredential('CREDS_KEY', key) ? undefined : key;
+
 export const configuredTokens = (env: OriginEnv): ReturnType<typeof createViewTokens> =>
-  createViewTokens({ current: env.CREDS_KEY, previous: env.CREDS_KEY_PREVIOUS });
+  createViewTokens({ current: ownKey(env.CREDS_KEY), previous: ownKey(env.CREDS_KEY_PREVIOUS) });
 
 /** The caller checks access first. It is checked again each time the address is used. */
 export function createViewLinks(env: OriginEnv): ViewLinks {
@@ -58,6 +63,34 @@ export function createViewLinks(env: OriginEnv): ViewLinks {
     }
     const { token, expiresAt } = tokens.sign(grant);
     return { url: `${origin.value.of(grant.artifactId)}/exhibit/${token}/view`, expiresAt };
+  };
+}
+
+/** The token in an address of artifact content. */
+const TOKEN = /\/exhibit\/([\w.-]+)\//;
+
+/** An address that ends within this has as good as ended for a page that loads from it. */
+const SOON_MS = 60_000;
+
+/** What an address was made for, and whether it has ended. */
+export interface ReadAddress {
+  grant: ServedGrant;
+  hasEnded: boolean;
+}
+
+/**
+ * What an address was made for, also after it has ended: an open page asks about what it shows,
+ * and an address that is old is not one that was taken back. Nothing is served to it.
+ */
+export function createAddressReader(env: OriginEnv): (url: string) => ReadAddress | undefined {
+  const tokens = configuredTokens(env);
+  return (url) => {
+    const token = TOKEN.exec(url)?.[1];
+    if (token === undefined || !tokens) {
+      return undefined;
+    }
+    const grant = tokens.verify(token, 0);
+    return grant && { grant, hasEnded: !tokens.verify(token, Date.now() + SOON_MS) };
   };
 }
 

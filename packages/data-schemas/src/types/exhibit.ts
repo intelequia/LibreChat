@@ -32,6 +32,12 @@ export interface IArtifact {
   currentVersion: number;
   /** Whether the page of the live version may make calls. */
   isLive?: boolean;
+  /** When a note was kept on it last, while there is one. Saves opening it a query. */
+  notedAt?: Date;
+  /** Notes are shown without the names of their authors. */
+  hidesNames?: boolean;
+  /** Highest number given to a person who kept notes without a name. */
+  readerCount?: number;
   /** Highest version number handed to a writer, published or not. */
   lastNumber: number;
   /** Guards title and description edits; publishing is guarded by `currentVersion`. */
@@ -270,6 +276,107 @@ export interface ArtifactConsentKey {
   artifactId: string;
   user: string;
 }
+
+/** What the page has at a place, as its script tells it. */
+export interface ArtifactMarkupElement {
+  /** Its tag, with its id and classes. */
+  name: string;
+  text?: string;
+}
+
+/** One mark of a drawing. */
+export interface ArtifactMarkupMark {
+  type: 'pen' | 'box' | 'arrow' | 'pin';
+  /** Left, top, width and height in thousandths of what was visible. For an arrow, its tip. */
+  box: number[];
+  /** Written by the page, so as untrusted as the artifact. Absent where no script can tell. */
+  element?: ArtifactMarkupElement;
+  inside?: ArtifactMarkupElement[];
+}
+
+/**
+ * Where a person marked a version, for the agent that reads their message. The message names it by
+ * its id and has their notes, which are not here. It ends with the chats that the message is in.
+ */
+export interface IArtifactMarkup {
+  markupId: string;
+  artifactId: string;
+  number: number;
+  user: Types.ObjectId;
+  /** Width and height of what was visible, in CSS pixels. */
+  size: number[];
+  marks: ArtifactMarkupMark[];
+  /** The chats it was sent in. */
+  chats: string[];
+  /** Until it is sent. */
+  expiresAt?: Date;
+  /** Where the deployment limits how long a drawing lasts. */
+  endsAt?: Date;
+  /** When to look whether its chats are still there. */
+  checkAt?: Date;
+  tenantId?: string;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+/**
+ * One note that a person has kept on a version, with its mark. Everybody who sees the artifact reads
+ * it, and the author of the page may be one of them. So nothing here was written by the page, and the
+ * positions that come from it are in coarse steps.
+ */
+export interface IArtifactNote {
+  noteId: string;
+  artifactId: string;
+  number: number;
+  user: Types.ObjectId;
+  /** Width and height of what was visible, in CSS pixels. */
+  size: number[];
+  type: ArtifactMarkupMark['type'];
+  /** Across and down, in thousandths of what was visible. */
+  points: number[][];
+  /**
+   * How far the page was scrolled there, in pixels. With `isInPart`, the part of it as well. With
+   * `isFixed`, the part alone, if anything.
+   */
+  scroll: number;
+  isInPart?: boolean;
+  isFixed?: boolean;
+  note?: string;
+  /**
+   * The author was told that others see their name. Never changed later, and without it the name
+   * is shown to nobody.
+   */
+  isNamed?: boolean;
+  /** Stands for the author where they were told that their name is not shown. */
+  reader?: number;
+  tenantId?: string;
+  createdAt: Date;
+}
+
+export type LeanArtifactNote = IArtifactNote & { _id: Types.ObjectId };
+
+export type ArtifactNoteMark = Pick<
+  IArtifactNote,
+  'type' | 'points' | 'scroll' | 'isInPart' | 'isFixed' | 'note'
+>;
+
+export interface KeepArtifactNotesInput {
+  artifactId: string;
+  number: number;
+  user: string;
+  size: number[];
+  isNamed: boolean;
+  marks: ArtifactNoteMark[];
+  /** The most notes on the artifact, and of this person there. */
+  limits: { all: number; each: number };
+}
+
+export type LeanArtifactMarkup = IArtifactMarkup & { _id: Types.ObjectId };
+
+export type SaveArtifactMarkupInput = Pick<
+  IArtifactMarkup,
+  'artifactId' | 'number' | 'size' | 'marks' | 'endsAt'
+> & { user: string };
 
 /**
  * The public address of an artifact. Whoever has it may look, without an account. There is one for

@@ -10,8 +10,11 @@ import type {
   PartRenderProps,
   ToolRenderProps,
 } from './partTypes';
+import { getToolMeta, isNotRun, settledStatus } from '../core/parts/outcome';
 import { useMessageContext } from '../react/message';
 import { partRenderers } from './partRenderers';
+import { RatedCall } from './parts/rating';
+import { ToolNote } from './parts/note';
 
 type ToolCallPart = ContentPart<ContentTypes.TOOL_CALL>;
 type ToolCallValue = ToolCallPart[ContentTypes.TOOL_CALL];
@@ -41,7 +44,12 @@ const renderToolCall = (
     return renderers.parts[ContentTypes.TOOL_CALL]?.(props) ?? null;
   }
   /** A dispatcher call renders as the tool it ran. */
-  const displayCall = resolveDisplayToolCall(toolCall);
+  const ranCall = resolveDisplayToolCall(toolCall);
+  /** Drawn by the generic card, as the tool's own would present what it never did. */
+  const notRun = isNotRun(ranCall);
+  const status = notRun ? ranCall.runStepStatus : settledStatus(ranCall);
+  const displayCall =
+    status === ranCall.runStepStatus ? ranCall : { ...ranCall, runStepStatus: status };
   const toolProps: ToolRenderProps = {
     ...props,
     toolCall: displayCall,
@@ -49,13 +57,30 @@ const renderToolCall = (
     info: renderers.toolInfo ? ownEntry(renderers.toolInfo, displayCall.name) : undefined,
     matchInfo: renderers.matchToolInfo,
   };
-  const render = toolCall.clientToolCall
-    ? renderers.defaultTool
-    : (renderers.matchTool?.(displayCall) ??
-      ownEntry(renderers.tools, displayCall.name) ??
-      renderers.defaultTool);
+  const render =
+    toolCall.clientToolCall || notRun
+      ? renderers.defaultTool
+      : (renderers.matchTool?.(displayCall) ??
+        ownEntry(renderers.tools, displayCall.name) ??
+        renderers.defaultTool);
   const card = render(toolProps);
-  return renderers.wrapTool ? renderers.wrapTool(card, toolProps) : card;
+  /** A call that failed, stopped or never ran keeps its own words, and nothing is put on top. */
+  const meta =
+    toolCall.rating && getToolMeta(props.part, { [displayCall.id ?? '']: props.attachments });
+  const rating =
+    meta && !meta.failed && !meta.cancelled && !meta.notRun ? toolCall.rating : undefined;
+  return (
+    <ToolNote name={displayCall.name} cause={displayCall.cause}>
+      <RatedCall
+        call={toolCall}
+        rating={rating}
+        name={displayCall.name}
+        args={'args' in displayCall ? displayCall.args : undefined}
+      >
+        {renderers.wrapTool ? renderers.wrapTool(card, toolProps) : card}
+      </RatedCall>
+    </ToolNote>
+  );
 };
 
 /** Routes one content part to the renderer for it: the host's when given, else the package's. */

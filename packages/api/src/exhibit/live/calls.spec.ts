@@ -35,6 +35,7 @@ import { registryStatusCache } from '~/mcp/registry/cache/RegistryStatusCache';
 import { MCPServersRegistry } from '~/mcp/registry/MCPServersRegistry';
 import { createLiveHandlers, createLiveLimiter } from './handlers';
 import { createMCPAppBindingCodec } from '~/mcp/apps/binding';
+import { limitExchanges } from '~/mcp/oauth/exchange';
 import { FlowStateManager } from '~/flow/manager';
 import { createArtifactAccess } from '../access';
 import { createLiveService } from './service';
@@ -233,7 +234,7 @@ async function start(): Promise<void> {
       },
       isAppServerConfig: (...args) => registry.isAppServerConfig(...args),
       oboTrustChecker: async () => true,
-      oboTokenResolver: exchange,
+      exchange: exchange && limitExchanges(exchange),
     }),
   });
   const handlers = createLiveHandlers({
@@ -273,7 +274,7 @@ async function start(): Promise<void> {
 beforeAll(async () => {
   logger.silent = true;
   mongo = await MongoMemoryServer.create();
-  await mongoose.connect(mongo.getUri());
+  await mongoose.connect(mongo.getUri(), { autoIndex: false, autoCreate: false });
   createModels(mongoose);
   db = createMethods(mongoose);
   base = await AppService({ config: {} });
@@ -810,6 +811,27 @@ describe('nothing reaches the server', () => {
     live = { enabled: true, mcp: { allow: { warehouse: { tools: ['run_report'] } } } };
     expect(await run(viewer, page)).toEqual(['ok']);
   });
+
+  it.each<[string, Tools, string]>([
+    ['the name under which a chat shows the tool', {}, 'ok'],
+    ['another tool of the server', { report: reads() }, 'not_allowed'],
+  ])('and follows a rule that allows %s', async (_what, others, code) => {
+    const tools = { warehouse_report: reads(), ...others };
+    const { server, viewer, page } = await setUp(tools, {
+      sales: { ...report, tool: 'warehouse_report' },
+    });
+    const before = server.requests.length;
+    expect(await run(viewer, page)).toEqual(['ok']);
+    const { length } = server.requests;
+    server.received.length = 0;
+    toolApproval = { enabled: true, mode: 'dontAsk', allow: ['report_mcp_warehouse'] };
+    expect(await run(viewer, page)).toEqual([code]);
+    expect(server.received).toHaveLength(code === 'ok' ? 1 : 0);
+    /** The server is asked for nothing more than without a rule. */
+    expect(server.requests.length - length).toBeLessThanOrEqual(length - before);
+    const { body }: { body: TLiveQuestion } = await ask(viewer, page).expect(200);
+    expect(body.offers).toHaveLength(code === 'ok' ? 1 : 0);
+  });
 });
 
 describe('consent', () => {
@@ -880,6 +902,29 @@ describe('consent', () => {
         },
       }),
     ]);
+  });
+
+  it('goes on when the deployment gets a new signing key, and is then kept with that', async () => {
+    const { viewer, page } = await setUp();
+    const use = (...secrets: string[]) =>
+      Reflect.set(manager, 'appBindingCodec', createMCPAppBindingCodec(...secrets));
+    const isAnswered = async () => (await ask(viewer, page)).body.isAnswered;
+    try {
+      use('new', 'secret');
+      expect(await run(viewer, page, [EU])).toEqual(['ok']);
+      expect(await isAnswered()).toBe(true);
+      use('new');
+      expect(await run(viewer, page, [EU])).toEqual(['declined']);
+      expect(await isAnswered()).toBe(false);
+
+      use('new', 'secret');
+      await agree(viewer, page);
+      use('new');
+      expect(await run(viewer, page, [EU])).toEqual(['ok']);
+      expect(await isAnswered()).toBe(true);
+    } finally {
+      use('secret');
+    }
   });
 
   it('is not kept if the audit log needs it and does not take it', async () => {
@@ -1892,6 +1937,18 @@ describe('what an author declares', () => {
     expect(await review(author, { sales: report })).toMatchObject({
       error: { code: 'live_disabled' },
     });
+  });
+
+  it('follows a rule for the name under which a chat shows the tool', async () => {
+    const { server, author } = await setUp();
+    const list = { ...report, tool: 'warehouse_list' };
+    toolApproval = { enabled: true, mode: 'dontAsk', allow: ['list_mcp_warehouse'] };
+    expect(await review(author, { list })).toMatchObject({ ok: true });
+    server.tools = { ...server.tools, list: reads() };
+    await disconnect();
+    expect(faultsOf(await review(author, { list }))).toEqual([
+      expect.stringContaining('needs an approval at each call'),
+    ]);
   });
 
   it('says when the person has to connect first, or the server does not answer', async () => {

@@ -109,10 +109,12 @@ test.describe('agent events that start runs', () => {
     await expect(page.getByText(`E2E watch called for ${outside}`).first()).toBeVisible();
     await sendMessageAndWaitForCompletion(page, `Follow this one. E2E_WATCH:${item}`);
     await expect(page.getByText(`E2E watch called for ${item}`).first()).toBeVisible();
-    const follows = page.getByRole('list', { name: 'Pull requests this conversation follows' });
+    const follows = page.getByRole('list', {
+      name: 'Pull requests and issues this conversation follows',
+    });
     await expect(follows).toContainText(`Watching ${item}`);
     await expect(follows.getByRole('listitem')).toHaveCount(1);
-    const conversations = await conversationIds(staged.userId);
+    const conversations = await conversationIds(staged.userId, staged.agent.id);
     const replies = page.getByText(EVENT_REPLY, { exact: true });
     await expect(replies).toHaveCount(0);
 
@@ -132,7 +134,7 @@ test.describe('agent events that start runs', () => {
     });
     await expect(replies).toHaveCount(2, { timeout: 60_000 });
     await drained(subscription.id);
-    expect(await conversationIds(staged.userId)).toEqual(conversations);
+    expect(await conversationIds(staged.userId, staged.agent.id)).toEqual(conversations);
     expect(page.url()).toContain(watching);
 
     /** The agent stops watching: the row goes, and the next review starts a chat of its own. */
@@ -143,7 +145,9 @@ test.describe('agent events that start runs', () => {
     const later = await deliver(request, 'pull_request_review', review(60, 6003));
     expect(later.body).toMatchObject({ code: 'routed', enqueued: 1, skipped: {} });
     await expect
-      .poll(async () => (await conversationIds(staged.userId)).length, { timeout: 60_000 })
+      .poll(async () => (await conversationIds(staged.userId, staged.agent.id)).length, {
+        timeout: 60_000,
+      })
       .toBe(conversations.length + 1);
     await drained(subscription.id);
     expect(await thread(watching)).toEqual(before);
@@ -167,7 +171,7 @@ test.describe('agent events that start runs', () => {
       window: { ms: 4000 },
     });
     await allowTools(request, token, subscription.id);
-    const conversations = await conversationIds(staged.userId);
+    const conversations = await conversationIds(staged.userId, staged.agent.id);
 
     /** A review, a comment on it and the checks, all on #50 and all inside four seconds. */
     for (const [event, payload] of [
@@ -183,7 +187,7 @@ test.describe('agent events that start runs', () => {
     await settled(request, token, subscription.id, ['success']);
 
     /** One conversation, one run on record, one turn that names all three. */
-    const after = await conversationIds(staged.userId);
+    const after = await conversationIds(staged.userId, staged.agent.id);
     expect(after).toHaveLength(conversations.length + 1);
     const started = after.filter((id) => !conversations.includes(id))[0];
     await page.goto(`/c/${encodeURIComponent(started)}`);
@@ -226,7 +230,7 @@ test.describe('agent events that start runs', () => {
       group: { by: 'item' },
     });
     await allowTools(request, token, subscription.id);
-    const conversations = await conversationIds(staged.userId);
+    const conversations = await conversationIds(staged.userId, staged.agent.id);
 
     /** The review starts the pull request's conversation; the comment and the checks arrive
      *  before the window closes and join that start instead of waiting to continue it. */
@@ -243,7 +247,7 @@ test.describe('agent events that start runs', () => {
     await settled(request, token, subscription.id, ['success']);
 
     /** One conversation, one run, and its one turn names all three events. */
-    const after = await conversationIds(staged.userId);
+    const after = await conversationIds(staged.userId, staged.agent.id);
     expect(after).toHaveLength(conversations.length + 1);
     const started = after.filter((id) => !conversations.includes(id))[0];
     await page.goto(`/c/${encodeURIComponent(started)}`);
@@ -271,13 +275,13 @@ test.describe('agent events that start runs', () => {
     });
     await allowTools(request, token, subscription.id);
     expect((await listSubscriptions(request, token, staged.agent.id)).placeholders).toBe(true);
-    const conversations = await conversationIds(staged.userId);
+    const conversations = await conversationIds(staged.userId, staged.agent.id);
 
     const answer = await deliver(request, 'pull_request_review', review(51, 5101));
     expect(answer.body).toMatchObject({ code: 'routed', enqueued: 1 });
     await drained(subscription.id);
     await settled(request, token, subscription.id, ['success']);
-    const started = (await conversationIds(staged.userId)).filter(
+    const started = (await conversationIds(staged.userId, staged.agent.id)).filter(
       (id) => !conversations.includes(id),
     )[0];
 
@@ -314,7 +318,7 @@ test.describe('agent events that start runs', () => {
     });
     expect(subscription.when?.rules).toHaveLength(1);
     await allowTools(request, token, subscription.id);
-    const before = await conversationIds(staged.userId);
+    const before = await conversationIds(staged.userId, staged.agent.id);
 
     /** The fixture pull request carries `needs-agent`, so its review starts a run. */
     const ran = await deliver(request, 'pull_request_review', review(45, 4501));
@@ -331,7 +335,7 @@ test.describe('agent events that start runs', () => {
 
     await drained(subscription.id);
     await settled(request, token, subscription.id, ['success']);
-    expect(await conversationIds(staged.userId)).toHaveLength(before.length + 1);
+    expect(await conversationIds(staged.userId, staged.agent.id)).toHaveLength(before.length + 1);
     const editor = await openAgentEventEditor(page, staged.agent.name);
     await expect(editor.getByRole('button', { name: /Conditions/ })).toContainText('1 rule');
   });
@@ -408,7 +412,7 @@ test.describe('agent events that start runs', () => {
     /** Nothing has arrived, and the deployment can record a run: no notice about an upgrade. */
     expect((await listSubscriptions(request, token, staged.agent.id)).recorded).not.toBe(false);
     let editor = await openAgentEventEditor(page, staged.agent.name);
-    await expect(editor.getByText('No event has arrived yet.')).toBeVisible();
+    await expect(editor.getByText('No event has arrived yet')).toBeVisible();
     await expect(editor.getByText('Events cannot start runs on this deployment')).toHaveCount(0);
 
     /** An event that runs to the end. */
@@ -419,7 +423,7 @@ test.describe('agent events that start runs', () => {
     await settled(request, token, subscription.id, ['success']);
     await editor.getByRole('button', { name: 'Back to automations' }).click();
     editor = await openAgentEventEditor(page, staged.agent.name);
-    await expect(editor.getByTestId('event-last-run')).toContainText('Last run finished');
+    await expect(editor.getByTestId('event-last-run')).toContainText('Ran');
 
     /** An event whose subscription is turned off before it fires: refused, with the reason. */
     const held = await deliver(request, 'pull_request_review', review(44, 4401));
@@ -433,7 +437,7 @@ test.describe('agent events that start runs', () => {
     await editor.getByRole('button', { name: 'Back to automations' }).click();
     editor = await openAgentEventEditor(page, staged.agent.name);
     const line = editor.getByTestId('event-last-run');
-    await expect(line).toContainText('Last event did not start a run');
+    await expect(line).toContainText('Not run');
     await expect(
       editor.getByText(
         'The subscription was off or changed, or its tool access no longer matched it.',
@@ -459,15 +463,19 @@ test.describe('agent events that start runs', () => {
     });
     await allowTools(request, token, subscription.id);
     const item = `${REPO}#70`;
-    const before = await conversationIds(staged.userId);
+    const before = await conversationIds(staged.userId, staged.agent.id);
 
     /** The review starts a chat, which then follows the pull request for the subscription. */
     const reviewed = await deliver(request, 'pull_request_review', review(70, 7001));
     expect(reviewed.body).toMatchObject({ code: 'routed', enqueued: 1, skipped: {} });
     await expect
-      .poll(async () => (await conversationIds(staged.userId)).length, { timeout: 60_000 })
+      .poll(async () => (await conversationIds(staged.userId, staged.agent.id)).length, {
+        timeout: 60_000,
+      })
       .toBe(before.length + 1);
-    const [started] = (await conversationIds(staged.userId)).filter((id) => !before.includes(id));
+    const [started] = (await conversationIds(staged.userId, staged.agent.id)).filter(
+      (id) => !before.includes(id),
+    );
 
     /** The checks finishing on it: a second turn in that chat, not a second chat. */
     const checked = await deliver(request, 'check_suite', checks(70, 7002));
@@ -476,12 +484,59 @@ test.describe('agent events that start runs', () => {
     await expect
       .poll(() => thread(started), { timeout: 90_000, intervals: [250, 500, 1000] })
       .toEqual({ count: 4, settled: true });
-    expect(await conversationIds(staged.userId)).toHaveLength(before.length + 1);
+    expect(await conversationIds(staged.userId, staged.agent.id)).toHaveLength(before.length + 1);
 
     await page.goto(`/c/${encodeURIComponent(started)}`);
     await expect(page.getByText(EVENT_REPLY, { exact: true })).toHaveCount(2);
     await expect(
-      page.getByRole('list', { name: 'Pull requests this conversation follows' }),
+      page.getByRole('list', { name: 'Pull requests and issues this conversation follows' }),
     ).toContainText(`Watching ${item}`);
+  });
+
+  test('a turn that ran without tools offers them in the chat, and the agent goes on with it @scenario:events-allow-tools-from-the-chat', async ({
+    page,
+    request,
+  }) => {
+    test.setTimeout(180_000);
+    await page.goto('/c/new');
+    const token = await getAccessToken(page);
+    undo.push((api) => restoreRuntimeEvents(api, token));
+    await setRuntimeEvents(request, token);
+    const staged = await stage(request, token, 'Events no tools', ['web_search']);
+    undo.push(staged.cleanup);
+    const subscription = await subscribe(request, token, {
+      connection: staged.connection,
+      agentId: staged.agent.id,
+    });
+    const before = await conversationIds(staged.userId, staged.agent.id);
+    const reviewed = await deliver(request, 'pull_request_review', review(75, 7501));
+    expect(reviewed.body).toMatchObject({ code: 'routed', enqueued: 1 });
+    await drained(subscription.id);
+    await settled(request, token, subscription.id, ['success']);
+    const [started] = (await conversationIds(staged.userId, staged.agent.id)).filter(
+      (id) => !before.includes(id),
+    );
+
+    await page.goto(`/c/${encodeURIComponent(started)}`);
+    const turn = page.getByTestId('event-turn');
+    await expect(turn).toContainText('no tools are allowed for these runs');
+    await turn.getByRole('button', { name: 'Choose tools' }).click();
+    const dialog = page.getByRole('dialog');
+    await expect(dialog).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(dialog).toBeHidden();
+    /** Opening the dialog allows nothing. */
+    await expect(turn).toContainText('no tools are allowed for these runs');
+
+    await allowTools(request, token, subscription.id);
+    await turn.getByRole('button', { name: 'Choose tools' }).click();
+    await expect(dialog).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(turn).toContainText('Tools are allowed now.');
+    await turn.getByRole('button', { name: 'Continue now' }).click();
+    await expect(
+      page.getByText('You can use your tools now. Please continue with the event above.'),
+    ).toBeVisible();
+    await expect(turn).not.toContainText('Tools are allowed now.');
   });
 });

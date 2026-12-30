@@ -228,7 +228,7 @@ async function fixture(
         },
       ],
     };
-  else if (payload.questions?.length)
+  else if (payload.type === 'ask_user_question' && payload.questions?.length)
     decision = {
       actionId: action.actionId,
       answers: Object.fromEntries(payload.questions.map((question) => [question.id, 'yes'])),
@@ -292,7 +292,7 @@ async function fixture(
       getUserMemories: async () => [],
       getRoleByName: jest.fn().mockResolvedValue({ permissions: {} }),
       checkAccess: async () => true,
-      decryptMetadata: async (metadata) => metadata,
+      openActionMetadata: async ({ metadata }) => metadata,
     },
   };
   const job = await manager.getJob(responseId);

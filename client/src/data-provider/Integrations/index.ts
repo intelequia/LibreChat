@@ -10,18 +10,42 @@ import {
   pullRequestSignInSession,
   watchOAuthSettlements,
   onSignInSessionEnd,
+  trackSignIn,
 } from '../PullRequest/signIn';
 import { refetchPullRequests } from '../PullRequest/connection';
 import { refreshConnections } from '../Events';
 
 /** The caller's own provider accounts and the providers this deployment signs in with. */
 export function useIntegrationsQuery(enabled = true) {
-  return useQuery<TIntegrationList>([QueryKeys.integrations], () => dataService.getIntegrations(), {
-    enabled,
-    retry: false,
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
-  });
+  const queryClient = useQueryClient();
+  const key = [QueryKeys.integrations];
+  return useQuery<TIntegrationList>(
+    key,
+    async () => {
+      const session = pullRequestSignInSession();
+      const previous = queryClient.getQueryData<TIntegrationList>(key);
+      const data = await dataService.getIntegrations();
+      if (
+        session === pullRequestSignInSession() &&
+        previous?.accounts.some(
+          (one) =>
+            one.disconnecting &&
+            !data.accounts.some((next) => next.id === one.id && next.disconnecting),
+        )
+      ) {
+        refreshConnections(queryClient);
+        refetchPullRequests(queryClient);
+        void queryClient.invalidateQueries([QueryKeys.pullRequestConnection]);
+      }
+      return data;
+    },
+    {
+      enabled,
+      retry: false,
+      refetchOnMount: 'always',
+      refetchInterval: (data) => (data?.accounts.some((one) => one.disconnecting) ? 2000 : false),
+    },
+  );
 }
 
 export type ConnectRequest = {
@@ -43,6 +67,8 @@ function cancelAccountReads(queryClient: QueryClient) {
     queryClient.cancelQueries([QueryKeys.integrations], { exact: true }),
     queryClient.cancelQueries([QueryKeys.pullRequestConnection]),
     queryClient.cancelQueries([QueryKeys.agentEventSetupConnections]),
+    queryClient.cancelQueries([QueryKeys.agentEventSubscriptions]),
+    queryClient.cancelQueries([QueryKeys.agentEventConnections]),
   ]);
 }
 
@@ -112,7 +138,7 @@ export function watchIntegrationSignIn(
     );
     if (!current() || read !== revision) return;
     const account = list.accounts.find((one) => one.flowId === flowId && one.provider === 'github');
-    if (!account?.features.events || account.status !== 'active') return;
+    if (account?.disconnecting || !account?.features.events || account.status !== 'active') return;
     stop();
     await dataService.createAgentEventTokenConnection({ integration: account.id });
     // A failed setup leaves Enable events on the row for retry, without another sign-in.
@@ -125,9 +151,11 @@ export function watchIntegrationSignIn(
     void refresh(settlement.outcome === 'succeeded').catch(() => undefined);
   });
   const expiry = setTimeout(() => stop(), expiresInSeconds * 1000);
+  const closed = trackSignIn('account');
   const unsubscribe = onSignInSessionEnd(stop);
   function stop() {
     clearTimeout(expiry);
+    closed();
     window.removeEventListener('focus', onFocus);
     stopSettlements();
     unsubscribe();

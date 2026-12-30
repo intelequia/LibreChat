@@ -6,6 +6,7 @@ const { getBufferString, HumanMessage } = require('@librechat/agents/langchain/m
 const {
   isEnabled,
   settleOutputTruncation,
+  noteSentFiles,
   checkAccess,
   logToolError,
   payloadParser,
@@ -42,22 +43,15 @@ const {
   createDetachedSubagentUsageRecorder,
   sendEvent,
   computeUsageCostUSD,
-  aggregateEmittedUsage,
-  buildPersistedContextUsage,
-  resolveRetainedToolTokens,
-  computeSummaryUsedTokens,
-  priorRunOutputTokens,
+  buildUsageRecord,
   createSubagentUsageSink,
   anyAgentReplaysReasoningContent,
   GenerationJobManager,
   PENDING_ACTION_EXPIRED_CODE,
   getTransactionsConfig,
   resolveRecursionLimit,
-  buildPendingAction,
   toClientPendingAction,
-  captureCodeExecutionApprovalBinding,
-  captureRunToolApprovalBindings,
-  describeRememberedToolApprovals,
+  captureRunPendingAction,
   computeAgentRequestFingerprint,
   computeLegacyAgentRequestFingerprint,
   getRunDiscoveredTools,
@@ -91,17 +85,19 @@ const {
   markToolApprovalAllowAlways,
   resolveRunToolApprovalAllows,
   getRunMCPToolAliases,
-  collectAllowAlwaysAliases,
   agentRunUsesCheckpointer,
+  mayToolsAsk,
   canAgentGraphPause,
   resolveRunPause,
   waitsUnattended,
   showsApprovalCard,
+  followsModeChoice,
+  sessionReadAdmission,
   sessionSendApprovalAsks,
   prepareSessionRunSpend,
   runSessionAssistantSideEffect,
   handleSessionRunFailure,
-  resolveAgentBuilderRunApproval,
+  resolveRunApproval,
   resolveAgentBuilderAllowAlwaysPolicy,
   getPluginHookSource,
   captureAgentCheckpointGeneration,
@@ -109,10 +105,8 @@ const {
   isStepLimitError,
   deleteAgentCheckpoint,
   LIBRECHAT_CHECKPOINT_NAMESPACE_KEY,
-  LIBRECHAT_EVENT_ACTOR_INVOCATION_KEY,
-  LIBRECHAT_CHECKPOINT_OWNER_KEY,
+  createEventActorConfig,
   LIBRECHAT_CHECKPOINT_STORAGE_OWNER_KEY,
-  LIBRECHAT_LEGACY_CHECKPOINT_KEY,
   checkpointOwnerNamespacePrefix,
   isAskUserQuestionAdminDisabled,
   attachAskUserQuestionArgs,
@@ -207,7 +201,9 @@ const {
   buildInitialToolSessions,
   addYouTubeVideos,
   resolveGoogleVideoError,
+  getMCPNote,
   getUserFacingRequestError,
+  getAttachmentRejectionText,
   hasGenerationContentProtection,
   decrementPendingRequest,
   maybePrewarmCodeSandbox,
@@ -227,7 +223,7 @@ const {
   isInteractiveAssistantRequest,
   assertResumeRuntimeContentAllowed,
   collectReachableAgents,
-  isStatefulCodeEnvironmentToolName,
+  collectSemanticIntentToolNames,
   stampMcpServerIdentities,
   attachSubagentContent,
   getDynamicToolContexts,
@@ -268,6 +264,7 @@ const {
   settleAssistantPrefix,
   assistantFailureNotice,
   createRunLoop,
+  createChatRater,
   processAssistantStream,
   isTriggered,
   readEventBinding,
@@ -1410,8 +1407,10 @@ class AgentClient extends BaseClient {
    * label resolves. Both states reach the live client via the dedicated
    * `on_activity_label` event; failures leave the counts-only part.
    * @param {string | undefined} streamId
+   * @param {AbortSignal} abortSignal
+   * @param {import('@librechat/api').ReviewedDecisions} [decisions] - On a resumed run.
    */
-  buildActivityLabelWiring(streamId, abortSignal) {
+  buildActivityLabelWiring(streamId, abortSignal, decisions) {
     if (!canLabelTurn(this.options, streamId)) {
       return undefined;
     }
@@ -1520,6 +1519,7 @@ class AgentClient extends BaseClient {
       charLimit: activityConfig.charLimit,
       prompt: activityConfig.prompt,
       abortSignal: labelScope.abort.signal,
+      decisions,
       isClosed: () => labelScope.closed,
       getContentParts: () => this.contentParts,
       bumpIndexOffset: () => {
@@ -1589,7 +1589,7 @@ class AgentClient extends BaseClient {
   }
 
   /** Builds the independently opt-in parent activity-phase collector. */
-  buildActivityPhaseWiring(streamId, abortSignal, initialSnapshot) {
+  buildActivityPhaseWiring(streamId, abortSignal, initialSnapshot, decisions) {
     if (
       !canLabelTurn(this.options, streamId) ||
       typeof Run?.prototype?.generateActivityPhaseLabel !== 'function'
@@ -1646,6 +1646,7 @@ class AgentClient extends BaseClient {
       charLimit: phaseConfig.charLimit,
       prompt: phaseConfig.prompt,
       initialSnapshot,
+      decisions,
       abortSignal: scope.abort.signal,
       isClosed: () => scope.closed,
       getContentParts: () => this.contentParts,
@@ -1927,8 +1928,10 @@ class AgentClient extends BaseClient {
       {
         provider: this.options.agent.provider,
         endpoint: this.options.endpoint,
+        agentEndpoint: this.options.agent.endpoint,
         imageDetail: this.options.imageDetail,
         onMissingFile,
+        onSentFile: noteSentFiles(message),
       },
       VisionModes.agents,
     );
@@ -2561,7 +2564,9 @@ class AgentClient extends BaseClient {
      *  collected targets feed the stamp directly so the history is scanned
      *  once. */
     const resendSteerFiles = this.options.resendFiles === true;
-    const steerStampTargets = collectSteerStampTargets(payload, resendSteerFiles);
+    const steerStampTargets = collectSteerStampTargets(payload, resendSteerFiles, {
+      config: this.options.req?.config,
+    });
     if (steerStampTargets.length > 0) {
       const stamped = await stampSteerPartMedia({
         client: this,
@@ -2943,6 +2948,7 @@ class AgentClient extends BaseClient {
         getConvoFiles: db.getConvoFiles,
         getConvoExcludedFiles: db.getConvoExcludedFiles,
         getAccessibleMcpServerNames,
+        getAccessibleMCPServers,
         recordFilesUsage: db.recordFilesUsage,
         getUserKeyValues: db.getUserKeyValues,
         getToolFilesByIds: db.getToolFilesByIds,
@@ -3193,74 +3199,26 @@ class AgentClient extends BaseClient {
      *   contextUsage?: import('librechat-data-provider').TContextUsageEvent,
      *   usage?: import('librechat-data-provider').TResponseUsage,
      *   promptCacheReset?: string[],
+     *   mcpRefused?: string[],
      * }} */
     const metadata = {};
     const signatures = this.collectedThoughtSignatures;
     if (signatures && Object.keys(signatures).length > 0) {
       metadata.thoughtSignatures = signatures;
     }
-    const usageEvents = this.usageEmitSink ?? [];
-    /** Persist the breakdown only when the latest snapshot's OWN run completed —
-     *  i.e. a PRIMARY usage event (usage_type == null) from that run's id arrived
-     *  AFTER the snapshot. Matching by run id keeps `completedOutputTokens` a real
-     *  post-snapshot delta even when parallel/direct runs interleave (A snapshot →
-     *  B snapshot → A usage must NOT persist B's snapshot with A's output); an
-     *  interrupted final call that emits no usage falls back to the per-message
-     *  estimate. It still keeps the post-summary snapshot: the summarization detour
-     *  emits an extra snapshot whose following primary usage shares that run's id,
-     *  which the old snapshot-count guard miscounted and wrongly dropped. Events
-     *  without a run id (older lib / resume) match any snapshot for back-compat. */
-    const latestSnapshot = this.contextUsageSink?.latest;
-    const latestSnapshotUsageIndex = this.contextUsageSink?.latestUsageIndex ?? 0;
-    const latestSnapshotRunId = latestSnapshot?.runId;
-    const hasPrimaryAfterSnapshot = usageEvents
-      .slice(latestSnapshotUsageIndex)
-      .some(
-        (event) =>
-          event.usage_type == null &&
-          (latestSnapshotRunId == null ||
-            event.runId == null ||
-            event.runId === latestSnapshotRunId),
-      );
-    if (latestSnapshot && hasPrimaryAfterSnapshot) {
-      /** The counted tool results this turn keeps past that snapshot — only a
-       *  tool-call-limit stop has any; see `resolveRetainedToolTokens`. */
-      metadata.contextUsage = buildPersistedContextUsage(latestSnapshot, usageEvents, {
-        retainedToolTokens: resolveRetainedToolTokens({
-          stoppedAtToolLimit: this.stepLimitReached === true,
-          contentParts: this.contentParts,
-          priorToolCallIds: this.contextUsageSink?.latestToolCallIds,
-          encoding: this.getEncoding(),
-          maxCountChars:
-            this.options?.req?.config?.endpoints?.[EModelEndpoint.agents]
-              ?.maxRetainedToolCountChars,
-        }),
-      });
-    }
-    /** Lightweight summarization marker — persisted whenever this turn compacted
-     *  the context, INDEPENDENT of the snapshot guard above. When the client has
-     *  no usable snapshot on the branch and falls back to the per-message
-     *  estimate, it caps the discarded pre-summary history at this baseline
-     *  instead of re-summing it (the gauge otherwise reads 100% forever). Shared
-     *  with the abort save path via `computeSummaryUsedTokens`. Subtract the
-     *  response's earlier tool-loop outputs (the primaries that preceded the
-     *  latest snapshot, same run): those tokens are inside the snapshot baseline
-     *  AND in the response `tokenCount` the client estimate adds on top, so
-     *  leaving them in the marker double-counts them on a multi-call turn. */
-    const priorOutputTokens = priorRunOutputTokens(
-      usageEvents,
-      latestSnapshotUsageIndex,
-      latestSnapshotRunId,
+    Object.assign(
+      metadata,
+      buildUsageRecord({
+        sink: this.contextUsageSink,
+        events: this.usageEmitSink ?? [],
+        encoding: this.getEncoding(),
+        contentParts: this.contentParts,
+        maxCountChars:
+          this.options?.req?.config?.endpoints?.[EModelEndpoint.agents]?.maxRetainedToolCountChars,
+        stoppedAtToolLimit: this.stepLimitReached === true,
+      }),
     );
-    const summaryUsedTokens = computeSummaryUsedTokens(latestSnapshot, priorOutputTokens);
-    if (summaryUsedTokens != null) {
-      metadata.summaryUsedTokens = summaryUsedTokens;
-    }
-    const usage = aggregateEmittedUsage(usageEvents);
-    if (usage) {
-      metadata.usage = usage;
-    }
-    Object.assign(metadata, this.turnContextMetadata);
+    Object.assign(metadata, this.turnContextMetadata, getMCPNote(this.options?.req));
     return Object.keys(metadata).length > 0 ? metadata : undefined;
   }
 
@@ -3823,18 +3781,12 @@ class AgentClient extends BaseClient {
             },
           )
         : interrupt.payload;
-    const codeExecutionBinding =
-      interrupt.payload?.type === 'tool_approval' &&
-      interrupt.payload.action_requests.some(
-        (action) =>
-          typeof action?.name === 'string' && isStatefulCodeEnvironmentToolName(action.name),
-      )
-        ? captureCodeExecutionApprovalBinding(reachableAgents)
-        : undefined;
-    const toolApprovalBindings = captureRunToolApprovalBindings(run, interruptPayload);
-    const pendingAction = buildPendingAction(
-      describeRememberedToolApprovals(interruptPayload, toolApprovalBindings, run),
-      {
+    const pendingAction = captureRunPendingAction({
+      run,
+      payload: interruptPayload,
+      agents: reachableAgents,
+      aliases: getRunMCPToolAliases(run),
+      context: {
         streamId,
         conversationId: this.conversationId,
         // runId mirrors the LangGraph checkpoint namespace when the SDK provides it
@@ -3863,11 +3815,8 @@ class AgentClient extends BaseClient {
         // so the server restores it and rebuilds the same graph (and the fingerprint matches).
         resumeContext,
         heldCredits: readHeldCredits(this.options),
-        codeExecutionBinding,
-        toolApprovalAliases: collectAllowAlwaysAliases(interruptPayload, getRunMCPToolAliases(run)),
       },
-    );
-    pendingAction.toolApprovalBindings = toolApprovalBindings;
+    });
 
     // Job-replacement guard: streamId == conversationId is reused per conversation, so a
     // newer request can replace this run's job. If this (older) run hits an interrupt
@@ -3995,13 +3944,17 @@ class AgentClient extends BaseClient {
         deps: () => require('~/server/services/Endpoints/agents/skillDeps').getSkillLearningDeps(),
         messages: payload,
       });
+      const sessionReads = sessionReadAdmission(
+        this.options.sessionReads,
+        showsApprovalCard(this.options.req),
+      );
       const effectiveToolApprovalPolicy = resolveToolApprovalPolicy({
         endpoint: agentsEConfig?.toolApproval,
         attachedCodeEnvironment: attachedCodeEnvironmentAgentIds.size > 0,
         ownerApproval: runGrant?.mayAsk === true,
         skillLearning: skillLearning?.layer,
         asks: sessionSendApprovalAsks(
-          resolveAgentBuilderRunApproval({
+          resolveRunApproval({
             config: agentsEConfig,
             agents: topLevelAgents,
             approvalCard: showsApprovalCard(this.options.req),
@@ -4009,6 +3962,7 @@ class AgentClient extends BaseClient {
           this.options.sessionSend,
           this.options.sessionStart,
         ),
+        sessionReads: sessionReads.asks,
       });
       const resolvedToolApprovalHooks = isHITLEnabled(effectiveToolApprovalPolicy)
         ? buildToolApprovalHooks({
@@ -4028,13 +3982,19 @@ class AgentClient extends BaseClient {
         ),
         ...approvalHooks(runGrant),
         ...(skillLearning?.admission ?? []),
+        ...sessionReads.hooks,
       ];
       const askUserQuestionAdminDisabled = isAskUserQuestionAdminDisabled(appConfig);
+      const toolsAsk = mayToolsAsk(this.options.req, topLevelAgents, appConfig);
       const runCanPause = canAgentGraphPause({
         policy: effectiveToolApprovalPolicy,
         agents: topLevelAgents,
+        toolsAsk,
         hostGeneratedToolNames: sessionSendApprovalAsks(
-          this.options.subagentTasks == null ? [] : [Constants.CHECK_BACKGROUND_TASK],
+          [
+            ...(this.options.subagentTasks == null ? [] : [Constants.CHECK_BACKGROUND_TASK]),
+            ...sessionReads.toolNames,
+          ],
           this.options.sessionSend,
           this.options.sessionStart,
         ),
@@ -4048,6 +4008,7 @@ class AgentClient extends BaseClient {
         ),
       });
       const runUsesCheckpointer = agentRunUsesCheckpointer({
+        toolsAsk,
         policy: effectiveToolApprovalPolicy,
         agents: topLevelAgents,
         askUserQuestionAdminDisabled,
@@ -4093,20 +4054,12 @@ class AgentClient extends BaseClient {
           ...(this.eventActorCheckpointId == null
             ? {}
             : { checkpoint_id: this.eventActorCheckpointId }),
-          ...(this.eventActorInvocationId == null
-            ? {}
-            : {
-                [LIBRECHAT_EVENT_ACTOR_INVOCATION_KEY]: this.eventActorInvocationId,
-                [LIBRECHAT_CHECKPOINT_OWNER_KEY]: checkpointOwnerNamespacePrefix(
-                  this.options.req.user.id,
-                  readEventBinding(this.options.req)?.tenantId,
-                ),
-                ...(this.eventActorCheckpointId == null
-                  ? {}
-                  : { [LIBRECHAT_LEGACY_CHECKPOINT_KEY]: this.eventActorCheckpointId }),
-                event_actor_invocation_id: this.eventActorInvocationId,
-                event_actor_depth: 1,
-              }),
+          ...createEventActorConfig({
+            user: this.options.req.user.id,
+            tenantId: readEventBinding(this.options.req)?.tenantId,
+            invocationId: this.eventActorInvocationId,
+            checkpointId: this.eventActorCheckpointId,
+          }),
           last_agent_index: this.agentConfigs?.size ?? 0,
           user_id: this.user ?? this.options.req.user?.id,
           hide_sequential_outputs: this.options.agent.hide_sequential_outputs,
@@ -4182,19 +4135,6 @@ class AgentClient extends BaseClient {
         ...(needsReasoningContentFormat ? { preserveReasoningContent: true } : {}),
         ...(useLegacyContent ? { legacyContent: true } : {}),
       };
-      const semanticIntentToolNames = new Set();
-      const semanticIntentBlockedToolNames = new Set();
-      for (const agent of reachableAgents) {
-        for (const toolName of agent.semanticIntentToolNames ?? []) {
-          semanticIntentToolNames.add(toolName);
-        }
-        for (const toolName of agent.semanticIntentBlockedToolNames ?? []) {
-          semanticIntentBlockedToolNames.add(toolName);
-        }
-      }
-      for (const toolName of semanticIntentBlockedToolNames) {
-        semanticIntentToolNames.delete(toolName);
-      }
       const formatOptions = {
         ...messageFormatOptions,
         ...getReasoningReplayFormatOptions(this.options.req?.config, this.options.agent),
@@ -4202,7 +4142,7 @@ class AgentClient extends BaseClient {
           ...(this.eventActorContinuation === 'warm' && this.compactionSemanticIndexSnapshot != null
             ? { baseSnapshot: this.compactionSemanticIndexSnapshot }
             : {}),
-          intentToolNames: semanticIntentToolNames,
+          intentToolNames: collectSemanticIntentToolNames(reachableAgents),
         },
       };
       /** The payload reached here already free of unusable summary parts:
@@ -4422,6 +4362,7 @@ class AgentClient extends BaseClient {
           activityPhase?.handlers(offsetHandlers) ??
           (activityLabel ? createAssistantPhaseStampingHandlers(offsetHandlers) : offsetHandlers);
         const loopPromise = createRunLoop({
+          rater: createChatRater(this, abortController.signal, db),
           agentUsage: this.options.agentUsage,
           sessionSpend,
           onSkillPrimed: this.options.onSkillPrimed,
@@ -4462,9 +4403,11 @@ class AgentClient extends BaseClient {
           // leave this off so an approval-gated tool can't pause where there's no resume path.
           // So does a scheduled run on a deployment that could not hold its pause.
           hitlCapable: pause.capable,
+          toolsAsk,
           approvalCard: showsApprovalCard(this.options.req),
           pauseGap: pause.missing,
           toolApprovalStorage: db,
+          previewFollow: require('~/server/services/Events/preview')(this.options.req),
           resolvedToolApprovalHooks,
           skillLearning,
           toolApprovalAllows: resolveRunToolApprovalAllows(
@@ -4512,7 +4455,7 @@ class AgentClient extends BaseClient {
           promptClock: this.options.req,
           codeApprovalMode,
           liveCodeApprovalMode: createConversationCodeApprovalModeSource({
-            follows: showsApprovalCard(this.options.req),
+            follows: followsModeChoice(this.options.req),
             run: this,
             read: db.getConvoCodeApprovalMode,
           }),
@@ -4712,7 +4655,7 @@ class AgentClient extends BaseClient {
           this.modelBoundCurrentFiles = [];
           this.contentParts.push({
             type: ContentTypes.ERROR,
-            [ContentTypes.ERROR]: assistantFailureNotice(appConfig) ?? err.message,
+            [ContentTypes.ERROR]: getAttachmentRejectionText(err, appConfig),
           });
         } else if (isAgentRunCancellation(err, abortController.signal)) {
           logger.debug(
@@ -4937,6 +4880,12 @@ class AgentClient extends BaseClient {
                   resolveRequestTenantId(this.options.req),
                 )
               : undefined,
+          ...createEventActorConfig({
+            user: this.options.req.user.id,
+            tenantId: readEventBinding(this.options.req)?.tenantId,
+            invocationId: this.eventActorInvocationId,
+            checkpointId: this.eventActorCheckpointId,
+          }),
           last_agent_index: this.agentConfigs?.size ?? 0,
           user_id: this.user ?? this.options.req.user?.id,
           hide_sequential_outputs: this.options.agent.hide_sequential_outputs,
@@ -5180,11 +5129,16 @@ class AgentClient extends BaseClient {
       const initialSessions = buildInitialToolSessions({ skillSessions, agents });
 
       const streamId = readChatTurnState(this.options.req).streamId;
-      const activityLabel = this.buildActivityLabelWiring(streamId, abortController.signal);
+      const activityLabel = this.buildActivityLabelWiring(
+        streamId,
+        abortController.signal,
+        reviewedToolApprovals?.decisions,
+      );
       const activityPhase = this.buildActivityPhaseWiring(
         streamId,
         abortController.signal,
         activityPhaseSnapshot,
+        reviewedToolApprovals?.decisions,
       );
       const reasoningLabel = this.buildReasoningLabelWiring(streamId, abortController.signal, true);
       const offsetHandlers = createSteerIndexOffsetHandlers(
@@ -5198,6 +5152,7 @@ class AgentClient extends BaseClient {
         activityPhase?.handlers(offsetHandlers) ??
         (activityLabel ? createAssistantPhaseStampingHandlers(offsetHandlers) : offsetHandlers);
       const loop = await createRunLoop({
+        rater: createChatRater(this, abortController.signal, db),
         sdkModelHost: this.options.req?.app?.locals?.sdkModelHost,
         sdkFiles: this.options.sdkFiles,
         ...createA2ARunOptions(this.options, {
@@ -5229,8 +5184,11 @@ class AgentClient extends BaseClient {
         // The resumed run can pause AGAIN (another tool, a follow-up question), and this
         // controller owns that lifecycle, so it must keep the HITL wiring on the rebuilt run.
         hitlCapable: true,
+        toolsAsk: mayToolsAsk(this.options.req, graphAgents, appConfig, resumeValue),
+        eventActorCheckpointing: this.eventActorInvocationId != null,
         approvalCard: showsApprovalCard(this.options.req),
         toolApprovalStorage: db,
+        previewFollow: require('~/server/services/Events/preview')(this.options.req),
         reviewedToolApprovals,
         skillLearning: resolveChatSkillLearning({
           client: this,
@@ -5247,6 +5205,7 @@ class AgentClient extends BaseClient {
         // Plugin SessionStart hooks match on the lifecycle source; a rebuilt run is a
         // resume, not a fresh startup.
         sessionStartSource: 'resume',
+        checkpointNamespace: this.checkpointNamespace,
         toolInputValidationErrors: this.toolInputValidationErrors,
         // Steering stays live across a pause/resume cycle: steers queued while
         // the resumed segment runs drain at its tool-batch boundaries.

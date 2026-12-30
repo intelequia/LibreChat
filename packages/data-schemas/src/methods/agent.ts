@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import {
   CacheKeys,
   Constants,
+  FileSources,
   EToolResources,
   isAgentToolResourceKey,
   PermissionBits,
@@ -48,6 +49,7 @@ import { holdFiles, holdScope } from './fileHolds';
 import { createAgentModel } from '~/models/agent';
 import { filterExistingSkillIds } from './skill';
 import { createListingMethods } from './listing';
+import { endWaitingRuns } from './waitingRuns';
 import { purgeUsage } from './usageScope';
 import logger from '~/config/winston';
 
@@ -315,10 +317,138 @@ export class AgentSortCursorError extends Error {
   }
 }
 
+/**
+ * Every top-level path in `agentSchema` falls into one of four restore groups so a new
+ * schema field cannot silently slip past version restore or leak into `$set`.
+ */
+export const RESTORE_PROTECTED_FIELDS = [
+  '_id',
+  '__v',
+  'id',
+  'versions',
+  'author',
+  'authorName',
+  'updatedBy',
+  'createdAt',
+  'updatedAt',
+  'marketplace',
+  'is_promoted',
+  'access_level',
+  'tenantId',
+  'favoriteCount',
+  'favoriteRaisedAt',
+  /** Follows the secrets, which a version does not contain. */
+  'secret_tools',
+] as const;
+
+export const RESTORE_UNSET_FIELDS = [
+  'actions',
+  'name',
+  'description',
+  'artifacts',
+  'sdk_runtime',
+  'model_parameters',
+  'recursion_limit',
+  'skills',
+  'skills_enabled',
+  'skill_authoring_enabled',
+  'skills_scope',
+  'tool_kwargs',
+  'hide_sequential_outputs',
+  'end_after_tools',
+  'text_only',
+  'allow_parameter_overrides',
+  'allow_caller_instructions',
+  'stateful_code_sessions',
+  'stateful_code_environment',
+  'code_environment_id',
+  'code_workspace_id',
+  'code_additional_workspace_ids',
+  'code_environment_ids',
+  'repositoryInstructions',
+  'git_identity',
+  'instructionsPrompt',
+  'agent_ids',
+  'support_contact',
+  'tool_options',
+  'subagents',
+  'memory_scope',
+  'memory_access',
+] as const;
+
+export const RESTORE_DEFAULT_FIELDS = {
+  edges: [],
+  conversation_starters: [],
+  category: 'general',
+} as const;
+
+export const RESTORE_COMPUTED_FIELDS = [
+  'provider',
+  'model',
+  /** Preserved when omitted from a snapshot so unlinking `instructionsPrompt` keeps stored text. */
+  'instructions',
+  /** Preserved when omitted from a snapshot and across S3 presigned URL refreshes (`updateAgentAvatar`). */
+  'avatar',
+  'tools',
+  'mcpServerNames',
+  'mcpServerGrants',
+  'tool_resources',
+] as const;
+
+function sameS3AvatarObject(left: unknown, right: unknown): boolean {
+  if (left == null || right == null || typeof left !== 'object' || typeof right !== 'object') {
+    return false;
+  }
+  const a = left as { source?: unknown; filepath?: unknown };
+  const b = right as { source?: unknown; filepath?: unknown };
+  if (
+    a.source !== FileSources.s3 ||
+    b.source !== FileSources.s3 ||
+    typeof a.filepath !== 'string' ||
+    typeof b.filepath !== 'string' ||
+    !a.filepath ||
+    !b.filepath
+  ) {
+    return false;
+  }
+  return a.filepath.split(/[?#]/, 1)[0] === b.filepath.split(/[?#]/, 1)[0];
+}
+
+function parseActionRef(entry: unknown): { domain: string; actionId: string } | null {
+  if (typeof entry !== 'string') {
+    return null;
+  }
+  const separator = entry.lastIndexOf(actionDelimiter);
+  if (separator <= 0 || separator + actionDelimiter.length >= entry.length) {
+    return null;
+  }
+  return {
+    domain: entry.slice(0, separator),
+    actionId: entry.slice(separator + actionDelimiter.length),
+  };
+}
+
+function isUnsetEquivalent(value: unknown): boolean {
+  if (value === undefined) {
+    return true;
+  }
+  if (Array.isArray(value)) {
+    return value.length === 0;
+  }
+  if (typeof value === 'object' && value !== null && !(value instanceof Date)) {
+    return Object.keys(value as Record<string, unknown>).length === 0;
+  }
+  return false;
+}
+
 /** Options a caller passes after authorizing a restore against the agent it read. */
 export interface RevertAgentVersionOptions {
   /** Authorized tools; replace the snapshot's, which were never checked for this user. */
   tools?: string[];
+  /** Authorized action refs; HTTP callers pass live, authorized actions from `authorizeAgentRestore`. */
+  actions?: string[];
+  /** Tool options remapped when a live action's domain changed since the snapshot. */
+  tool_options?: IAgent['tool_options'];
   /** Index resolved for `tools`. Derived from the restored tools when omitted. */
   mcpServerNames?: string[];
   mcpServerGrants?: IAgent['mcpServerGrants'];
@@ -842,7 +972,11 @@ export interface AgentDeps {
   /** Removes all ACL permissions for a resource. Injected from PermissionService. */
   removeAllPermissions: (params: { resourceType: string; resourceId: unknown }) => Promise<void>;
   /** Gets actions. Created by createActionMethods. */
-  getActions: (query: ActionQuery, includeSensitive?: boolean) => Promise<unknown[]>;
+  getActions: (
+    query: ActionQuery,
+    includeSensitive?: boolean,
+    options?: { primary?: boolean },
+  ) => Promise<unknown[]>;
   /** Returns resource IDs solely owned by the given user. From createAclEntryMethods. */
   getSoleOwnedResourceIds: (
     userObjectId: Types.ObjectId,
@@ -891,6 +1025,8 @@ export interface AgentGraphNode {
   skills?: IAgent['skills'];
   skills_enabled?: IAgent['skills_enabled'];
   skills_scope?: IAgent['skills_scope'];
+  /** The tools and servers that use a secret of the agent. */
+  secret_tools?: IAgent['secret_tools'];
 }
 
 export interface AgentGraphAccess {
@@ -1231,6 +1367,7 @@ function toVersionState(agent: Record<string, unknown>): Record<string, unknown>
     versions: _versions,
     author: _author,
     marketplace: _marketplace,
+    secret_tools: _secretTools,
     ...state
   } = agent;
   return state;
@@ -1416,6 +1553,8 @@ export function createAgentMethods(
     includeExecutionConfig?: boolean;
     /** Adds the id of the runtime an agent is bound to. It is for the server, never for a viewer. */
     includeRuntime?: boolean;
+    /** Adds attached `actions` refs for internal edit-scoped callers such as `GET /agents/actions`. */
+    includeActions?: boolean;
     sort?: AgentListSortOption;
   }) => Promise<{
     object: string;
@@ -1722,6 +1861,7 @@ export function createAgentMethods(
         skills: 1,
         skills_enabled: 1,
         skills_scope: 1,
+        secret_tools: 1,
       },
     ).lean<
       Array<
@@ -1739,6 +1879,7 @@ export function createAgentMethods(
           | 'skills'
           | 'skills_enabled'
           | 'skills_scope'
+          | 'secret_tools'
         >
       >
     >();
@@ -1767,6 +1908,7 @@ export function createAgentMethods(
         skills,
         skills_enabled,
         skills_scope,
+        secret_tools,
       }) => ({
         id,
         provider,
@@ -1779,6 +1921,7 @@ export function createAgentMethods(
         ...(skills_enabled != null && { skills_enabled }),
         ...(skills_scope != null && { skills_scope }),
         ...(skills != null && skills.length > 0 && { skills }),
+        ...(secret_tools != null && secret_tools.length > 0 && { secret_tools }),
       }),
     );
   }
@@ -2361,6 +2504,14 @@ export function createAgentMethods(
     await Action.deleteMany({ agent_id: { $in: ids }, tenantId });
   }
 
+  /** The secrets of agents that are being deleted, in the agents' own tenant. */
+  async function removeAgentSecrets(ids: string[], tenantId: string | null): Promise<void> {
+    if (!ids.length) return;
+    const { AgentSecret, OwnAgentSecret } = mongoose.models;
+    const query = { agentId: { $in: ids }, tenantId };
+    await Promise.all([AgentSecret.deleteMany(query), OwnAgentSecret.deleteMany(query)]);
+  }
+
   /**
    * Deletes an agent based on the provided search parameter.
    */
@@ -2370,6 +2521,7 @@ export function createAgentMethods(
     const agent = await Agent.findOne(searchParameter);
     if (agent) {
       await removeActionCredentials([agent.id], agent.tenantId ?? null);
+      await removeAgentSecrets([agent.id], agent.tenantId ?? null);
       /** A marketplace copy lets go of the skills it keeps on before it goes, so a failure keeps it for the retry. */
       let released: boolean | undefined;
       try {
@@ -2393,18 +2545,27 @@ export function createAgentMethods(
         throw new Error('Failed to remove marketplace references');
       }
       await Agent.deleteOne({ _id: agent._id });
+      /** One can be saved up to here. A later save finds no agent and takes it back. */
+      await removeAgentSecrets([agent.id], agent.tenantId ?? null);
+      const { id, tenantId } = agent;
+      await endWaitingRuns(mongoose, { agentIds: [id], tenantId }, 'START_DENIED');
       await purgeUsage(mongoose, 'agent', [agent.id], agent.tenantId ?? null);
       const deletedAgent = agent as unknown as { id: string; tenantId?: string };
-      await Promise.all([
-        removeAllPermissions({
-          resourceType: ResourceType.AGENT,
-          resourceId: agent._id,
-        }),
-        removeAllPermissions({
-          resourceType: ResourceType.REMOTE_AGENT,
-          resourceId: agent._id,
-        }),
-      ]);
+      /* The agent is gone and a repeat cannot find it, so this cannot fail the request. */
+      try {
+        await Promise.all([
+          removeAllPermissions({
+            resourceType: ResourceType.AGENT,
+            resourceId: agent._id,
+          }),
+          removeAllPermissions({
+            resourceType: ResourceType.REMOTE_AGENT,
+            resourceId: agent._id,
+          }),
+        ]);
+      } catch (error) {
+        logger.error('[deleteAgent] Error removing agent permissions', error);
+      }
       try {
         await removeAgentIdsFromEdges(Agent, [deletedAgent.id], deletedAgent.tenantId ?? null);
       } catch (error) {
@@ -2503,6 +2664,7 @@ export function createAgentMethods(
 
       for (const [tenant, ids] of idsByTenant) {
         await removeActionCredentials(ids, tenant);
+        await removeAgentSecrets(ids, tenant);
       }
       let released: boolean | undefined;
       try {
@@ -2520,7 +2682,11 @@ export function createAgentMethods(
       await createListingMethods(mongoose).detachListingSources(ResourceType.AGENT, aclResourceIds);
       await untrackInstalls(mongoose, ResourceType.AGENT, aclResourceIds);
       await Agent.deleteMany({ _id: { $in: agentObjectIds } });
-      for (const [tenant, ids] of idsByTenant) await purgeUsage(mongoose, 'agent', ids, tenant);
+      for (const [tenantId, agentIds] of idsByTenant) {
+        await removeAgentSecrets(agentIds, tenantId);
+        await endWaitingRuns(mongoose, { agentIds, tenantId }, 'START_DENIED');
+        await purgeUsage(mongoose, 'agent', agentIds, tenantId);
+      }
       /** ACL entries are the retry discovery key for sole-owned agents, so they go last. */
       await AclEntry.deleteMany({
         resourceType: { $in: [ResourceType.AGENT, ResourceType.REMOTE_AGENT] },
@@ -2548,6 +2714,7 @@ export function createAgentMethods(
     includeSkillConfig = false,
     includeExecutionConfig = false,
     includeRuntime = false,
+    includeActions = false,
     sort: sortInput = 'recent',
   }: {
     accessibleIds?: Array<Types.ObjectId | string> | null;
@@ -2559,6 +2726,8 @@ export function createAgentMethods(
     includeExecutionConfig?: boolean;
     /** Adds the id of the runtime an agent is bound to. It is for the server, never for a viewer. */
     includeRuntime?: boolean;
+    /** Adds attached `actions` refs for internal edit-scoped callers such as `GET /agents/actions`. */
+    includeActions?: boolean;
     sort?: AgentListSortOption;
   }): Promise<{
     object: string;
@@ -2608,6 +2777,11 @@ export function createAgentMethods(
 
     if (includeRuntime) {
       projection['sdk_runtime.id'] = 1;
+    }
+
+    if (includeActions) {
+      projection.actions = 1;
+      projection.tools = 1;
     }
 
     if (includeSkillConfig) {
@@ -2679,6 +2853,17 @@ export function createAgentMethods(
       }
       throw new AgentSortCursorError(decoded.kind);
     };
+
+    if (accessibleIds?.length === 0) {
+      const cursor = readCursor();
+      // Let Mongoose report an invalid popular catch-up date as it does for nonempty lists.
+      if (
+        cursor?.readAt === undefined ||
+        !Number.isNaN(new Date(cursor.readAt - FAVORITE_RISE_MARGIN_MS).getTime())
+      ) {
+        return buildEnvelope([], false, null);
+      }
+    }
 
     /**
      * Pages an author-ordered walk from an order held for its length. The order is the agents in
@@ -3425,7 +3610,10 @@ export function createAgentMethods(
     options: RevertAgentVersionOptions = {},
   ): Promise<IAgent> {
     const Agent = mongoose.models.Agent as Model<IAgent>;
-    const agent = await Agent.findOne(searchParameter);
+    const agentQuery = Agent.findOne(searchParameter);
+    const agent = await (typeof agentQuery?.read === 'function'
+      ? agentQuery.read('primary')
+      : agentQuery);
     if (!agent) {
       throw new Error('Agent not found');
     }
@@ -3442,13 +3630,20 @@ export function createAgentMethods(
     ) {
       throw new AgentRevisionConflictError();
     }
-    delete revertToVersion._id;
-    delete revertToVersion.id;
-    delete revertToVersion.versions;
-    delete revertToVersion.author;
-    delete revertToVersion.updatedBy;
-    /** A takedown flag is not part of an agent's history; a revert never clears it. */
-    delete revertToVersion.marketplace;
+    for (const field of RESTORE_PROTECTED_FIELDS) {
+      delete revertToVersion[field];
+    }
+    delete revertToVersion.actionsHash;
+
+    if (!Object.prototype.hasOwnProperty.call(revertToVersion, 'edges')) {
+      revertToVersion.edges = [...RESTORE_DEFAULT_FIELDS.edges];
+    }
+    if (!Object.prototype.hasOwnProperty.call(revertToVersion, 'conversation_starters')) {
+      revertToVersion.conversation_starters = [...RESTORE_DEFAULT_FIELDS.conversation_starters];
+    }
+    if (!Object.prototype.hasOwnProperty.call(revertToVersion, 'category')) {
+      revertToVersion.category = RESTORE_DEFAULT_FIELDS.category;
+    }
 
     /** Version snapshots can predate skill deletions; restoring one verbatim
      *  would resurrect dangling allowlist ids that scope the catalog to
@@ -3472,9 +3667,112 @@ export function createAgentMethods(
     if (options.tools) {
       revertToVersion.tools = options.tools;
     }
+    if (options.tool_options !== undefined) {
+      revertToVersion.tool_options = options.tool_options;
+    }
     if (options.tool_resources) {
       revertToVersion.tool_resources = options.tool_resources;
     }
+
+    const fetchExistingActionIds = async (ids: string[]): Promise<Set<string>> => {
+      if (ids.length === 0) {
+        return new Set();
+      }
+      const found = (await getActions({ agentId: agent.id, actionId: ids }, false, {
+        primary: true,
+      })) as Array<{
+        action_id?: string;
+        agent_id?: string;
+      }>;
+      const existing = new Set<string>();
+      for (const action of found ?? []) {
+        if (
+          typeof action?.action_id === 'string' &&
+          (!action.agent_id || action.agent_id === agent.id)
+        ) {
+          existing.add(action.action_id);
+        }
+      }
+      return existing;
+    };
+
+    let restoredActionEntries: Array<{ ref: string; domain: string; actionId: string }> = [];
+    if (options.actions !== undefined) {
+      revertToVersion.actions = options.actions;
+      const parsed = options.actions
+        .map((ref) => {
+          const parts = parseActionRef(ref);
+          return parts ? { ref, ...parts } : null;
+        })
+        .filter(
+          (entry): entry is { ref: string; domain: string; actionId: string } => entry != null,
+        );
+      if (parsed.length > 0) {
+        const existingIds = await fetchExistingActionIds(parsed.map((entry) => entry.actionId));
+        if (parsed.some((entry) => !existingIds.has(entry.actionId))) {
+          throw new AgentRevisionConflictError();
+        }
+        restoredActionEntries = parsed;
+      }
+    } else if (Array.isArray(revertToVersion.actions) && revertToVersion.actions.length > 0) {
+      const parsed = (revertToVersion.actions as unknown[]).map((ref) => ({
+        ref,
+        parts: parseActionRef(ref),
+      }));
+      const ids = Array.from(
+        new Set(
+          parsed.map((entry) => entry.parts?.actionId).filter((id): id is string => Boolean(id)),
+        ),
+      );
+      const existingIds = await fetchExistingActionIds(ids);
+      const surviving: Array<{ ref: string; domain: string; actionId: string }> = [];
+      const survivingDomains = new Set<string>();
+      const removedDomains = new Set<string>();
+      for (const entry of parsed) {
+        if (entry.parts && existingIds.has(entry.parts.actionId)) {
+          surviving.push({ ref: entry.ref as string, ...entry.parts });
+          survivingDomains.add(entry.parts.domain);
+        } else if (entry.parts) {
+          removedDomains.add(entry.parts.domain);
+        }
+      }
+      revertToVersion.actions = surviving.map((entry) => entry.ref);
+      restoredActionEntries = surviving;
+      if (options.tools === undefined && Array.isArray(revertToVersion.tools)) {
+        if (surviving.length === 0) {
+          revertToVersion.tools = (revertToVersion.tools as string[]).filter(
+            (tool) => !isActionTool(tool),
+          );
+        } else if (removedDomains.size > 0) {
+          const matchesDomainSet = (tool: string, domains: ReadonlySet<string>): boolean => {
+            for (const domain of domains) {
+              const suffix = `${actionDelimiter}${domain}`;
+              if (tool.length > suffix.length && tool.endsWith(suffix)) {
+                return true;
+              }
+            }
+            return false;
+          };
+          revertToVersion.tools = (revertToVersion.tools as string[]).filter((tool) => {
+            if (!isActionTool(tool)) {
+              return true;
+            }
+            return (
+              matchesDomainSet(tool, survivingDomains) && !matchesDomainSet(tool, removedDomains)
+            );
+          });
+        }
+      }
+    } else if (options.tools === undefined) {
+      if (Array.isArray(revertToVersion.tools)) {
+        revertToVersion.tools = (revertToVersion.tools as string[]).filter(
+          (tool) => !isActionTool(tool),
+        );
+      } else if (Array.isArray(agent.tools) && agent.tools.some((tool) => isActionTool(tool))) {
+        revertToVersion.tools = agent.tools.filter((tool) => !isActionTool(tool));
+      }
+    }
+
     const restoredTools = Array.isArray(revertToVersion.tools)
       ? (revertToVersion.tools as string[])
       : (agent.tools ?? []);
@@ -3497,23 +3795,12 @@ export function createAgentMethods(
       revertToVersion.mcpServerGrants = grants;
     }
 
+    if (sameS3AvatarObject(revertToVersion.avatar, agent.avatar)) {
+      revertToVersion.avatar = agent.avatar;
+    }
+
     const unsetOnRestore: Record<string, 1> = {};
-    for (const field of [
-      'sdk_runtime',
-      'code_environment_id',
-      'code_workspace_id',
-      'code_additional_workspace_ids',
-      'code_environment_ids',
-      'repositoryInstructions',
-      'git_identity',
-      'instructionsPrompt',
-      'skills_scope',
-      'skill_authoring_enabled',
-      'text_only',
-      'allow_parameter_overrides',
-      'allow_caller_instructions',
-      'memory_access',
-    ]) {
+    for (const field of RESTORE_UNSET_FIELDS) {
       if (!Object.prototype.hasOwnProperty.call(revertToVersion, field)) {
         unsetOnRestore[field] = 1;
       }
@@ -3534,7 +3821,7 @@ export function createAgentMethods(
       holdsState(compared, newest);
     const written = Object.keys(revertToVersion);
     const changesNothing =
-      Object.keys(unsetOnRestore).every((field) => compared[field] === undefined) &&
+      Object.keys(unsetOnRestore).every((field) => isUnsetEquivalent(compared[field])) &&
       holdsState(Object.fromEntries(written.map((key) => [key, compared[key]])), revertToVersion);
 
     const revertUpdate: Record<string, unknown> = { $set: revertToVersion };
@@ -3596,6 +3883,134 @@ export function createAgentMethods(
     if (!revertedAgent) {
       /** The agent was read above, so a miss is the revision filter refusing a newer write. */
       throw new AgentRevisionConflictError();
+    }
+    if (restoredActionEntries.length > 0) {
+      const rollbackWrite = async (): Promise<boolean> => {
+        const { updatedAt } = revertedAgent as IAgent & { updatedAt: Date };
+        const counter = await Agent.findOne(
+          { _id: revertedAgent._id },
+          { favoriteCount: 1, favoriteRaisedAt: 1 },
+        )
+          .read('primary')
+          .lean();
+        const originalAgent = agent.toObject() as IAgent;
+        const rolledBack = await Agent.replaceOne(
+          {
+            _id: revertedAgent._id,
+            updatedAt,
+            favoriteCount: counter?.favoriteCount ?? { $exists: false },
+            favoriteRaisedAt: counter?.favoriteRaisedAt ?? { $exists: false },
+          },
+          {
+            ...originalAgent,
+            ...(counter?.favoriteCount == null ? {} : { favoriteCount: counter.favoriteCount }),
+            ...(counter?.favoriteRaisedAt == null
+              ? {}
+              : { favoriteRaisedAt: counter.favoriteRaisedAt }),
+          },
+          { timestamps: false },
+        );
+        return rolledBack.matchedCount > 0;
+      };
+
+      const pullUnverifiedActions = async (
+        entries: ReadonlyArray<{ ref: string; domain: string; actionId: string }>,
+      ): Promise<void> => {
+        const lostRefSet = new Set(entries.map((entry) => entry.ref));
+        const maxAttempts = 5;
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
+          const current = await Agent.findOne(
+            { _id: revertedAgent._id },
+            { actions: 1, tools: 1, updatedAt: 1 },
+          )
+            .read('primary')
+            .lean<{ actions?: string[]; tools?: string[]; updatedAt?: Date } | null>();
+          if (!current) {
+            return;
+          }
+          const currentActions = Array.isArray(current.actions) ? current.actions : [];
+          const presentLostRefs = currentActions.filter((ref) => lostRefSet.has(ref));
+          if (presentLostRefs.length === 0) {
+            return;
+          }
+          const remainingDomains = new Set<string>();
+          for (const ref of currentActions) {
+            if (lostRefSet.has(ref)) {
+              continue;
+            }
+            const parts = parseActionRef(ref);
+            if (parts) {
+              remainingDomains.add(parts.domain);
+            }
+          }
+          const exclusiveLostDomains = new Set(
+            entries.map((entry) => entry.domain).filter((domain) => !remainingDomains.has(domain)),
+          );
+          const currentTools = Array.isArray(current.tools) ? current.tools : [];
+          const lostTools = currentTools.filter((tool) => {
+            if (!isActionTool(tool)) {
+              return false;
+            }
+            for (const domain of exclusiveLostDomains) {
+              const suffix = `${actionDelimiter}${domain}`;
+              if (tool.length > suffix.length && tool.endsWith(suffix)) {
+                return true;
+              }
+            }
+            return false;
+          });
+          const result = await Agent.updateOne(
+            { _id: revertedAgent._id, updatedAt: current.updatedAt },
+            {
+              $pull: {
+                actions: { $in: presentLostRefs },
+                ...(lostTools.length > 0 ? { tools: { $in: lostTools } } : {}),
+              },
+            },
+          );
+          if (result.matchedCount > 0) {
+            return;
+          }
+        }
+        logger.warn(
+          '[revertAgentVersion] Exhausted retries cleaning up unverified restored actions',
+          {
+            agentId: agent.id,
+          },
+        );
+      };
+
+      let stillExisting: Set<string>;
+      try {
+        stillExisting = await fetchExistingActionIds(
+          restoredActionEntries.map((entry) => entry.actionId),
+        );
+      } catch (lookupError) {
+        try {
+          const restoredOriginal = await rollbackWrite();
+          if (!restoredOriginal) {
+            await pullUnverifiedActions(restoredActionEntries);
+          }
+        } catch (rollbackError) {
+          logger.error(
+            '[revertAgentVersion] Rollback failed after action lookup error',
+            rollbackError,
+          );
+        }
+        throw lookupError;
+      }
+
+      const lostEntries = restoredActionEntries.filter(
+        (entry) => !stillExisting.has(entry.actionId),
+      );
+      if (lostEntries.length > 0) {
+        const restoredOriginal = await rollbackWrite();
+        if (!restoredOriginal) {
+          /** A concurrent writer moved the document; remove only the vanished action refs and their exclusive tools. */
+          await pullUnverifiedActions(lostEntries);
+        }
+        throw new AgentRevisionConflictError();
+      }
     }
     return revertedAgent;
   }

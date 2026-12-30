@@ -33,6 +33,7 @@ import {
 } from '../hitl/policy';
 import { hasDurableAgentInterruptCheckpoint, resolveCheckpointerConfig } from '../checkpointer';
 import { getChatProjectContextKey, resolveChatProjectContext } from '~/projects/context';
+import { responseTenantId, responseProcessId, isResponseTenantId } from './scope';
 import { isContentTraversalLimitError } from '~/protection/adapters/nested';
 import { projectReaderFor, projectsAccessFor } from '~/projects/access';
 import { checkpointOwnerNamespacePrefix } from '~/stream/checkpoints';
@@ -42,8 +43,6 @@ import { getLookupConcurrency } from '~/utils/concurrency';
 import { resolveResponseReviewDecision } from './decision';
 import { readBackgroundFileRequest } from './fileRequest';
 import { canonicalResponseJSON } from './background';
-import { isResponseTenantId } from './scope';
-import { responseTenantId } from './scope';
 
 export interface ResponseResumeValidationDependencies {
   getFileCipher?: ResponseFileCipherFactory;
@@ -197,6 +196,7 @@ export function createResponseResumeValidation(deps: ResponseResumeValidationDep
       inspectionResolution = { answer: JSON.stringify({ answers: resolution.value.answers }) };
     else inspectionResolution = resolution.value;
     const resumeState = await deps.jobs.getResumeState(record.responseId, job.createdAt, {
+      keepSlots: true,
       validateEarlyBufferRecovery: true,
     });
     const messages = await deps.content.getMessages({
@@ -302,6 +302,8 @@ export interface ResponseResumeAdmissionDependencies {
     | { ok: false }
   >;
   now?: () => number;
+  /** This process's presence id. */
+  processId?: () => Promise<string | undefined>;
 }
 
 export type { ResponseResumeAdmissionResult } from './types';
@@ -412,6 +414,7 @@ export function createResponseResumeAdmission(deps: ResponseResumeAdmissionDepen
       intent.providerExecutionId,
       JSON.stringify({ ...resuming, status: 'in_progress' }),
       (deps.now ?? Date.now)(),
+      await responseProcessId(current, deps.processId),
     );
     if (!admitted.ok) return unavailable;
     return {

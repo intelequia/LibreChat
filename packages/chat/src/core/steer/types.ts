@@ -1,5 +1,6 @@
 import type { TMessage, CodeApprovalMode } from 'librechat-data-provider';
 import type { GenerationProtocolVersion } from '../protocol';
+import type { PluginRefusal } from '../errors/plugin';
 
 /**
  * A steer message submitted mid-run. Server truth: `sending` covers the POST
@@ -19,6 +20,8 @@ export type PendingSteer = {
    * enqueue may have committed. Same-id Retry is safe only under protocol v2;
    * edit/queue/remove stay hidden until ownership is resolved. */
   deliveryUncertain?: boolean;
+  /** Why a plugin did not let it in; set on a `failed` chip only. */
+  refusal?: PluginRefusal;
   /** Protocol selected for the generation that owns this attempt. */
   generationProtocolVersion?: GenerationProtocolVersion;
   createdAt: number;
@@ -66,6 +69,8 @@ export type QueuedMessage = {
   server?: {
     id?: string;
     status: 'sending' | 'uncertain' | 'indeterminate' | 'rejected' | 'queued' | 'claimed';
+    /** Nothing could run the turn yet, and the server goes on trying. */
+    waiting?: true;
     errorCode?: string;
     errorMessage?: string;
     /** Observation time for a transport-ambiguous enqueue. The logical item
@@ -84,10 +89,17 @@ export type QueuedMessage = {
    * the failure surface offers Retry and "Send as new", and auto-sending here
    * would start a turn the user never asked for with text that was refused. */
   needsExplicitSend?: boolean;
-  /** Set when the user chose "Disable Queue" on this row, so only that choice can undo the hold. */
+  /** Why a plugin did not let it in. The row waits until its writer changes or resends it. */
+  refusal?: PluginRefusal;
+  /** Its writer chose to send it although a plugin could not check it. */
+  sendUnchecked?: boolean;
+  /** Set when the user chose "Disable Queue" on this row, or stopped the run it waited for and
+   * sent a newer message past it. Only the user can undo the hold. */
   heldByUser?: boolean;
-  /** Recovered after a rejected first turn. Stays in the new composer until manually sent. */
-  refusedFirstTurn?: true;
+  /** Held in the new composer after the first turn it was queued behind failed to start: that
+   * turn's request, and the reply its failure left on screen. A retry sent from that screen takes
+   * the row along, as does proof that the request started a chat after all. It stays manual. */
+  heldFirstTurn?: { request: string; replyId: string };
   /** Stable identity for server enqueue/retry. Recovered steer rows also use
    * it to dismiss their parked source; a later recovery attempt gets a fresh
    * identity. */
@@ -100,6 +112,9 @@ export type QueuedMessage = {
   recoverySteerId?: string;
   /** Generation observed before this queued follow-up became eligible. */
   expectedPredecessorCreatedAt?: number;
+  /** Sent when the reader had already stopped the run it waits behind. That stop is over
+   *  with, so the run's aborted end sends the message instead of leaving it for a click. */
+  afterStop?: boolean;
   files?: TMessage['files'];
   /** Quote chips consumed from the composer at enqueue time; passed to `ask`
    *  as `overrideQuotes` on drain so they pair with THIS message. */
@@ -138,6 +153,7 @@ export type QueuedTurnAsk = (
     overrideRecoverySteerId?: string;
     overrideExpectedPredecessorCreatedAt?: number;
     overrideQueuedMessageOrigin?: QueuedMessageOrigin;
+    sendUnchecked?: boolean;
   },
 ) => false | void;
 
@@ -149,6 +165,8 @@ export type SettledQueuedTurnReceipt = {
   status: 'admitted' | 'admitted_pending_boundary' | 'indeterminate' | 'cancelled' | 'dead';
   effectivePredecessorCreatedAt?: number;
   rootPredecessor?: true;
+  /** Sent after the stop of the run it was queued behind. */
+  afterStop?: true;
   boundaryConsumed?: boolean;
 };
 
@@ -212,4 +230,5 @@ export interface QueuedMessageContext {
   recoverySteerId?: string;
   expectedPredecessorCreatedAt?: number;
   queuedMessageOrigin?: QueuedMessageOrigin;
+  sendUnchecked?: boolean;
 }

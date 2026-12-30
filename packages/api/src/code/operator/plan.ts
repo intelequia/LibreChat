@@ -24,8 +24,8 @@ type Permissions = NonNullable<CodeEnvironmentUserConfigSchema['permissions']>;
 
 export interface SetupChoices {
   baseURL: string;
-  /** LibreChat's public address, or undefined when computers connect with a pairing code only. */
-  instance?: string;
+  /** Approval in the browser. Omitted keeps what the file has, where no setting means on. */
+  browserSetup?: { enabled: boolean; instance?: string };
   /** Omitted keeps the rules the file already has. */
   limit?: AccessLimit;
 }
@@ -91,7 +91,7 @@ function freeId(environments: readonly { id?: unknown }[]): string {
   return id;
 }
 
-/** The address in the file when it changes, which leaves computers connected there behind. */
+/** The existing address, when the requested address would change the pairing destination. */
 export function replacedAddress(
   written: Sessions | undefined,
   baseURL: string,
@@ -119,7 +119,6 @@ export function planSessions(written: Sessions | undefined, choices: SetupChoice
   };
   const plane: Plane = {
     ...base,
-    ...(replacedAddress(written, choices.baseURL) != null && { baseURL: choices.baseURL }),
     ...(choices.limit != null &&
       (current == null || readLimit(current) !== choices.limit) && {
         configSchema: { ...base.configSchema, permissions: permissionsFor(choices.limit) },
@@ -127,10 +126,7 @@ export function planSessions(written: Sessions | undefined, choices: SetupChoice
   };
   const workers = written?.principalWorkers;
   const setup = workers?.browserSetup;
-  const browserSetup =
-    choices.instance != null
-      ? { ...setup, enabled: true, instance: choices.instance }
-      : setup != null && (setup.enabled === true ? { ...setup, enabled: false } : setup);
+  const browserSetup = choices.browserSetup == null ? setup : { ...setup, ...choices.browserSetup };
   const { maxPerUser, ...policy } = workers ?? {};
   const principalWorkers = {
     ...policy,

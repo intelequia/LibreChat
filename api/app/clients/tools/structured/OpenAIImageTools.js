@@ -17,6 +17,9 @@ const {
   getImageGenClientOptions,
   appendImageEditOptions,
   resolveImageEditFiles,
+  guardAreaEdit,
+  appendAreaParts,
+  resolveDownloadPath,
   resolveImageOutputFormat,
 } = require('@librechat/api');
 const { getStrategyFunctions } = require('~/server/services/Files/strategies');
@@ -108,10 +111,10 @@ function createOpenAIImageTools(fields = {}) {
     closureConfig.baseURL = baseURL;
     closureConfig.defaultQuery = { 'api-version': process.env.IMAGE_GEN_OAI_AZURE_API_VERSION };
     closureConfig.defaultHeaders = {
-      'api-key': process.env.IMAGE_GEN_OAI_API_KEY,
+      'api-key': apiKey,
       'Content-Type': 'application/json',
     };
-    closureConfig.apiKey = process.env.IMAGE_GEN_OAI_API_KEY;
+    closureConfig.apiKey = apiKey;
   }
 
   const imageFiles = fields.imageFiles ?? [];
@@ -132,6 +135,10 @@ function createOpenAIImageTools(fields = {}) {
       runnableConfig,
     ) => {
       assertImagePrompt(prompt);
+      const gate = guardAreaEdit(req, 'image_gen_oai', 'OpenAI image generation');
+      if (!gate.ok) {
+        return returnValue(gate.message);
+      }
       /** @type {OpenAI} */
       const openai = new OpenAI({
         ...closureConfig,
@@ -233,11 +240,14 @@ function createOpenAIImageTools(fields = {}) {
     ) => {
       assertImagePrompt(prompt);
 
+      /** Set when this call edits the image the user selected an area of. */
+      const gate = guardAreaEdit(req, 'image_edit_oai', 'OpenAI image editing', image_ids);
+      if (!gate.ok) {
+        return returnValue(gate.message);
+      }
+      const area = gate.plan;
       const formData = new FormData();
       formData.append('model', imageModel);
-      formData.append('prompt', replaceUnwantedChars(prompt));
-      // TODO: `mask` support
-      // TODO: more than 1 image support
       // formData.append('n', n.toString());
       const output_format = appendImageEditOptions(formData, {
         background,
@@ -254,7 +264,7 @@ function createOpenAIImageTools(fields = {}) {
       /** @type {Record<FileSources, undefined | NodeStreamDownloader<File>>} */
       const streamMethods = {};
 
-      const orderedFiles = await resolveImageEditFiles(image_ids, imageFiles, (ids) =>
+      const orderedFiles = await resolveImageEditFiles(area?.ids ?? image_ids, imageFiles, (ids) =>
         getFiles(
           {
             user: req.user.id,
@@ -266,51 +276,62 @@ function createOpenAIImageTools(fields = {}) {
           {},
         ),
       );
-      for (const imageFile of orderedFiles) {
-        /** @type {NodeStream<File>} */
-        let stream;
-        /** @type {NodeStreamDownloader<File>} */
-        let getDownloadStream;
-        const source = imageFile.source || appFileStrategy;
-        if (!source) {
-          throw new Error('No source found for image file');
-        }
-        if (streamMethods[source]) {
-          getDownloadStream = streamMethods[source];
-        } else {
-          ({ getDownloadStream } = getStrategyFunctions(source));
-          streamMethods[source] = getDownloadStream;
-        }
-        if (!getDownloadStream) {
-          throw new Error(`No download stream method found for source: ${source}`);
-        }
-        stream = await getDownloadStream(req, imageFile.filepath);
-        if (!stream) {
-          throw new Error('Failed to get download stream for image file');
-        }
-        formData.append('image[]', stream, {
-          filename: imageFile.filename,
-          contentType: imageFile.type,
-        });
-      }
-
-      /** @type {import('axios').RawAxiosHeaders} */
-      let headers = {
-        ...formData.getHeaders(),
-      };
-
-      if (process.env.IMAGE_GEN_OAI_AZURE_API_VERSION && process.env.IMAGE_GEN_OAI_BASEURL) {
-        headers['api-key'] = apiKey;
-      } else {
-        headers['Authorization'] = `Bearer ${apiKey}`;
-      }
-
       /** @type {AbortSignal | undefined} */
       let derivedSignal;
       /** @type {() => void} */
       let abortHandler = null;
 
       try {
+        let areaNote = '';
+        let attachArea = (artifact) => artifact;
+        for (const [index, imageFile] of orderedFiles.entries()) {
+          /** @type {NodeStream<File>} */
+          let stream;
+          /** @type {NodeStreamDownloader<File>} */
+          let getDownloadStream;
+          const source = imageFile.source || appFileStrategy;
+          if (!source) {
+            throw new Error('No source found for image file');
+          }
+          if (streamMethods[source]) {
+            getDownloadStream = streamMethods[source];
+          } else {
+            ({ getDownloadStream } = getStrategyFunctions(source));
+            streamMethods[source] = getDownloadStream;
+          }
+          if (!getDownloadStream) {
+            throw new Error(`No download stream method found for source: ${source}`);
+          }
+          stream = await getDownloadStream(req, resolveDownloadPath(imageFile));
+          if (!stream) {
+            throw new Error('Failed to get download stream for image file');
+          }
+          if (area && index === 0) {
+            ({ note: areaNote, attach: attachArea } = await appendAreaParts(
+              formData,
+              stream,
+              area,
+            ));
+            continue;
+          }
+          formData.append('image[]', stream, {
+            filename: imageFile.filename,
+            contentType: imageFile.type,
+          });
+        }
+        formData.append('prompt', replaceUnwantedChars(prompt) + areaNote);
+
+        /** @type {import('axios').RawAxiosHeaders} */
+        let headers = {
+          ...formData.getHeaders(),
+        };
+
+        if (process.env.IMAGE_GEN_OAI_AZURE_API_VERSION && process.env.IMAGE_GEN_OAI_BASEURL) {
+          headers['api-key'] = apiKey;
+        } else {
+          headers['Authorization'] = `Bearer ${apiKey}`;
+        }
+
         if (runnableConfig?.signal) {
           derivedSignal = AbortSignal.any([runnableConfig.signal]);
           abortHandler = createAbortHandler();
@@ -364,7 +385,12 @@ function createOpenAIImageTools(fields = {}) {
               `\n\ngenerated_image_id: "${file_ids[0]}"\nreferenced_image_ids: ["${image_ids.join('", "')}"]`,
           },
         ];
-        return [textResponse, { content, file_ids }];
+        const artifact = { content, file_ids };
+        const signing = {
+          toolName: 'image_edit_oai',
+          setting: req?.config?.fileConfig?.imageGeneration,
+        };
+        return [textResponse, attachArea(artifact, signing)];
       } catch (error) {
         return returnValue(formatToolError(error, 'OpenAI image editing'));
       } finally {

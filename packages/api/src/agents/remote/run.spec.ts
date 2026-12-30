@@ -1,6 +1,7 @@
 import { createServer } from 'http';
-import { GraphEvents, StepTypes } from '@librechat/agents';
+import { StepEvents } from 'librechat-data-provider';
 import { AIMessage, HumanMessage } from '@librechat/agents/langchain/messages';
+import { GraphEvents, StepTypes, captureGeminiReplayParts } from '@librechat/agents';
 import type { MessageContentComplex, SubagentExecutionContext } from '@librechat/agents';
 import type { BaseMessage } from '@librechat/agents/langchain/messages';
 import type { AddressInfo } from 'net';
@@ -8,6 +9,7 @@ import type { RemoteAgentDeps, RemoteAgentServices, RemoteToolContext } from './
 import type { RemoteRun, RemoteRunParams, RemoteRunStep, SettleUsage } from './run';
 import type { CodeExecutionContext } from '../execution';
 import type { RemoteRunSetup } from './setup';
+import type { createRun } from '../run';
 import { createRemoteRun, createRemoteToolOptions, createRemoteUsageSettlement } from './run';
 import { countFormattedMessageTokens, createCachedTokenCounter } from '../client';
 import { createSubagentUsageSink, recordFallbackTokenUsage } from '../usage';
@@ -17,6 +19,7 @@ import { captureTrigger } from '../authority/trigger';
 import { getSafeErrorMetadata } from '~/utils/errors';
 import { resolveRecursionLimit } from '../config';
 import { createSafeUser } from '~/utils/env';
+import { createUsageMeter } from '../meter';
 import { answerTasks } from './preview';
 
 type RunInput = { customHandlers: RemoteRunParams['handlers'] };
@@ -577,10 +580,11 @@ describe('createRemoteRun', () => {
     });
   });
 
-  it('hands out the newest summary it made, and after which call', async () => {
+  it('hands out the newest summary, and the signatures Gemini gave', async () => {
     const forwarded = jest.fn();
     let handlers: RemoteRunParams['handlers'];
     const emit = (event: string, data: object) => handlers?.[event].handle(event, data as never);
+    const native = [{ text: 'Hi', thoughtSignature: 'signature' }];
     const part = (text: string) => ({ type: 'summary', content: [{ type: 'text', text }] });
     const run = await createRemoteRun(
       {
@@ -592,6 +596,11 @@ describe('createRemoteRun', () => {
         processRun: async () => {
           emit('on_summarize_complete', { id: 's1', summary: part('First') });
           expect(run.readSummary()).toEqual({ part: part('First') });
+          const output = new AIMessage('Hi');
+          emit('on_chat_model_end', { output });
+          expect(run.readSignatures()).toBeUndefined();
+          captureGeminiReplayParts(output, native);
+          emit('on_chat_model_end', { output });
           const call = { id: 'call', name: 'search', args: '{}' };
           emit('on_run_step', {
             id: 'tool',
@@ -620,7 +629,102 @@ describe('createRemoteRun', () => {
     expect(run.readSummary()).toBeUndefined();
     await run.execute();
     expect(run.readSummary()).toEqual({ part: part('Second'), afterCallId: 'call' });
+    const signed = { type: 'text', length: 2, thoughtSignature: 'signature' };
+    expect(run.readSignatures()).toEqual({ turns: [[expect.objectContaining(signed)]] });
     expect(forwarded).toHaveBeenCalledTimes(4);
+  });
+
+  it('hands out the context and the cost, with those of its subagents, if it has a meter', async () => {
+    const meter = createUsageMeter({ enabled: false });
+    const usage = { input_tokens: 10, output_tokens: 5, total_tokens: 15 };
+    const start = async (metered?: ReturnType<typeof createUsageMeter>) => {
+      let params: Parameters<typeof createRun>[0] | undefined;
+      const run = await createRemoteRun(
+        {
+          ...createStep({}),
+          messages: [new HumanMessage('Hi')],
+          handlers: {},
+          collectedUsage: [],
+          settleUsage: async () => undefined,
+          meter: metered,
+          processRun: async () => {
+            const event = 'on_context_usage';
+            const shown = { runId: 'run', breakdown: { messageTokens: 7 }, contextBudget: 100 };
+            params?.customHandlers?.[event]?.handle(event, shown as never);
+            metered?.add(usage, { runId: 'run' });
+            await params?.subagentUsageSink?.({ usage, subagentAgentId: 'child' } as never);
+            return undefined;
+          },
+        },
+        createServices(),
+        {
+          createRun: async (input) => {
+            params = input;
+            return {} as RemoteRun['run'];
+          },
+          createSafeUser,
+          getSafeErrorMetadata,
+          resolveRecursionLimit,
+          createSubagentUsageSink,
+          createCachedTokenCounter: async () => () => 7,
+        },
+      );
+      await run.execute();
+      return { run, params };
+    };
+    const { run } = await start(meter);
+    expect(run.readUsage()).toEqual({
+      usage: { input: 20, output: 10, cacheWrite: 0, cacheRead: 0 },
+      contextUsage: expect.objectContaining({ runId: 'run', completedOutputTokens: 5 }),
+    });
+    const plain = await start();
+    expect(plain.run.readUsage()).toBeUndefined();
+    expect(plain.params?.customHandlers).not.toHaveProperty('on_context_usage');
+  });
+
+  it('rates only the first of two calls with the same id, whose result the answer keeps', async () => {
+    let input: Parameters<typeof createRun>[0] | undefined;
+    const rater = { rate: jest.fn(async () => undefined), finish: jest.fn() };
+    const run = await createRemoteRun(
+      {
+        ...createStep(),
+        rater,
+        messages: [new HumanMessage('Look both up')],
+        handlers: {},
+        collectedUsage: [],
+        settleUsage: jest.fn(async () => undefined),
+      },
+      createServices(),
+      {
+        createRun: async (params) => {
+          input = params;
+          return { processStream: async () => undefined } as unknown as RemoteRun['run'];
+        },
+        createSafeUser,
+        getSafeErrorMetadata,
+        resolveRecursionLimit,
+        createSubagentUsageSink,
+        createCachedTokenCounter: async () => () => 1,
+      },
+    );
+    await run.execute();
+    const emit = (event: string, data: unknown) =>
+      input?.customHandlers?.[event]?.handle(event, data as never);
+    const call = { id: 'call_0', name: 'find', args: '{}' };
+    const rated = { ...call, output: 'Found it' };
+    ['first', 'second'].forEach((id, index) => {
+      const stepDetails = { type: StepTypes.TOOL_CALLS, tool_calls: [call] };
+      emit(GraphEvents.ON_RUN_STEP, { id, index, stepDetails });
+      const result = { id, index, type: 'tool_call', tool_call: { ...rated, progress: 1 } };
+      emit(GraphEvents.ON_RUN_STEP_COMPLETED, { result });
+    });
+    const show = jest.fn();
+    await input?.rater?.rate({ ...rated, stepId: 'second' }, show);
+    await input?.rater?.rate({ ...rated, stepId: 'first' }, show);
+    expect(rater.rate.mock.calls).toEqual([[{ ...rated, stepId: 'first' }, show]]);
+
+    emit(GraphEvents.ON_RUN_STEP_CLOSED, { id: 'second', status: 'completed', cause: 'failed' });
+    expect(run.readCauses().size).toBe(0);
   });
 
   it('stamps failed ON_RUN_STEP_CLOSED status onto collected tool parts and updates preview tasks', async () => {
@@ -682,7 +786,14 @@ describe('createRemoteRun', () => {
     customHandlers?.[GraphEvents.ON_RUN_STEP_CLOSED]?.handle(GraphEvents.ON_RUN_STEP_CLOSED, {
       id: 'step-tool-1',
       status: 'failed',
+      cause: 'empty',
     } as never);
+    expect([...run.readCauses()]).toEqual([['tc-1', 'empty']]);
+    customHandlers?.[StepEvents.ON_TOOL_RATING]?.handle(StepEvents.ON_TOOL_RATING, {
+      id: 'step-other',
+      rating: { verdict: 'no' },
+    } as never);
+    expect(run.readRatings().size).toBe(0);
     expect(snapshots[snapshots.length - 1]).toEqual([
       { id: 'tc-1', name: 'query_logs', status: 'complete' },
       { id: 'tc-2', name: 'fetch_metrics', status: 'error' },
@@ -827,7 +938,7 @@ describe('createRemoteToolOptions', () => {
   it('loads the tools of the agent that called them, for the job of the run', async () => {
     const services = createServices();
     const child = {
-      agent: { ...agent, id: 'agent-2' },
+      agent: { ...agent, id: 'agent-2', actions: ['api---example---com_action_act-2'] },
       actionsEnabled: true,
       toolRegistry: new Map([['search', { name: 'search' }]]),
     } as RemoteToolContext;

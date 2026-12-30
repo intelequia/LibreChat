@@ -42,6 +42,8 @@ const CREDENTIAL_ROUTES = [
   // Private fixed-run replay carries owner-only text even with network body capture enabled.
   /\/api\/agents\/chat\/fixed\/dispatch\/?$/i,
   /\/api\/agents\/chat\/fixed\/stream\/[^/]+\/?$/i,
+  // Owner-view message text for a conversation.
+  /\/api\/messages\/.+\/owner-text\/*$/i,
   /\/oauth\/(?:google|facebook|openid|github|discord|apple|saml)(?:\/callback)?\/?$/i,
   /\/api\/(?:auth|keys|api-keys)(?:\/|$)/i,
   // The current user's profile: email, name, username and provider ids.
@@ -66,6 +68,8 @@ const CREDENTIAL_ROUTES = [
   /\/api\/mcp\/[^/]+\/auth-values\/?$/i,
   /\/api\/actions\/[^/]+\/oauth(?:\/|$)/i,
   /\/api\/agents\/actions(?:\/|$)/i,
+  // The secrets of an agent, and the values people save for them.
+  /\/api\/agents\/(?:[^/]+\/)?secrets(?:\/|$)/i,
   /\/api\/pull-requests\/oauth(?:\/|$)/i,
   /\/api\/integrations\/(?:oauth|[^/]+\/connect)(?:\/|$)/i,
   /\/api\/code-environments\/pairings\/?$/i,
@@ -81,6 +85,9 @@ const CREDENTIAL_ROUTES = [
   /\/api\/artifacts\/embeds\/?$/i,
   /\/api\/share\/artifact\/[^/]+\/embeds\/?$/i,
   /\/api\/share\/[^/]+\/artifacts\/embeds\/?$/i,
+  // An open page sends the signed addresses of what it shows, to ask whether it may go on.
+  /\/api\/share\/artifact\/[^/]+\/check\/?$/i,
+  /\/api\/share\/[^/]+\/artifacts\/[^/]+\/versions\/[^/]+\/check\/?$/i,
   // A report holds what the page says, which can include that address. The server removes it later.
   /\/api\/artifacts\/[^/]+\/versions\/[^/]+\/report\/?$/i,
   // What a live artifact reads for a person, and what it asks them.

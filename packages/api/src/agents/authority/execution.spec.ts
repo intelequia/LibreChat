@@ -1,5 +1,5 @@
-import { SCHEDULE_APPROVAL_REASON } from 'librechat-data-provider';
 import { Constants, DEFAULT_HOOK_TIMEOUT_MS } from '@librechat/agents';
+import { mcpToolItem, SCHEDULE_APPROVAL_REASON } from 'librechat-data-provider';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import type { HookCallback } from '@librechat/agents';
 import type { ExecutionPrincipal } from './principal';
@@ -287,12 +287,21 @@ it('refuses an unselected child and a changed transport binding', async () => {
   await expect(f.invocation('stranger').authorize(input)).rejects.toMatchObject({
     failure: { reason: 'tool_policy_denied' },
   });
-  await expect(
-    f.invocation().authorize({
-      ...input,
-      serverConfig: { type: 'streamable-http', url: 'https://other.example/mcp' },
-    }),
-  ).rejects.toMatchObject({ failure: { reason: 'binding_mismatch' } });
+  const withheld = jest.fn();
+  const run = (await f.factory.resolve(f.identity, 'invoke', { withheld }))!;
+  const changed = {
+    ...input,
+    serverConfig: { type: 'streamable-http' as const, url: 'https://other.example/mcp' },
+  };
+  const invocation = run.bind('root', 'query');
+  await expect(invocation.authorize({ ...changed, readiness: true })).rejects.toMatchObject({
+    failure: { reason: 'binding_mismatch' },
+  });
+  expect(withheld).not.toHaveBeenCalled();
+  await expect(invocation.authorize(changed)).rejects.toMatchObject({
+    failure: { reason: 'binding_mismatch' },
+  });
+  expect(withheld).toHaveBeenCalledWith('binding_mismatch');
 });
 
 it('fences revocation and expiry that land during catalog loading', async () => {
@@ -496,6 +505,26 @@ it('lets a run use the other tools its owner allowed, and code tools only with c
   expect(await decide(reads.execution, 'create_artifact')).toEqual(refused);
   expect(await decide(reads.execution, 'update_artifact')).toEqual(refused);
 
+  // And that of the schedule tools. Whether the run holds those that write is decided before
+  // (`resolveRunApproval`).
+  const schedules = await executionFixture('invoke', readTool, undefined, {
+    tools: ['schedule', 'web_search'],
+    allowTools: ['schedule'],
+  });
+  for (const name of ['list_schedules', 'create_schedule', 'cancel_schedule']) {
+    expect(await decide(schedules.execution, name)).toEqual({});
+    expect(await decide(f.execution, name)).toEqual(refused);
+  }
+
+  const events = await executionFixture('invoke', readTool, undefined, {
+    tools: ['subscribe', 'web_search'],
+    allowTools: ['subscribe'],
+  });
+  for (const name of ['find_subscriptions', 'subscribe', 'unsubscribe']) {
+    expect(await decide(events.execution, name)).toEqual({});
+    expect(await decide(schedules.execution, name)).toEqual(refused);
+  }
+
   const without = await executionFixture('invoke', readTool, undefined, {
     tools: ['execute_code', 'web_search'],
     allowTools: ['web_search'],
@@ -673,6 +702,34 @@ describe('the tools a run loads under a grant', () => {
     // A grant is per agent: one it does not list keeps only the controls.
     expect(fixture.execution.narrow('stranger', keys)).toEqual(['tool_search']);
     expect(fixture.execution.grantsTool('stranger', 'web_search')).toBe(false);
+  });
+
+  it('does not load or authorize an Action from the spelling of an MCP event grant', async () => {
+    const server = 'com';
+    const mcp = mcpToolItem(server, 'read_mcp_v1_action_a')!;
+    const action = 'read_mcp_v1_action_a_mcp_com';
+    const group = 'sys__server__sys_mcp_com';
+    const agentId = 'root';
+    const fixture = await executionFixture();
+    const enrollment = fixture.snapshot.enrollment!;
+    const factory = createRunGrantExecution({
+      storage: fixture.storage,
+      loadAuthorization: jest.fn(),
+      coversTools: true,
+      now: () => 1100,
+      singles: { serverNames: async () => [server] },
+    });
+    enrollment.tools = [{ agentId, tools: [mcp] }];
+    const run = (await factory.resolve(fixture.identity, 'invoke'))!;
+
+    expect(run.narrow(agentId, [action, group])).toEqual([group]);
+    expect(run.grantsTool(agentId, action)).toBe(false);
+
+    const ordinary = 'read_action_example.com';
+    enrollment.tools = [{ agentId, tools: [ordinary] }];
+    const explicit = (await factory.resolve(fixture.identity, 'invoke'))!;
+    expect(explicit.narrow(agentId, [ordinary])).toEqual([ordinary]);
+    expect(explicit.grantsTool(agentId, ordinary)).toBe(true);
   });
 
   it('loads and allows every tool under a grant of the whole agent, while it lasts', async () => {

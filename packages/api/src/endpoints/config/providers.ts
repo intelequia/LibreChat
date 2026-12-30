@@ -11,6 +11,7 @@ import { initializeCustom } from '../custom/initialize';
 import { initializeGoogle } from '../google/initialize';
 import { initializeOpenAI } from '../openai/initialize';
 import { getCustomEndpointConfig } from '~/app/config';
+import { pickModelParameters } from './parameters';
 import { resolveEndpointRuntime } from '~/types';
 
 /**
@@ -161,6 +162,7 @@ export type TitleConfig = Pick<
   | 'titleConvo'
   | 'titleEndpoint'
   | 'titleModel'
+  | 'titleModelParameters'
   | 'titleMethod'
   | 'titlePrompt'
   | 'titlePromptTemplate'
@@ -172,6 +174,8 @@ export type TitleConfig = Pick<
  * keys (`headers`, `streamRate`, activity labels) therefore leaves the endpoint's title
  * settings in effect. `titleEndpoint` and `titleModel` are one choice: both come from the
  * first layer that sets either, so a model named for one endpoint never runs on another.
+ * `titleModelParameters` comes whole from one layer, and is ignored when a higher layer chose the
+ * model, since those settings were written for a different one.
  */
 export function resolveTitleConfig({
   appConfig,
@@ -196,6 +200,10 @@ export function resolveTitleConfig({
     titleConvo: pick('titleConvo'),
     titleEndpoint: routing?.titleEndpoint,
     titleModel: routing?.titleModel,
+    titleModelParameters: pickModelParameters(layers, 'titleModelParameters', [
+      'titleEndpoint',
+      'titleModel',
+    ]),
     titleMethod: pick('titleMethod'),
     titlePrompt: pick('titlePrompt'),
     titlePromptTemplate: pick('titlePromptTemplate'),

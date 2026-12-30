@@ -4,6 +4,7 @@
 import { Fragment, StrictMode } from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type { TMessage } from 'librechat-data-provider';
+import type { ChatBackend } from '../../../core/transport/backend';
 import type { Answer, Call } from '../../../__fixtures__/server';
 import type { ChatController } from '../controller';
 import type { ChatPanelEvent } from '../events';
@@ -187,18 +188,21 @@ describe('a new chat', () => {
   it('reports its id once, when the turn runs, and keeps the transcript mounted', async () => {
     const chat = createChatController({ target: analyst });
     render(panel({ chat }));
-    await send('Hello');
+    const { body } = await send('Hello');
+    /* The server saves the message under the id it was sent with. */
+    const { messageId } = body as Pick<TMessage, 'messageId'>;
+    const asked: TMessage = { ...first, messageId };
     expect(kinds()).toEqual([]);
     expect(chat.getSnapshot().conversationId).toBeNull();
-    await frames(created);
+    await frames({ ...created, message: asked });
     await waitFor(() => expect(kinds()).toEqual(['created new-chat by user']));
     expect(chat.getSnapshot()).toMatchObject({ conversationId: 'new-chat', status: 'running' });
     const row = document.querySelector('.message-render');
     expect(row).toHaveTextContent('Hello');
     routes['GET /api/messages/new-chat'] = {
-      body: [first, final.responseMessage],
+      body: [asked, { ...final.responseMessage, parentMessageId: asked.messageId }],
     };
-    await frames(final);
+    await frames({ ...final, requestMessage: asked });
     await waitFor(() => expect(chat.getSnapshot().status).toBe('ready'));
     expect(screen.getByText('North led.')).toBeVisible();
     expect(document.querySelector('.message-render')).toBe(row);
@@ -523,6 +527,37 @@ describe('a saved chat', () => {
 });
 
 describe('the host', () => {
+  it.each([{ baseUrl: 'https://next.example' }, { sessionKey: 'next-account' }])(
+    'rejects stale feedback after changing the panel connection (%o)',
+    async (next) => {
+      const backends: ChatBackend[] = [];
+      const extendBackend = (stock: ChatBackend) => {
+        backends.push(stock);
+        return {};
+      };
+      let completeHeaders!: (fields: Record<string, string>) => void;
+      const held = new Promise<Record<string, string>>((resolve) => (completeHeaders = resolve));
+      let hold = false;
+      const view = render(
+        panel({ extendBackend, headers: () => (hold ? held : { Authorization: 'Bearer first' }) }),
+      );
+      const original = backends[0];
+      const target = { conversationId: id, messageId: reply.messageId };
+      hold = true;
+      const waiting = original.updateFeedback!(target, {});
+
+      view.rerender(
+        panel({ ...next, extendBackend, headers: () => ({ Authorization: 'Bearer next' }) }),
+      );
+      completeHeaders({ Authorization: 'Bearer next' });
+      await expect(waiting).rejects.toMatchObject({ code: 'ERR_HEADERS' });
+      await expect(original.updateFeedback!(target, {})).rejects.toMatchObject({
+        code: 'ERR_HEADERS',
+      });
+      expect(calls.some(({ route }) => route.endsWith('/feedback'))).toBe(false);
+    },
+  );
+
   it('replaces one call and keeps the others', async () => {
     const replaced = jest.fn(async () => ({
       conversations: [],

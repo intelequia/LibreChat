@@ -8,6 +8,16 @@ export class UnsupportedProviderAudioError extends Error {
   }
 }
 
+/** A file sent straight to the model must be of a type that the model's provider is sent. */
+export class UnsupportedProviderFileError extends Error {
+  readonly userErrorStatusCode = 415;
+
+  constructor() {
+    super('com_error_files_provider_type');
+    this.name = 'UnsupportedProviderFileError';
+  }
+}
+
 /** Expected admission pressure, not a malformed document or an internal failure. */
 export class SpreadsheetBusyError extends Error {
   readonly code = 'SPREADSHEET_BUSY';
@@ -38,6 +48,19 @@ export class UnsupportedTextEncodingError extends Error {
   constructor(reason?: string) {
     super('com_error_files_unsupported_text_encoding');
     this.name = 'UnsupportedTextEncodingError';
+    this.reason = reason;
+  }
+}
+
+/** Uploaded file produced no readable text on a text extraction path. */
+export class EmptyExtractedTextError extends Error {
+  readonly code = 'EMPTY_EXTRACTED_TEXT';
+  readonly userErrorStatusCode = 400;
+  readonly reason?: string;
+
+  constructor(reason?: string) {
+    super('com_error_files_no_readable_text');
+    this.name = 'EmptyExtractedTextError';
     this.reason = reason;
   }
 }

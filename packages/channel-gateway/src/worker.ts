@@ -28,20 +28,21 @@ import {
   PREVIEW_LIFETIME_MS,
 } from './preview';
 import {
-  buildHydratedThreadContext,
-  fetchThreadMessages,
-  formatThreadTranscript,
-} from './threadContext';
-import {
+  privateReason,
   durableSlackMessage,
   makeSlackPlan,
   streamFinalization,
   supportedRenderer,
 } from './render';
+import {
+  buildHydratedThreadContext,
+  fetchThreadMessages,
+  formatThreadTranscript,
+} from './threadContext';
 import { approvalCardMessage, simpleToolApproval } from './review';
 import { ServiceError, lastingRefusal } from './transport';
 import { SlackClient, SlackWriteError } from './slack';
-import { IdentityFlow } from './identity';
+import { sendNotice, sendPrivate } from './notice';
 import { ChannelClient } from './client';
 
 const progressRenderer = 'slack-progress-v1';
@@ -59,14 +60,21 @@ const waitingTexts = new Map([
   ],
 ]);
 const terminalStates = new Set(['delivered', 'failed', 'cancelled']);
+/** Status failures that stay until an admin changes the app settings. Others depend on the channel. */
+const APP_SETTING_FAILURES = new Set([
+  'missing_agent_session_stopped_event_subscription',
+  'missing_scope',
+]);
+const chunkRejections = new Set(['invalid_arguments', 'invalid_arg_name', 'invalid_chunks']);
 const fallbackStreamErrors = new Set([
+  ...chunkRejections,
+  'streaming_mode_mismatch',
   'message_not_in_streaming_state',
   'message_not_owned_by_app',
   'invalid_blocks',
   'invalid_attachments',
   'msg_blocks_too_long',
-  'invalid_arguments',
-  'invalid_arg_name',
+  'msg_too_long',
   'unknown_method',
   'method_not_supported_for_channel_type',
 ]);
@@ -589,6 +597,7 @@ export class ChannelWorker {
           native = true;
         else if (terminalSnapshot(current) || Date.now() >= sessionRetry) {
           const target = address(current);
+          const { appId, teamId } = current.admission.actor;
           const title =
             current.sequence === 1
               ? deriveThreadTitle(
@@ -612,9 +621,17 @@ export class ChannelWorker {
             sessionUpdated = Date.now();
             sessionRetry = 0;
             native = true;
-          } catch {
+            this.slack.conditions.over('native_status_unavailable', appId, teamId);
+          } catch (error) {
             sessionRetry = Date.now() + 60000;
-            this.log.warn('native_status_unavailable');
+            if (error instanceof SlackWriteError && APP_SETTING_FAILURES.has(error.platform))
+              this.slack.conditions.holds(
+                'native_status_unavailable',
+                appId,
+                teamId,
+                error.platform,
+              );
+            else this.log.warn('native_status_unavailable');
           }
           if (!threadTitled && current.sequence === 1 && title && target.channel.startsWith('D')) {
             threadTitled = true;
@@ -644,6 +661,7 @@ export class ChannelWorker {
     let run = await syncProgress(initial);
     let grant: ResponseGrant | undefined;
     let settledUnstarted = false;
+    let signInUrl: string | undefined;
     if (!run.plan) {
       if (
         initial.state === 'queued' &&
@@ -685,7 +703,7 @@ export class ChannelWorker {
         assertUnstarted(prepared.settled);
         run = prepared.settled;
         settledUnstarted = true;
-        if (prepared.signInUrl) await this.promptSignIn(run, prepared.signInUrl, bundle, signal);
+        ({ signInUrl } = prepared);
       } else grant = prepared;
     }
     for (let polls = 0; !run.plan; polls++) {
@@ -730,6 +748,7 @@ export class ChannelWorker {
               {
                 telemetryFooter: bundle.delivery.telemetryFooter,
                 appTitle: this.config.APP_TITLE,
+                signInUrl,
               },
             ),
           },
@@ -827,9 +846,9 @@ export class ChannelWorker {
                 {
                   channel: inPlace.channel,
                   ts: inPlace.ts,
-                  ...(inPlace.chunks?.length
-                    ? { chunks: inPlace.chunks }
-                    : { text: inPlace.tail || undefined }),
+                  taskDisplayMode: inPlace.taskDisplayMode,
+                  tasks: inPlace.tasks,
+                  text: inPlace.tail,
                   blocks: inPlace.blocks?.length ? inPlace.blocks : undefined,
                   ...streamSession(run, bundle),
                 },
@@ -848,8 +867,9 @@ export class ChannelWorker {
                 if (current?.key === inPlace.key) current.closed = true;
               } else {
                 if (
-                  inPlace.chunks?.length &&
-                  (error.platform === 'invalid_arguments' || error.platform === 'invalid_arg_name')
+                  inPlace.taskDisplayMode &&
+                  (inPlace.tasks.length || inPlace.tail) &&
+                  chunkRejections.has(error.platform)
                 )
                   this.previews.refuseChunks(run.admission.actor.teamId, Date.now());
                 await this.stopPreview(run, bundle, signal);
@@ -893,6 +913,9 @@ export class ChannelWorker {
       throw new Error('Commit not confirmed');
     // Release the lane before the best-effort failure notice.
     if (deliveryFailed) await this.reportUndelivered(run, token, signal);
+    /** A note about what an answer left out means nothing when the answer did not arrive. */
+    if (!deliveryFailed || run.snapshot?.status === 'failed')
+      await this.tellPrivately(run, bundle, signal, signInUrl);
     await this.lifecycle(run, bundle, run.state === 'delivered' ? 'completed' : 'failed', signal);
     if (left.length) {
       const limit = AbortSignal.timeout(this.config.API_CALL_TIMEOUT_MS);
@@ -981,12 +1004,6 @@ export class ChannelWorker {
     const now = Date.now();
     const team = run.admission.actor.teamId;
     const token = bundle.credentials.botToken;
-    const taskMode =
-      settings.taskDisplayMode &&
-      settings.taskDisplayMode !== 'off' &&
-      !this.previews.chunksRefusedBy(team, now)
-        ? settings.taskDisplayMode
-        : undefined;
     const record = run.preview;
     if (record?.outcome === 'confirmed' && record.externalMessageKey) {
       const stream = this.previews.stream(run.runId, now);
@@ -1022,43 +1039,21 @@ export class ChannelWorker {
       ) {
         check();
         try {
+          await this.slack.appendStream(
+            token,
+            {
+              channel: stream.channel,
+              ts: stream.ts,
+              taskDisplayMode: stream.taskDisplayMode,
+              tasks: taskUpdates?.chunks,
+              text: textDelta,
+            },
+            signal,
+          );
           if (taskUpdates?.chunks.length) {
-            const chunks: SlackStreamChunk[] = [...taskUpdates.chunks];
-            if (textDelta) chunks.push({ type: 'markdown_text', text: textDelta });
-            try {
-              await this.slack.appendStream(
-                token,
-                { channel: stream.channel, ts: stream.ts, chunks },
-                signal,
-              );
-              stream.tasks ??= new Map();
-              for (const item of taskUpdates.updates) {
-                stream.tasks.set(item.id, item.status);
-              }
-              if (taskUpdates.planAdded) stream.planAnnounced = true;
-            } catch (chunkError) {
-              if (
-                !(chunkError instanceof SlackWriteError) ||
-                (chunkError.platform !== 'invalid_arguments' &&
-                  chunkError.platform !== 'invalid_arg_name')
-              )
-                throw chunkError;
-              this.previews.refuseChunks(team, now);
-              stream.taskDisplayMode = undefined;
-              this.log.info('stream_task_chunks_unsupported', { reason: chunkError.platform });
-              if (!textDelta) return run;
-              await this.slack.appendStream(
-                token,
-                { channel: stream.channel, ts: stream.ts, text: textDelta },
-                signal,
-              );
-            }
-          } else {
-            await this.slack.appendStream(
-              token,
-              { channel: stream.channel, ts: stream.ts, text: textDelta },
-              signal,
-            );
+            stream.tasks ??= new Map();
+            for (const item of taskUpdates.updates) stream.tasks.set(item.id, item.status);
+            if (taskUpdates.planAdded) stream.planAnnounced = true;
           }
           if (next && textDelta) stream.shown = next.text;
           stream.lastWrite = now;
@@ -1068,6 +1063,15 @@ export class ChannelWorker {
             this.previews.pause(team, error.retryAfterMs, now);
             return run;
           }
+          if (
+            stream.taskDisplayMode &&
+            error instanceof SlackWriteError &&
+            chunkRejections.has(error.platform)
+          ) {
+            // Only a new stream can switch to plain markdown.
+            this.previews.refuseChunks(team, now);
+            this.log.info('stream_task_chunks_unsupported', { reason: error.platform });
+          }
           // An unconfirmed append may have been shown, so nothing more can be added safely.
           if (error instanceof SlackWriteError && error.platform === 'stopped_by_user')
             await this.stopRequested(run, signal);
@@ -1076,6 +1080,10 @@ export class ChannelWorker {
       }
       return run;
     }
+    const taskMode =
+      settings.taskDisplayMode !== 'off' && !this.previews.chunksRefusedBy(team, now)
+        ? settings.taskDisplayMode
+        : undefined;
     const liveTasks = taskMode ? run.live?.tasks : undefined;
     if (!writing(run) || (!run.live?.text && !liveTasks?.length)) return run;
     if (
@@ -1115,52 +1123,29 @@ export class ChannelWorker {
       return { ...begun, live: run.live };
     let receipt: Omit<ChannelRunPreview, 'rendererVersion'>;
     let started: { channel: string; ts: string } | undefined;
-    const useChunks = Boolean(taskMode && initialTasks?.chunks.length);
-    const sendsTaskModeParam = useChunks || taskMode === 'plan';
     check();
     try {
       const target = address(begun);
-      if (useChunks && taskMode && initialTasks) {
-        const chunks: SlackStreamChunk[] = [...initialTasks.chunks];
-        if (first.text || first.note)
-          chunks.push({ type: 'markdown_text', text: first.text + (first.note ?? '') });
-        started = await this.slack.startStream(
-          token,
-          {
-            channel: target.channel,
-            threadTs: target.thread_ts,
-            teamId: team,
-            userId: run.admission.actor.externalUserId,
-            chunks,
-            taskDisplayMode: taskMode,
-          },
-          signal,
-        );
-      } else {
-        started = await this.slack.startStream(
-          token,
-          {
-            channel: target.channel,
-            threadTs: target.thread_ts,
-            teamId: team,
-            userId: run.admission.actor.externalUserId,
-            text: first.text + (first.note ?? ''),
-            ...(taskMode === 'plan' ? { taskDisplayMode: taskMode } : {}),
-          },
-          signal,
-        );
-      }
+      started = await this.slack.startStream(
+        token,
+        {
+          channel: target.channel,
+          threadTs: target.thread_ts,
+          teamId: team,
+          userId: run.admission.actor.externalUserId,
+          taskDisplayMode: taskMode,
+          tasks: initialTasks?.chunks,
+          text: first.text + (first.note ?? ''),
+        },
+        signal,
+      );
       receipt = {
         attempts,
         outcome: 'confirmed',
         externalMessageKey: `${started.channel}:${started.ts}`,
       };
     } catch (error) {
-      if (
-        sendsTaskModeParam &&
-        error instanceof SlackWriteError &&
-        (error.platform === 'invalid_arguments' || error.platform === 'invalid_arg_name')
-      ) {
+      if (taskMode && error instanceof SlackWriteError && chunkRejections.has(error.platform)) {
         // Workspace does not accept task_update/plan_update stream chunks yet; degrade to plain text.
         this.previews.refuseChunks(team, now);
         this.log.info('stream_task_chunks_unsupported', { reason: error.platform });
@@ -1237,7 +1222,8 @@ export class ChannelWorker {
     channel: string;
     ts: string;
     tail: string;
-    chunks?: SlackStreamChunk[];
+    taskDisplayMode: 'timeline' | 'plan' | undefined;
+    tasks: SlackStreamChunk[];
     blocks: ReturnType<typeof durableSlackMessage>['blocks'];
   } | null {
     const key = run.preview?.outcome === 'confirmed' ? run.preview.externalMessageKey : undefined;
@@ -1261,7 +1247,7 @@ export class ChannelWorker {
       (receipt.retryAt ?? 0) > now
     )
       return null;
-    const finalized = streamFinalization(run, parts, stream.shown, renderer);
+    const finalized = streamFinalization(run, parts, stream.shown, renderer, this.config.APP_TITLE);
     if (!finalized) return null;
     const closingTasks: SlackStreamChunk[] = [];
     if (stream.taskDisplayMode && stream.terminalTasks?.length) {
@@ -1279,19 +1265,14 @@ export class ChannelWorker {
       );
       closingTasks.push(...terminal.chunks);
     }
-    const chunks = closingTasks.length
-      ? [
-          ...closingTasks,
-          ...(finalized.tail ? [{ type: 'markdown_text' as const, text: finalized.tail }] : []),
-        ]
-      : undefined;
     return {
       operationId: part.operationId,
       key,
       channel: stream.channel,
       ts: stream.ts,
       tail: finalized.tail,
-      ...(chunks ? { chunks } : {}),
+      taskDisplayMode: stream.taskDisplayMode,
+      tasks: closingTasks,
       blocks: finalized.blocks,
     };
   }
@@ -1400,26 +1381,31 @@ export class ChannelWorker {
     }
   }
 
-  /** The status message is the only place left to say that a finished answer did not arrive. */
+  /**
+   * Says that a finished answer did not arrive: in the status message, or without one in a short
+   * message in the thread.
+   */
   private async reportUndelivered(
     run: ChannelRunView,
     token: string,
     signal: AbortSignal,
   ): Promise<void> {
+    if (run.snapshot?.status !== 'completed') return;
     const { progress } = run;
-    const key = progress?.externalMessageKey;
-    if (run.snapshot?.status !== 'completed' || !key || progress.outcome !== 'confirmed') return;
+    const key = progress?.outcome === 'confirmed' ? progress.externalMessageKey : undefined;
+    const text = ':warning: The agent completed, but Slack could not deliver the reply.';
+    const bounded = AbortSignal.any([signal, AbortSignal.timeout(CLEANUP_MS)]);
     try {
+      if (!key) {
+        await this.slack.postMessage(token, { ...address(run), text }, bounded);
+        return;
+      }
       if (run.receipts.some((receipt) => receipt.externalMessageKey === key))
         throw new Error('Progress address overlaps answer');
       await this.slack.updateMessageOnce(
         token,
-        {
-          ...progressAddress(run),
-          text: ':warning: The agent completed, but Slack could not deliver the reply.',
-          blocks: [],
-        },
-        AbortSignal.any([signal, AbortSignal.timeout(CLEANUP_MS)]),
+        { ...progressAddress(run), text, blocks: [] },
+        bounded,
       );
     } catch {
       this.log.warn('optional_progress_cleanup_unavailable');
@@ -1650,24 +1636,35 @@ export class ChannelWorker {
     return settle('confirmed');
   }
 
-  /** Best effort: the run is settled already, and their next message asks them again. */
-  private async promptSignIn(
+  /** Best effort, once the run is settled: see `privateReason`. */
+  private async tellPrivately(
     run: ChannelRunView,
-    url: string,
     bundle: ChannelBundle,
     signal: AbortSignal,
+    signInUrl?: string,
   ): Promise<void> {
-    const { externalChannelId, actor } = run.admission;
+    const reason = privateReason(run, this.config.APP_TITLE, signInUrl);
+    if (!reason) return;
+    const { admission } = run;
+    const { channel, thread_ts: thread } = address(run);
     try {
-      await new IdentityFlow(this.client, this.slack).promptSignIn(
-        externalChannelId,
-        actor.externalUserId,
-        url,
-        bundle,
+      await sendNotice(
+        this.slack,
+        bundle.credentials.botToken,
+        {
+          channel,
+          user: admission.actor.externalUserId,
+          ...reason,
+          thread,
+          ...(admission.externalThreadKey !== admission.externalMessageKey && {
+            channelThread: thread,
+          }),
+        },
+        this.log,
         signal,
       );
     } catch {
-      this.log.warn('sign_in_prompt_unavailable');
+      this.log.warn('slack_private_reason_unavailable');
     }
   }
 
@@ -1746,16 +1743,19 @@ export class ChannelWorker {
     if (stagedAny && willProceed && hasNoticeableSkips) {
       try {
         const target = address(current);
-        await this.slack.ephemeral(
+        await sendNotice(
+          this.slack,
           bundle.credentials.botToken,
           {
             channel: target.channel,
             user: current.admission.actor.externalUserId,
-            ...(current.admission.externalThreadKey !== current.admission.externalMessageKey
-              ? { thread_ts: target.thread_ts }
-              : {}),
             text: formatSkippedFilesNotice(current),
+            thread: target.thread_ts,
+            ...(current.admission.externalThreadKey !== current.admission.externalMessageKey
+              ? { channelThread: target.thread_ts }
+              : {}),
           },
+          this.log,
           signal,
         );
       } catch {
@@ -1922,14 +1922,10 @@ export class ChannelWorker {
       }
       markHandled();
       try {
-        await this.slack.ephemeral(
+        await sendPrivate(
+          this.slack,
           bundle.credentials.botToken,
-          {
-            channel: target.channel,
-            user: run.admission.actor.externalUserId,
-            thread_ts: target.thread_ts,
-            ...card,
-          },
+          { ...target, user: run.admission.actor.externalUserId, ...card },
           signal,
         );
       } catch (error) {

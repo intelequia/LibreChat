@@ -3,6 +3,7 @@ import type { TToolApprovalPolicy } from 'librechat-data-provider';
 import type { HookRegistry } from '@librechat/agents';
 import type { ServerRequest } from '~/types';
 import { authorizeSkillWrite, resolveSkillLearningRun } from '~/skills/learning';
+import { learningUse } from '~/skills/learning.helper';
 import { createRun } from '~/agents/run';
 
 /**
@@ -35,6 +36,7 @@ const agent = {
   maxContextTokens: 100_000,
   toolContextMap: {},
   skillAuthoringAvailable: true,
+  skillScope: { ids: ['skill_1'], selectedByAgent: true },
   accessibleSkillIds: ['skill_1'],
 };
 
@@ -64,7 +66,11 @@ describe('createRun with skill learning', () => {
     const skillLearning = resolveSkillLearningRun({
       req,
       agents: [agent],
-      deps: { findSkillsByName: async () => [skill], canEditSkill: async () => true },
+      deps: {
+        checkSkillUse: learningUse,
+        findSkillsByName: async () => [skill],
+        canEditSkill: async () => true,
+      },
     });
     await createRun({
       agents: [agent],
@@ -85,7 +91,12 @@ describe('createRun with skill learning', () => {
         hook_event_name: 'PreToolUse',
         runId: 'run-1',
         toolName: 'edit_file',
-        toolInput: { path: 'skills/style/SKILL.md' },
+        toolInput: {
+          path: 'skills/style/SKILL.md',
+          old_text: 'One.',
+          new_text: 'Two.',
+          title: 'Refine style',
+        },
         toolUseId,
         executingAgentId: 'agent_1',
       },

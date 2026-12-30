@@ -1,9 +1,9 @@
-import { expect, test } from '@playwright/test';
 import { FileContext, FileSources } from 'librechat-data-provider';
 import type { Locator, Page } from '@playwright/test';
 import type { TFile } from 'librechat-data-provider';
 import { MOCK_ENDPOINTS, NEW_CHAT_PATH, selectMockEndpoint } from '../helpers';
 import { accountButton } from './ui-scale.helpers';
+import { expect, test } from '../fixtures';
 
 test.use({ serviceWorkers: 'block' });
 
@@ -67,7 +67,7 @@ async function attachComposerFile(
   await page.getByRole('button', { name: 'Attach and tools' }).click();
   const palette = page.getByRole('dialog', { name: 'Attach and tools' });
   const localUpload = palette.getByRole('button', {
-    name: /^(From Local Computer|Upload to Provider)$/,
+    name: /^(From local computer|Upload to provider)$/,
   });
   await expect(localUpload).toBeVisible();
   const [chooser] = await Promise.all([page.waitForEvent('filechooser'), localUpload.click()]);

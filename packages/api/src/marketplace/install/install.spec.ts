@@ -245,14 +245,14 @@ const installers = (save: typeof saveSkillFile = saveSkillFile) =>
 
 let nameAttempts = 50;
 
-function app(registry = installers()) {
+function app(registry = installers(), kinds?: string[]) {
   const api = express();
   api.use(express.json());
   api.use((req: Request, _res: Response, next: NextFunction) => {
     const marketplace = req as MarketplaceRequest;
     marketplace.user = { id: VIEWER.toString(), role, tenantId: tenant };
     marketplace.config = {
-      config: { marketplace: { enabled: true, skills: { maxNameAttempts: nameAttempts } } },
+      config: { marketplace: { enabled: true, kinds, skills: { maxNameAttempts: nameAttempts } } },
       filters,
       actions: policy,
     } as never;
@@ -401,16 +401,16 @@ beforeAll(async () => {
   methods = createMethods(mongoose);
   await methods.seedDefaultRoles();
   const use = { [Permissions.USE]: true, [Permissions.CREATE]: true };
-  for (const name of ['MARKET', 'MARKET_B']) {
+  for (const name of ['MARKET', 'MARKET_B', 'NO_SKILLS', 'NO_SERVERS']) {
     await mongoose.models.Role.create({
       name,
-      tenantId: name === 'MARKET' ? TENANT : 'tenant-b',
+      tenantId: name === 'MARKET_B' ? 'tenant-b' : TENANT,
       permissions: {
         [PermissionTypes.MARKETPLACE]: { [Permissions.USE]: true },
         [PermissionTypes.PROMPTS]: use,
-        [PermissionTypes.SKILLS]: use,
+        [PermissionTypes.SKILLS]: { ...use, [Permissions.CREATE]: name !== 'NO_SKILLS' },
         [PermissionTypes.AGENTS]: use,
-        [PermissionTypes.MCP_SERVERS]: use,
+        [PermissionTypes.MCP_SERVERS]: { ...use, [Permissions.CREATE]: name !== 'NO_SERVERS' },
       },
     });
   }
@@ -734,6 +734,8 @@ describe('marketplace install', () => {
     tenant = TENANT;
     const denied = await post(`/listings/${open}/install`, { idempotencyKey: 'k' });
     expect(denied.status).toBe(403);
+    /** Not the code of a listing they may not reach: the page says which right is missing. */
+    expect(denied.body).toEqual({ code: 'LISTING_KIND_FORBIDDEN' });
     expect(await count('PromptGroup')).toBe(0);
   });
 
@@ -1222,6 +1224,23 @@ describe('marketplace install', () => {
 
     expect(await count('Install')).toBe(0);
     expect(await installsOf(id)).toBe(0);
+  });
+
+  it('names the missing kind right on update and copy deletion, and still uninstalls', async () => {
+    const id = await seedListing('prompt', 'summarize', promptPayload);
+    await post(`/listings/${id}/install`, { idempotencyKey: 'key-right' }).expect(200);
+    role = 'READER';
+    const remove = (deleteCopy: boolean) =>
+      request(app()).delete(`/api/marketplace/listings/${id}/install`).send({ deleteCopy });
+
+    for (const res of [await post(`/listings/${id}/install/update`), await remove(true)]) {
+      expect(res.status).toBe(403);
+      expect(res.body).toEqual({ code: 'LISTING_KIND_FORBIDDEN' });
+    }
+
+    const kept = await remove(false);
+    expect(kept.body).toEqual({ ok: true, copy: 'kept' });
+    expect(await count('PromptGroup')).toBe(1);
   });
 
   it('uninstalls, decrementing installs, and deletes the copy on request', async () => {
@@ -1827,7 +1846,7 @@ describe('marketplace install takedown and repair', () => {
           skillStates: { [skill.body.targetId]: true },
         }),
       );
-      return result.activeSkills.length;
+      return result.listedSkills.length;
     };
     expect(await catalog()).toBe(1);
 
@@ -1856,7 +1875,7 @@ describe('marketplace install takedown and repair', () => {
     const disabled = await mongoose.models.Skill.findById(skill.body.targetId).lean<{
       marketplace: { disabled: boolean };
     }>();
-    const store = { getPrompt: jest.fn(), getPrompts: jest.fn() };
+    const store = { getPrompt: jest.fn(), getPromptIds: jest.fn() };
     const resolved = await createNativePromptAdapter(store).resolvePrompt({
       group: {
         _id: 'g',
@@ -2155,14 +2174,22 @@ describe('marketplace install takedown and repair', () => {
       lock,
       checkPermission: async () => true,
       getRoleByName: methods.getRoleByName,
-      buildRequest: enabledRequest,
+      buildRequest: async () =>
+        ({
+          user: { id: VIEWER.toString(), role: 'MARKET', tenantId: TENANT },
+          config: { config: { marketplace: { enabled: true } } },
+        }) as never,
       isBanned: async () => false,
       canInstall: async () => false,
     });
     await repair.runOnce();
 
-    const after = await mongoose.models.Install.findById(row._id).lean<{ state: string }>();
-    expect(after?.state).toBe('failed');
+    const after = await mongoose.models.Install.findById(row._id).lean<{
+      state: string;
+      error?: { code: string };
+    }>();
+    /* The role still holds the kind, so what was lost is marketplace access. */
+    expect(after).toMatchObject({ state: 'failed', error: { code: 'LISTING_FORBIDDEN' } });
     expect(await count('PromptGroup')).toBe(0);
   });
 
@@ -2202,6 +2229,62 @@ describe('marketplace install takedown and repair', () => {
         isBanned: async () => false,
         ...over,
       }).runOnce();
+
+    it('releases the first skill of a pending agent when the next is refused, then retries cleanly', async () => {
+      const first = await seedSkill();
+      const second = await seedSkill('another-skill');
+      const mcp = await seedMCP();
+      const skills = [first, second].map((listingId) => ({ listingId, minVersion: 1 }));
+      const id = await seedListing(
+        'agent',
+        'helper',
+        {
+          ...agentPayload(mcp),
+          tools: [],
+          skills,
+        },
+        { requires: [...skills, { listingId: mcp, minVersion: 1 }] },
+      );
+      const path = `/listings/${id}/install`;
+      const key = installLockKey({ id: VIEWER.toString(), tenantId: TENANT }, second);
+      const serverKey = installLockKey({ id: VIEWER.toString(), tenantId: TENANT }, mcp);
+      const held = await lock.acquire(key, 60_000);
+      const server = await lock.acquire(serverKey, 60_000);
+      try {
+        const pending = await post(path, { idempotencyKey: 'first' });
+        expect(pending.body.state).toBe('pending');
+      } finally {
+        await lock.release(key, held!);
+        await lock.release(serverKey, server!);
+      }
+      role = 'NO_SKILLS';
+      await sweep({
+        staleMs: 0,
+        buildRequest: async () =>
+          ({
+            user: { id: VIEWER.toString(), role, tenantId: TENANT },
+            config: { config: { marketplace: { enabled: true } } },
+          }) as ServerRequest,
+      });
+      const status = await request(app()).get(`/api/marketplace${path}`);
+      expect(status.body).toMatchObject({
+        state: 'failed',
+        error: { code: ListingErrorCodes.KIND_FORBIDDEN, kind: 'skill' },
+      });
+      expect(await count('Agent')).toBe(0);
+      expect(await count('Install', { listingId: mcp })).toBe(0);
+      expect(
+        await count('Install', {
+          listingId: first,
+          state: 'active',
+          'activatedBy.0': { $exists: false },
+        }),
+      ).toBe(1);
+      role = 'MARKET';
+      const retry = await post(path, { idempotencyKey: 'retry' });
+      expect(retry.body.state).toBe('active');
+      expect(await count('Skill')).toBe(2);
+    });
 
     it('keeps a granted copy on exhaustion after delete access was revoked', async () => {
       const id = await seedListing('prompt', 'summary', promptPayload);
@@ -2250,6 +2333,23 @@ describe('marketplace install takedown and repair', () => {
       }>();
       expect(failed).toMatchObject({ state: 'failed', error: { code: 'LISTING_FORBIDDEN' } });
       expect(await count('PromptGroup')).toBe(0);
+    });
+
+    it('names the kind right on the row when the role lost it', async () => {
+      const { row } = await stalePending();
+      await sweep({
+        canInstall: async () => false,
+        buildRequest: async () =>
+          ({
+            user: { id: VIEWER.toString(), role: 'READER', tenantId: TENANT },
+            config: { config: { marketplace: { enabled: true } } },
+          }) as never,
+      });
+      const failed = await mongoose.models.Install.findById(row._id).lean<{
+        state: string;
+        error?: { code: string };
+      }>();
+      expect(failed).toMatchObject({ state: 'failed', error: { code: 'LISTING_KIND_FORBIDDEN' } });
     });
 
     it('makes no copy for a user whose account is being deleted', async () => {
@@ -2418,27 +2518,27 @@ describe('marketplace install takedown and repair', () => {
   });
 });
 
-describe('marketplace agent install', () => {
-  /** An MCP listing whose materialized server is named differently from the author's `docs`. */
-  async function seedMCP(listing: Record<string, unknown> = {}) {
-    const id = await seedListing(
-      'mcpServer',
-      'docs-server',
-      { type: 'streamable-http', url: 'https://8.8.8.8/mcp', title: 'Docs' },
-      { listing },
-    );
-    const materialized = await mongoose.models.MCPServer.create({
-      serverName: 'docs-copy',
-      normalizedServerName: 'docs-copy',
-      config: { type: 'streamable-http', url: 'https://8.8.8.8/mcp', title: 'Docs' },
-      author: AUTHOR,
-      listingId: id,
-      tenantId: TENANT,
-    });
-    await mongoose.models.Listing.updateOne({ _id: id }, { materializedId: materialized._id });
-    return id;
-  }
+/** An MCP listing whose materialized server is named differently from the author's `docs`. */
+async function seedMCP(listing: Record<string, unknown> = {}) {
+  const id = await seedListing(
+    'mcpServer',
+    'docs-server',
+    { type: 'streamable-http', url: 'https://8.8.8.8/mcp', title: 'Docs' },
+    { listing },
+  );
+  const materialized = await mongoose.models.MCPServer.create({
+    serverName: 'docs-copy',
+    normalizedServerName: 'docs-copy',
+    config: { type: 'streamable-http', url: 'https://8.8.8.8/mcp', title: 'Docs' },
+    author: AUTHOR,
+    listingId: id,
+    tenantId: TENANT,
+  });
+  await mongoose.models.Listing.updateOne({ _id: id }, { materializedId: materialized._id });
+  return id;
+}
 
+describe('marketplace agent install', () => {
   it('repairs a partial agent owner grant on the same copy before settling', async () => {
     const id = await seedListing('agent', 'helper', {
       ...agentPayload(new Types.ObjectId().toString()),
@@ -2568,36 +2668,91 @@ describe('marketplace agent install', () => {
     expect(await count('Agent')).toBe(1);
   });
 
-  it('installs without a dependency that is unavailable, leaving its tools off', async () => {
-    const mcp = await seedMCP({ state: 'removed' });
-    const id = await seedListing('agent', 'helper', agentPayload(mcp), {
-      requires: [{ listingId: mcp, minVersion: 1 }],
-    });
+  it.each([
+    ['removed', { state: 'removed' }],
+    ['private', { visibility: 'private' }],
+    ['disabled', {}],
+  ] as const)(
+    'leaves a %s server off without reporting a missing right',
+    async (reason, listing) => {
+      role = 'NO_SERVERS';
+      const api = app(installers(), reason === 'disabled' ? ['agent'] : undefined);
+      const mcp = await seedMCP(listing);
+      const id = await seedListing('agent', 'helper', agentPayload(mcp), {
+        requires: [{ listingId: mcp, minVersion: 1 }],
+      });
 
-    const status = await request(app()).get(`/api/marketplace/listings/${id}/install`);
-    const installed = await post(`/listings/${id}/install`, { idempotencyKey: 'k-agent' });
+      const path = `/api/marketplace/listings/${id}/install`;
+      const status = await request(api).get(path);
+      const installed = await request(api).post(path).send({ idempotencyKey: 'k-agent' });
 
-    expect(status.body.requirements).toEqual([expect.objectContaining({ state: 'unavailable' })]);
+      expect(status.body.requirements).toEqual([
+        expect.objectContaining({ state: 'unavailable', forbidden: false }),
+      ]);
+      expect(installed.body).toMatchObject({ installed: true, state: 'active' });
+      const copy = await mongoose.models.Agent.findById(installed.body.targetId).lean<{
+        tools: string[];
+        mcpServerNames: string[];
+      }>();
+      expect(copy?.tools).toEqual(['calculator']);
+      expect(copy?.mcpServerNames).toEqual([]);
+      expect(await count('Install', { listingId: mcp })).toBe(0);
+    },
+  );
+
+  it.each([
+    ['NO_SKILLS', 'skill'],
+    ['NO_SERVERS', 'mcpServer'],
+  ])('refuses the whole install before creating either dependency for %s', async (name, kind) => {
+    const mcp = await seedMCP();
+    const skill = await seedSkill();
+    const skills = [{ listingId: skill, minVersion: 1 }];
+    const id = await seedListing(
+      'agent',
+      'helper',
+      { ...agentPayload(mcp), skills },
+      {
+        requires: [{ listingId: mcp, minVersion: 1 }, ...skills],
+      },
+    );
+    role = name;
+    const path = `/listings/${id}/install`;
+    const status = await request(app()).get(`/api/marketplace${path}`);
+    expect(status.body.requirements).toContainEqual(
+      expect.objectContaining({ kind, state: 'unavailable' }),
+    );
+    const denied = await post(path, { idempotencyKey: 'agent' }).expect(403);
+    expect(denied.body).toEqual({ code: 'LISTING_KIND_FORBIDDEN', kind });
+    expect(await count('Install')).toBe(0);
+
+    role = 'MARKET';
+    await post(`/listings/${kind === 'skill' ? skill : mcp}/install`, {
+      idempotencyKey: 'dep',
+    }).expect(200);
+    role = name;
+    const installed = await post(path, { idempotencyKey: 'agent' }).expect(200);
     expect(installed.body).toMatchObject({ installed: true, state: 'active' });
-    const copy = await mongoose.models.Agent.findById(installed.body.targetId).lean<{
-      tools: string[];
-      mcpServerNames: string[];
-    }>();
-    expect(copy?.tools).toEqual(['calculator']);
-    expect(copy?.mcpServerNames).toEqual([]);
-    expect(await count('Install', { listingId: mcp })).toBe(0);
   });
 
-  it('does not label a dependency installable for a role without its kind permission', async () => {
-    const mcp = await seedMCP();
-    const id = await seedListing('agent', 'helper', agentPayload(mcp), {
-      requires: [{ listingId: mcp, minVersion: 1 }],
-    });
-    role = 'READER';
-
-    const status = await request(app()).get(`/api/marketplace/listings/${id}/install`);
-
-    expect(status.body.requirements).toEqual([expect.objectContaining({ state: 'unavailable' })]);
+  it('keeps the previous agent version until the user can create its new skill', async () => {
+    const skill = await seedSkill();
+    const base = { ...agentPayload(''), tools: ['calculator'], mcpServers: [] };
+    const id = await seedListing('agent', 'helper', base);
+    const path = `/listings/${id}/install`;
+    await post(path, { idempotencyKey: 'first' }).expect(200);
+    const skills = [{ listingId: skill, minVersion: 1 }];
+    const next = await nextVersion(id, { ...base, skills }, 'agent');
+    await mongoose.models.ListingVersion.updateOne({ _id: next._id }, { requires: skills });
+    role = 'NO_SKILLS';
+    const repeated = await post(path, { idempotencyKey: 'first' }).expect(200);
+    expect(repeated.body.version).toBe(1);
+    const denied = await post(`${path}/update`).expect(403);
+    expect(denied.body).toEqual({ code: 'LISTING_KIND_FORBIDDEN', kind: 'skill' });
+    const status = await request(app()).get(`/api/marketplace${path}`);
+    expect(status.body).toMatchObject({ version: 1, updateAvailable: true });
+    role = 'MARKET';
+    const updated = await post(`${path}/update`).expect(200);
+    expect(updated.body).toMatchObject({ version: 2, state: 'active' });
   });
 
   it('an update keeps tool authorization and adds only new actions, without secrets', async () => {
@@ -2726,6 +2881,9 @@ describe('marketplace agent install', () => {
     const id = await seedListing('agent', 'helper', agentPayload(mcp), {
       requires: [{ listingId: mcp, minVersion: 1 }],
     });
+    /** Another request is retrying a failed install but has not reset its row yet. */
+    await post(`/listings/${mcp}/install`, { idempotencyKey: 'first' }).expect(200);
+    await mongoose.models.Install.updateOne({ listingId: mcp }, { state: 'failed' });
     const key = installLockKey({ id: VIEWER.toString(), tenantId: TENANT }, mcp);
     const held = await lock.acquire(key, 60_000);
 

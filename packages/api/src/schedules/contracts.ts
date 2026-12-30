@@ -1,7 +1,13 @@
 import type { FixedScheduleResume, ScheduleMethods } from '@librechat/data-schemas';
 
-/** Recordable terminal/paused run outcome, as accepted by `recordRunOutcome`. */
-export type ScheduleRunOutcomeStatus = Parameters<ScheduleMethods['recordRunOutcome']>[0]['status'];
+/**
+ * Recordable terminal/paused run outcome, as accepted by `recordRunOutcome`. A run that reports
+ * its own outcome has started, so it was not missed.
+ */
+export type ScheduleRunOutcomeStatus = Exclude<
+  Parameters<ScheduleMethods['recordRunOutcome']>[0]['status'],
+  'missed'
+>;
 
 export interface RecordScheduleOutcomeInput {
   scheduleId?: string;
@@ -17,6 +23,8 @@ export interface RecordScheduleOutcomeInput {
   /** Erase the row's reserved conversationId (pre-start abort: no conversation exists). */
   clearConversationId?: boolean;
   error?: string;
+  /** Settle only while the row is still `started`, never overwriting a paused or ended run. */
+  onlyStarted?: boolean;
 }
 
 export type ScheduleResumeClaimResult =

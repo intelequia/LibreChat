@@ -30,7 +30,7 @@ const createPublished = () =>
 
 beforeAll(async () => {
   server = await MongoMemoryServer.create();
-  await mongoose.connect(server.getUri());
+  await mongoose.connect(server.getUri(), { autoIndex: false, autoCreate: false });
   createModels(mongoose);
   await mongoose.models.ResourceLock.init();
   moderation = createListingModerationMethods(mongoose);

@@ -51,11 +51,15 @@ export enum QueryKeys {
   itemUsage = 'itemUsage',
   usageComparison = 'usageComparison',
   usageSections = 'usageSections',
+  toolResults = 'toolResults',
+  toolFixes = 'toolFixes',
   insights = 'insights',
   insightsAccess = 'insightsAccess',
   insightsConversations = 'insightsConversations',
   agents = 'agents',
   agent = 'agent',
+  agentSecrets = 'agentSecrets',
+  ownAgentSecrets = 'ownAgentSecrets',
   agentChannels = 'agentChannels',
   handoffReceipt = 'handoffReceipt',
   responseReview = 'responseReview',
@@ -134,6 +138,7 @@ export enum QueryKeys {
   mcpServer = 'mcpServer',
   /* Active Jobs */
   activeJobs = 'activeJobs',
+  scheduledChat = 'scheduledChat',
   /** A running chat's sidebar row, for chats no loaded conversation list holds. */
   runningConversation = 'runningConversation',
   /* Agent API Keys */
@@ -157,8 +162,10 @@ export enum QueryKeys {
   artifactFile = 'artifactFile',
   artifactView = 'artifactView',
   artifactLink = 'artifactLink',
+  artifactNotes = 'artifactNotes',
   artifactLive = 'artifactLive',
   publicArtifact = 'publicArtifact',
+  artifactCheck = 'artifactCheck',
   sharedArtifact = 'sharedArtifact',
   chatArtifacts = 'chatArtifacts',
   /* Skill tree (phase 2 — filesystem-style node view) */
@@ -181,6 +188,8 @@ export enum QueryKeys {
   agentEventSubscriptions = 'agentEventSubscriptions',
   agentEventConnections = 'agentEventConnections',
   agentEventSubscriptionGrant = 'agentEventSubscriptionGrant',
+  /** What a subscription of an agent could be allowed, before the subscription exists. */
+  agentEventSubscriptionOffer = 'agentEventSubscriptionOffer',
   /** The state of every grant the caller's subscriptions hold, read together for the list. */
   agentEventSubscriptionGrants = 'agentEventSubscriptionGrants',
   agentEventWatches = 'agentEventWatches',
@@ -366,6 +375,7 @@ export enum MutationKeys {
   updateSchedule = 'updateSchedule',
   deleteSchedule = 'deleteSchedule',
   runSchedule = 'runSchedule',
+  decideScheduleWait = 'decideScheduleWait',
   confirmScheduleMCPConsent = 'confirmScheduleMCPConsent',
   revokeScheduleMCPConsent = 'revokeScheduleMCPConsent',
   pairCodeEnvironment = 'pairCodeEnvironment',

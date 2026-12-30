@@ -30,6 +30,7 @@ const esModules = [
 ].join('|');
 
 export default {
+  roots: ['<rootDir>/src'],
   collectCoverageFrom: ['src/**/*.{js,jsx,ts,tsx}', '!<rootDir>/node_modules/'],
   coveragePathIgnorePatterns: ['/node_modules/', '/dist/'],
   testPathIgnorePatterns: [
@@ -46,7 +47,7 @@ export default {
   transform: {
     '\\.[cm]?[jt]sx?$': swcTransformer,
   },
-  transformIgnorePatterns: [`/node_modules/(?!(${esModules})/).*/`],
+  transformIgnorePatterns: [`/node_modules/(?!.*/node_modules/)(?!(${esModules})/).*/`],
   moduleNameMapper: {
     '^@src/(.*)$': '<rootDir>/src/$1',
     '^~/api/(.*)$': '<rootDir>/../../api/$1',
@@ -65,6 +66,7 @@ export default {
     '<rootDir>/jest.setup.cjs',
     '<rootDir>/../../config/jest.setup.logging.cjs',
     '<rootDir>/../../config/jest.setup.mongo.cjs',
+    '<rootDir>/../../config/jest.setup.loopback.cjs',
   ],
   maxWorkers,
   workerIdleMemoryLimit,

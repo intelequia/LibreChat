@@ -150,6 +150,9 @@ module.exports = {
         .resolveConversationListFilters,
     ),
     resolveImportMaxFileSize: jest.fn(() => 262144000),
+    createLegacyImportUploadMiddleware: jest.fn(
+      (uploadSingle) => (req, res, next) => uploadSingle(req, res, next),
+    ),
     createAxiosInstance: jest.fn(() => ({
       get: jest.fn(),
       post: jest.fn(),
@@ -249,6 +252,9 @@ module.exports = {
       });
       return markConvoUnreadHandler;
     }),
+    deleteAllOwnerConversations: jest.requireActual(
+      '../../../../packages/api/src/conversations/deleteAll.ts',
+    ).deleteAllOwnerConversations,
     deleteConvoSharedLinksWithCleanup: jest.fn(),
     deleteAllSharedLinksWithCleanup: jest.fn(),
     deleteAgentCheckpoints,

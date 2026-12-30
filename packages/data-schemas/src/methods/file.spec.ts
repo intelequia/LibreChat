@@ -19,7 +19,7 @@ describe('File Methods', () => {
   beforeAll(async () => {
     mongoServer = await MongoMemoryServer.create();
     const mongoUri = mongoServer.getUri();
-    await mongoose.connect(mongoUri);
+    await mongoose.connect(mongoUri, { autoIndex: false, autoCreate: false });
 
     const models = createModels(mongoose);
     modelsToCleanup = Object.keys(models);
@@ -2072,7 +2072,7 @@ describe('File Methods', () => {
     ];
 
     it.each(fencedStates)('rejects a fenced filename claim: %j', async (storageOperations) => {
-      await File.init();
+      await File.createIndexes();
       const input = {
         filename: 'fenced.csv',
         conversationId: 'fenced-conversation',
@@ -2109,7 +2109,7 @@ describe('File Methods', () => {
     it.each(fencedStates)(
       'rejects commits after a storage fence is acquired: %j',
       async (storageOperations) => {
-        await File.init();
+        await File.createIndexes();
         const input = {
           filename: 'late-fence.csv',
           conversationId: 'late-fence-conversation',
@@ -3685,6 +3685,20 @@ describe('File Methods', () => {
         expect(ids(files)).toEqual([mine]);
       },
     );
+
+    it('reads the text of these files too, for their owner only', async () => {
+      const mine = await save(owner, 'tenant-a');
+      const asked = [mine, await save(owner), await save(owner, 'tenant-b')];
+      await File.updateMany({ file_id: { $in: asked } }, { text: 'What it says' });
+      const read = (userId: string) =>
+        runAsSystem(() =>
+          fileMethods.getOwnedFileContents(asked, { userId, tenantId: 'tenant-a' }),
+        );
+      const files = await read(owner);
+      expect(ids(files)).toEqual([mine]);
+      expect(files[0].text).toBe('What it says');
+      expect(await read(new mongoose.Types.ObjectId().toString())).toEqual([]);
+    });
 
     it('throws when the query fails, so an outage is not read as a missing file', async () => {
       const find = jest.spyOn(File, 'find').mockImplementationOnce(() => {

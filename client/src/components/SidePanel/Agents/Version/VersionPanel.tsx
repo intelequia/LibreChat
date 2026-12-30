@@ -1,6 +1,6 @@
 import { useCallback, useMemo } from 'react';
 import { useToastContext } from '@librechat/client';
-import type { AgentWithVersions, VersionContext, VersionRecord } from './types';
+import type { AgentState, AgentWithVersions, VersionContext, VersionRecord } from './types';
 import {
   useGetAgentVersionsQuery,
   useRevertAgentVersionMutation,
@@ -55,20 +55,7 @@ export default function VersionPanel() {
 
   const agentWithVersions = agent as AgentWithVersions | undefined;
 
-  const currentAgent = useMemo(() => {
-    if (!agentWithVersions) return null;
-    return {
-      name: agentWithVersions.name,
-      description: agentWithVersions.description,
-      instructions: agentWithVersions.instructions,
-      instructionsPrompt: agentWithVersions.instructionsPrompt,
-      artifacts: agentWithVersions.artifacts,
-      capabilities: agentWithVersions.capabilities,
-      tools: agentWithVersions.tools,
-      edges: agentWithVersions.edges,
-      tool_resources: agentWithVersions.tool_resources,
-    };
-  }, [agentWithVersions]);
+  const currentAgent: AgentState = useMemo(() => agentWithVersions ?? null, [agentWithVersions]);
 
   const versionRecords = useMemo<VersionRecord[]>(() => versionsData ?? [], [versionsData]);
 
@@ -90,22 +77,13 @@ export default function VersionPanel() {
 
     const activeVersionId = activeVersion ? versions.indexOf(activeVersion) : -1;
 
-    return versions.map((version, displayIndex) => {
-      const originalIndex =
-        versionRecords.findIndex(
-          (v) =>
-            v.updatedAt === version.updatedAt &&
-            v.createdAt === version.createdAt &&
-            v.name === version.name,
-        ) ?? displayIndex;
-
-      return {
-        id: displayIndex,
-        originalIndex,
-        version,
-        isActive: displayIndex === activeVersionId,
-      };
-    });
+    return versions.map((version, displayIndex) => ({
+      id: displayIndex,
+      /* The server restores by position, and two snapshots can share name and dates. */
+      originalIndex: versionRecords.indexOf(version),
+      version,
+      isActive: displayIndex === activeVersionId,
+    }));
   }, [versions, activeVersion, versionRecords]);
 
   const versionContext: VersionContext = useMemo(

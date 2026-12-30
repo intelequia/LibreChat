@@ -2,6 +2,7 @@ import { useCallback, useRef, useState } from 'react';
 import { OGDialog, OGDialogContent } from '@librechat/client';
 import type { AgentItem } from '../items/types';
 import { AgentPickerPortalContext } from '../../Advanced/AgentList';
+import { HEADING_ID } from '~/components/Secrets/shown';
 import ItemDialogHeader from './ItemDialogHeader';
 import ItemDialogBody from './ItemDialogBody';
 import { cn } from '~/utils';
@@ -12,6 +13,38 @@ interface Props {
   onClose: () => void;
 }
 
+const FOCUSABLE = 'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+/** The focused element and everything holding it, nearest first. */
+const focusPath = (): HTMLElement[] => {
+  const path: HTMLElement[] = [];
+  let node = document.activeElement;
+  while (node instanceof HTMLElement && node !== document.body) {
+    path.push(node);
+    node = node.parentElement;
+  }
+  return path;
+};
+
+/** The opener, or what is left nearest to where it was: removing a tool takes its row with it. */
+const returnTarget = ([opener, ...holders]: HTMLElement[]): HTMLElement | null => {
+  if (opener?.isConnected) {
+    return opener;
+  }
+  for (const holder of holders) {
+    if (!holder.isConnected) {
+      continue;
+    }
+    const target =
+      holder.querySelector<HTMLElement>('[data-return-focus]:not([disabled])') ??
+      holder.querySelector<HTMLElement>(FOCUSABLE);
+    if (target != null) {
+      return target;
+    }
+  }
+  return null;
+};
+
 export default function ItemDialog({ item, agentId, onClose }: Props) {
   const [portalElement, setPortalElement] = useState<HTMLDivElement | null>(null);
   const isOrchestration =
@@ -19,6 +52,7 @@ export default function ItemDialog({ item, agentId, onClose }: Props) {
     (item.id === 'subagents' || item.id === 'subagent_graphs' || item.id === 'handoffs');
   const isAction = item?.kind === 'action';
   const contentRef = useRef<HTMLDivElement | null>(null);
+  const openedFrom = useRef<HTMLElement[]>([]);
   const setContent = useCallback((node: HTMLDivElement | null) => {
     contentRef.current = node;
     setPortalElement(node);
@@ -30,9 +64,23 @@ export default function ItemDialog({ item, agentId, onClose }: Props) {
    *  dialog underneath still holds focus, and is undone. */
   const handleOpenAutoFocus = (event: Event) => {
     event.preventDefault();
+    openedFrom.current = focusPath();
     const content = contentRef.current;
     (content?.querySelector<HTMLElement>('[data-autofocus]') ?? content)?.focus();
   };
+
+  /** Radix returns focus to a `DialogTrigger`, and this dialog has none: rows, cards and menus
+   *  open it, so without this a close leaves the focus on the page body. The page of the secrets
+   *  opens from here in place of the opener. */
+  const handleCloseAutoFocus = (event: Event) => {
+    const target = document.getElementById(HEADING_ID) ?? returnTarget(openedFrom.current);
+    if (target == null) {
+      return;
+    }
+    event.preventDefault();
+    target.focus();
+  };
+
   return (
     <OGDialog open={item !== null} onOpenChange={(next) => !next && onClose()}>
       <OGDialogContent
@@ -40,6 +88,7 @@ export default function ItemDialog({ item, agentId, onClose }: Props) {
         tabIndex={-1}
         focusOutline="hidden"
         onOpenAutoFocus={handleOpenAutoFocus}
+        onCloseAutoFocus={handleCloseAutoFocus}
         className={cn(
           'w-11/12 gap-0 md:max-h-[85dvh]',
           isOrchestration ? 'overflow-visible' : 'overflow-hidden',

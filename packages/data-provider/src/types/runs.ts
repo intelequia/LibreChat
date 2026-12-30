@@ -46,12 +46,15 @@ export enum StepEvents {
   ON_RUN_STEP_COMPLETED = 'on_run_step_completed',
   /** Terminal signal for a run step: closed with a status and timestamps. */
   ON_RUN_STEP_CLOSED = 'on_run_step_closed',
+  /** Host event: a check rated the result of a closed tool call. */
+  ON_TOOL_RATING = 'on_tool_rating',
   ON_SUMMARIZE_START = 'on_summarize_start',
   ON_SUMMARIZE_DELTA = 'on_summarize_delta',
   ON_SUMMARIZE_COMPLETE = 'on_summarize_complete',
   ON_SUBAGENT_UPDATE = 'on_subagent_update',
   ON_SANDBOX_STARTING = 'on_sandbox_starting',
   ON_PTC_TOOL_CALL = 'on_ptc_tool_call',
+  ON_TOOL_PROGRESS = 'on_tool_progress',
   ON_ARTIFACT_VERSION = 'on_artifact_version',
 }
 
@@ -86,6 +89,20 @@ export type PtcToolCallEvent = {
   /** Wall-clock time the inner call took. Settle events only. */
   durationMs?: number;
   runId?: string;
+};
+
+/**
+ * Payload for {@link StepEvents.ON_TOOL_PROGRESS}: what a running tool says about how far it is.
+ * Sent at most once a second for each call, and never saved with the message.
+ */
+export type ToolProgressEvent = {
+  tool_call_id: string;
+  runId?: string;
+  progress: number;
+  /** Unset when the tool does not know how much there is to do. */
+  total?: number;
+  /** One line of plain text from the tool's server. */
+  message?: string;
 };
 
 /**
@@ -252,6 +269,7 @@ export type TSteerAppliedEvent = {
     /** Quoted excerpts steered with the message (mirrors `SteerContentPart`,
      *  which cannot be imported here without a module cycle). */
     quotes?: string[];
+    pluginContext?: Array<{ plugin: string; text: string }>;
   };
   responseMessageId?: string;
   conversationId?: string;

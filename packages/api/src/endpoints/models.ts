@@ -410,12 +410,13 @@ export async function fetchModels({
       }
     }
 
+    /** A gateway of the OpenAI endpoint gets the organization too, another endpoint's does not. */
+    const isForeign = baseURLIsStored || name !== EModelEndpoint.openAI;
     const url = new URL(`${(baseURL ?? '').replace(/\/+$/, '')}${azure ? '' : '/models'}`);
     if (
       !baseURLIsUserProvided &&
       process.env.OPENAI_ORGANIZATION &&
-      url.hostname.toLowerCase().includes('openai') &&
-      (!baseURLIsStored || isOpenAIHost(baseURL))
+      (isForeign ? isOpenAIHost(baseURL) : url.hostname.toLowerCase().includes('openai'))
     ) {
       options.headers['OpenAI-Organization'] = process.env.OPENAI_ORGANIZATION;
     }
@@ -571,6 +572,23 @@ export async function fetchOpenAIModels(
   }
 
   return models;
+}
+
+/**
+ * The model lists an administrator writes in the environment, which take the place of discovery,
+ * and `ENDPOINTS`, which decides whose lists are offered.
+ */
+export function getCatalogSettings(env: NodeJS.ProcessEnv): Record<string, string | undefined> {
+  const { ENDPOINTS, OPENAI_MODELS, AZURE_OPENAI_MODELS } = env;
+  const { ANTHROPIC_MODELS, GOOGLE_MODELS, BEDROCK_AWS_MODELS } = env;
+  return {
+    ENDPOINTS,
+    OPENAI_MODELS,
+    AZURE_OPENAI_MODELS,
+    ANTHROPIC_MODELS,
+    GOOGLE_MODELS,
+    BEDROCK_AWS_MODELS,
+  };
 }
 
 /**

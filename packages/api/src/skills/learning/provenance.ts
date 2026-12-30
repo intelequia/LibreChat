@@ -32,18 +32,45 @@ export function createSkillLearningDeps(
     | 'getSkillLearningTargets'
     | 'findEntriesByResource'
     | 'findSharedResourceIds'
-  >,
+  > &
+    Partial<Pick<AllMethods, 'getSkillById'>>,
   canEditSkill: SkillLearningDeps['canEditSkill'],
+  options: Pick<
+    SkillLearningDeps,
+    | 'checkSkillUse'
+    | 'canCreateSkill'
+    | 'getDeploymentSkillIdByName'
+    | 'historyConfigured'
+    | 'suggestionsConfigured'
+  > & {
+    skillRevisions?: { createSkillSuggestion?: unknown } | null;
+  },
 ): SkillLearningDeps {
+  let historyConfigured = options?.historyConfigured;
+  if (historyConfigured === undefined && options && 'skillRevisions' in options) {
+    historyConfigured = options.skillRevisions != null;
+  }
+  let suggestionsConfigured = options?.suggestionsConfigured;
+  if (suggestionsConfigured === undefined && options && 'skillRevisions' in options) {
+    suggestionsConfigured = options.skillRevisions?.createSkillSuggestion != null;
+  }
   return {
+    checkSkillUse: options.checkSkillUse,
     findSkillsByName: db.listSkillLearningTargets,
     getSkillsByIds: db.getSkillLearningTargets,
+    ...(db.getSkillById ? { getSkillById: (id) => db.getSkillById!(id) } : {}),
     findSkillAccess: (skillId) => db.findEntriesByResource(ResourceType.SKILL, skillId),
     findSharedSkillIds: (skillIds, ownerId) =>
       db.findSharedResourceIds(ResourceType.SKILL, skillIds, ownerId, PermissionBits.EDIT),
     findEditableSharedAgentIds: (agentIds, ownerId) =>
       db.findSharedResourceIds(ResourceType.AGENT, agentIds, ownerId, PermissionBits.EDIT),
     canEditSkill,
+    ...(options?.canCreateSkill ? { canCreateSkill: options.canCreateSkill } : {}),
+    ...(options?.getDeploymentSkillIdByName
+      ? { getDeploymentSkillIdByName: options.getDeploymentSkillIdByName }
+      : {}),
+    ...(historyConfigured !== undefined ? { historyConfigured } : {}),
+    ...(suggestionsConfigured !== undefined ? { suggestionsConfigured } : {}),
   };
 }
 
@@ -319,11 +346,11 @@ function checkBranch(state: SkillLearningState): Promise<TaintSource | undefined
     }
     const used = usedByRequest.get(req) ?? new Map<string, UsedSkill>();
     const unknown = [...scan.skillIds].filter((id) => !used.has(id));
-    /** The catalog puts every active skill's description in the prompt, loaded or not. Ids that
+    /** The catalog puts each listed description in the prompt, loaded or not. Ids that
      *  are not database ids are operator deployment skills. */
     const catalog = new Set<string>();
     for (const agent of agents) {
-      for (const id of agent.accessibleSkillIds ?? []) {
+      for (const id of agent.shownSkillIds ?? agent.accessibleSkillIds ?? []) {
         const key = id.toString();
         if (OBJECT_ID.test(key) && !used.has(key)) {
           catalog.add(key);

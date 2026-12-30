@@ -100,6 +100,26 @@ describe('SearchContent', () => {
     expect(screen.queryByTestId('markdown-lite')).not.toBeInTheDocument();
   });
 
+  it('leaves what stands for a file to its card, where the row has one', () => {
+    const content = [
+      { type: ContentTypes.TEXT, text: 'Look at this' },
+      { type: ContentTypes.TEXT, text: '[Image]' },
+    ] as TMessageContentParts[];
+    const shown = (files?: TMessage['files']) => {
+      const row = message({ isCreatedByUser: true, content, files });
+      const view = render(
+        <RecoilRoot>
+          <SearchContent message={row} />
+        </RecoilRoot>,
+      );
+      const text = view.container.textContent;
+      view.unmount();
+      return text;
+    };
+    expect(shown([{ file_id: 'a', parts: [1] }])).toBe('Look at this');
+    expect(shown()).toBe('Look at this[Image]');
+  });
+
   it('keeps rendering an ordinary text-only row as markdown', () => {
     render(
       <RecoilRoot>
@@ -218,5 +238,57 @@ describe('SearchContent', () => {
     );
 
     expect(screen.getByTestId('markdown-lite')).toHaveAttribute('data-files', 'deck.pptx');
+  });
+
+  it('shows the unfinished notice when stopped before the first word or on plain text', () => {
+    const { unmount } = render(
+      <RecoilRoot>
+        <SearchContent
+          message={message({ isCreatedByUser: false, unfinished: true, text: '', content: [] })}
+        />
+      </RecoilRoot>,
+    );
+    expect(screen.getAllByRole('alert')).toHaveLength(1);
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      'This response stopped before it finished. Regenerate it or send a new message.',
+    );
+    unmount();
+
+    render(
+      <RecoilRoot>
+        <SearchContent
+          message={message({ isCreatedByUser: false, unfinished: true, text: 'Partial' })}
+        />
+      </RecoilRoot>,
+    );
+    expect(screen.getByTestId('markdown-lite')).toHaveTextContent('Partial');
+    expect(screen.getAllByRole('alert')).toHaveLength(1);
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      'This response stopped before it finished. Regenerate it or send a new message.',
+    );
+  });
+
+  it('does not add an unfinished notice alongside an error part on an unfinished reply', () => {
+    render(
+      <RecoilRoot>
+        <SearchContent
+          message={message({
+            isCreatedByUser: false,
+            unfinished: true,
+            content: [
+              {
+                type: ContentTypes.ERROR,
+                error: 'Approval expired before a decision was made',
+              } as TMessageContentParts,
+            ],
+          })}
+        />
+      </RecoilRoot>,
+    );
+
+    expect(screen.getAllByRole('alert')).toHaveLength(1);
+    expect(screen.getByTestId('error-dispatcher')).toHaveTextContent(
+      'Approval expired before a decision was made',
+    );
   });
 });

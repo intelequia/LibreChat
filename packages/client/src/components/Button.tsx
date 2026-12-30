@@ -92,7 +92,16 @@ type ButtonVariantOptions =
         | 'stack'
         | null
         | undefined;
-      shape?: 'default' | 'soft' | 'auth-action' | 'theme' | 'round' | 'nested' | null | undefined;
+      shape?:
+        | 'default'
+        | 'soft'
+        | 'auth-action'
+        | 'theme'
+        | 'round'
+        | 'nested'
+        | 'popover-inset'
+        | null
+        | undefined;
     } & ClassProp)
   | undefined;
 
@@ -257,7 +266,7 @@ const buttonVariantRecipe = cva(
         /** The "Add" action in a panel section's header, beside its label: quiet ink that rises to
          *  primary on a hover fill. */
         'section-add':
-          'gap-1.5 rounded-lg text-xs font-medium text-text-secondary hover:bg-surface-secondary hover:text-text-primary popup-open:bg-surface-secondary popup-open:text-text-primary focus-visible:ring-ring-primary disabled:hover:bg-transparent disabled:hover:text-text-secondary',
+          'gap-1.5 rounded-lg text-xs font-medium text-text-secondary hover:bg-surface-secondary hover:text-text-primary popup-open:bg-surface-secondary popup-open:text-text-primary focus-visible:ring-focus-control disabled:hover:bg-transparent disabled:hover:text-text-secondary',
         'section-action':
           'rounded-md text-text-secondary hover:bg-surface-active-alt hover:text-text-primary popup-open:bg-surface-active-alt popup-open:text-text-primary focus-visible:ring-inset focus-visible:ring-offset-0',
         /**
@@ -278,7 +287,7 @@ const buttonVariantRecipe = cva(
         'panel-back':
           'shrink-0 rounded-theme-control border border-border-light text-text-secondary hover:bg-surface-secondary hover:text-text-primary theme-disabled:border-transparent theme-disabled:bg-transparent',
         'header-action':
-          'rounded-theme-control border border-border-light bg-presentation text-text-primary duration-0 hover:bg-surface-active-alt hover:text-text-primary popup-open:bg-surface-active-alt popup-open:text-text-primary',
+          'rounded-theme-control border border-border-light bg-presentation text-text-primary duration-0 hover:bg-surface-active-alt hover:text-text-primary popup-open:bg-surface-active-alt popup-open:text-text-primary data-[active]:bg-surface-active data-[active]:hover:bg-surface-active',
         /**
          * Text that turns into its own editor when activated, such as a workspace
          * title or description. It reads as the text it stands for, so the caller
@@ -447,6 +456,8 @@ const buttonVariantRecipe = cva(
         /** One step tighter than the default, for a control set inside a card whose own corner is
          *  the default's, such as the action under a failed reply. */
         nested: 'rounded-md',
+        /** Concentric inner corner for a control set close to the edge of a popover card. */
+        'popover-inset': 'rounded-theme-popover-inset',
         unset: '',
       },
     },

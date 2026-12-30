@@ -47,7 +47,11 @@ export function getMCPToolApprovalAuthKind(
   return 'other';
 }
 
-/** Registry timestamps and inspection summaries do not change executable authority. */
+/**
+ * Registry timestamps and inspection summaries do not change executable authority. The marks of
+ * stored credentials are left out too: `config` holds each credential, or its mark in a process
+ * that cannot open it, so a replaced one changes the digest in either.
+ */
 export function projectMCPApprovalAuthority(config: ParsedServerConfig): ParsedServerConfig {
   const {
     updatedAt: _updatedAt,
@@ -57,6 +61,7 @@ export function projectMCPApprovalAuthority(config: ParsedServerConfig): ParsedS
     toolFunctions: _functions,
     resolvedInstructions: _instructions,
     inspectionFailed: _failed,
+    secretMarks: _marks,
     ...authority
   } = config;
   return authority;
@@ -73,9 +78,9 @@ export function buildMCPToolReviewAuthority({
   if (!config) return undefined;
   config = projectMCPApprovalAuthority(applyRequestHeaders(config));
   const renewableMarker =
-    /\{\{LIBRECHAT_(?:OPENID_(?:(?:ACCESS|ID)_)?TOKEN|GRAPH_ACCESS_TOKEN)\}\}/g;
-  const mask = (value: string): string =>
-    value.replace(renewableMarker, 'review-only-renewable-bearer');
+    /^\{\{LIBRECHAT_(?:OPENID_(?:(?:ACCESS|ID)_)?TOKEN|GRAPH_ACCESS_TOKEN)\}\}$/;
+  const mask = (placeholder: string): string | undefined =>
+    renewableMarker.test(placeholder) ? 'review-only-renewable-bearer' : undefined;
   const resolved = processMCPEnv({
     options: config,
     user,

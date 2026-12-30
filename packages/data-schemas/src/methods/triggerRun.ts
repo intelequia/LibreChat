@@ -41,6 +41,7 @@ import type {
 } from '~/types/schedule';
 import { tenantPartitionFilter } from '~/models/plugins/tenantIsolation';
 import { runAsSystem } from '~/config/tenantContext';
+import { leavesIndexes } from '~/utils/retry';
 import logger from '~/config/winston';
 
 /** A verified connection's immutable subscription IDs and the original Stop event time. */
@@ -176,6 +177,17 @@ type Field = keyof TriggerRun;
 /** A row as one field's reader sees it: the read selected that field's columns. */
 type Row = IScheduleRun;
 
+/**
+ * Whether a person stopped the run: in its chat, or on the item it answered, there also before
+ * it began. A server going down, a deletion or a later turn leaves none of these marks.
+ */
+export function stoppedByPerson(
+  row: Pick<IScheduleRun, 'status' | 'error' | 'abortSource' | 'stopRequested'>,
+): boolean {
+  if (row.status === 'refused') return row.error === 'stopped';
+  return row.status === 'interrupted' && (row.abortSource === 'stop' || row.stopRequested === true);
+}
+
 /** The stored columns each field of a run is read from. */
 const columns: Record<Field, string> = {
   subject: 'scheduleId',
@@ -197,6 +209,7 @@ const columns: Record<Field, string> = {
   abortPersistedAt: 'abortPersistedAt',
   jobCreatedAt: 'jobCreatedAt',
   stopItem: 'stopItem',
+  stopped: 'status error abortSource stopRequested',
   reply: 'reply',
 };
 
@@ -232,6 +245,7 @@ const read: { [K in Field]: (row: Row) => TriggerRun[K] | undefined } = {
   abortPersistedAt: (row) => row.abortPersistedAt,
   jobCreatedAt: (row) => row.jobCreatedAt,
   stopItem: (row) => row.stopItem,
+  stopped: (row) => (stoppedByPerson(row) ? true : undefined),
   // Where a reply goes is the run's own business; an owner's read is told how it went.
   reply: (row) =>
     row.reply?.state == null
@@ -490,6 +504,11 @@ export type TriggerRuns = {
    */
   recorded: () => Promise<boolean>;
   /**
+   * Makes the collection hold a subscription's row, as its first write otherwise does: for a
+   * process that writes none itself, beside one whose login may not drop an index.
+   */
+  prepare: () => Promise<boolean>;
+  /**
    * Claims the right to count a run into its subject's own tally, once: `true` for the one
    * caller whose write marked the row, `false` for every later one and for a ref no row is
    * kept under. Mark first, count after: a crash between the two leaves the run uncounted,
@@ -555,16 +574,7 @@ export type TriggerRunStopping = {
   jobCreatedAt?: Date;
 };
 
-type RecentField =
-  | 'delivery'
-  | 'status'
-  | 'firedAt'
-  | 'error'
-  | 'withheld'
-  | 'conversationId'
-  | 'reply'
-  | 'manualAdmitted';
-const RECENT: readonly RecentField[] = [
+const RECENT = [
   'delivery',
   'status',
   'firedAt',
@@ -573,19 +583,12 @@ const RECENT: readonly RecentField[] = [
   'conversationId',
   'manualAdmitted',
   'reply',
-];
+  'stopped',
+] as const;
+type RecentField = (typeof RECENT)[number];
 
 /** What a sweep is handed of a stranded run. */
-type StrandedField =
-  | 'status'
-  | 'owner'
-  | 'tenantId'
-  | 'firedAt'
-  | 'revision'
-  | 'conversationId'
-  | 'jobCreatedAt'
-  | 'manualAdmitted';
-const STRANDED: readonly StrandedField[] = [
+const STRANDED = [
   'status',
   'owner',
   'tenantId',
@@ -594,7 +597,8 @@ const STRANDED: readonly StrandedField[] = [
   'conversationId',
   'jobCreatedAt',
   'manualAdmitted',
-];
+] as const;
+type StrandedField = (typeof STRANDED)[number];
 
 export function createTriggerRuns(mongoose: typeof import('mongoose')): TriggerRuns {
   const Run = () => mongoose.models.ScheduleRun as Model<IScheduleRunDocument>;
@@ -641,6 +645,14 @@ export function createTriggerRuns(mongoose: typeof import('mongoose')): TriggerR
    */
   async function retire(names: ReadonlySet<string | undefined>): Promise<void> {
     if (Date.now() - refusedAt < RETIRE_RETRY_MS) return;
+    if (leavesIndexes()) {
+      refusedAt = Date.now();
+      rejected = true;
+      logger.error(
+        '[events] event subscription runs are refused until the web process has dropped the run indexes earlier releases declared',
+      );
+      return;
+    }
     const again = dropped;
     for (const name of RETIRED_RUN_INDEXES) {
       if (!names.has(name)) continue;
@@ -1288,7 +1300,10 @@ export function createTriggerRuns(mongoose: typeof import('mongoose')): TriggerR
             ],
           }
         : {
-            status: { $in: ACTIVE_RUN_STATUSES },
+            status: outcome.onlyStarted ? 'started' : { $in: ACTIVE_RUN_STATUSES },
+            ...(outcome.onlyStarted &&
+              !('kind' in at) &&
+              outcome.conversationId && { conversationId: outcome.conversationId }),
             ...unclaimed(outcome.resumeClaimStaleBefore),
             ...generated(outcome.generation),
             fixedJob: null,
@@ -1428,6 +1443,7 @@ export function createTriggerRuns(mongoose: typeof import('mongoose')): TriggerR
     return {
       status,
       ...(row.fixedScheduleTarget != null && { fixedSchedule: true }),
+      ...(stoppedByPerson(row) && { stopped: true as const }),
       error,
       mcp: row.mcp,
       firedAt: row.firedAt ?? now,
@@ -1762,5 +1778,6 @@ export function createTriggerRuns(mongoose: typeof import('mongoose')): TriggerR
     delivered,
     onRecord,
     recorded,
+    prepare: () => runAsSystem(writable),
   };
 }

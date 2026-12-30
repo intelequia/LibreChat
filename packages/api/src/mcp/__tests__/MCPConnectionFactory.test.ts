@@ -1,13 +1,14 @@
 import { logger, getTenantId, tenantStorage } from '@librechat/data-schemas';
 import type { TokenMethods, IUser } from '@librechat/data-schemas';
+import type { MCPOAuthFlowMetadata, MCPOAuthTokens } from '~/mcp/oauth';
 import type { FlowStateManager } from '~/flow/manager';
-import type { MCPOAuthTokens } from '~/mcp/oauth';
 import type * as t from '~/mcp/types';
 import {
   MCPOAuthHandler,
   MCPTokenStorage,
   OboTokenResolutionError,
   ReauthenticationRequiredError,
+  MCPTokenStorageUnavailableError,
 } from '~/mcp/oauth';
 import {
   MCPAuthenticationRejectedError,
@@ -18,6 +19,7 @@ import { PENDING_STALE_MS, FlowStateNotFoundError } from '~/flow/manager';
 import { MCPConnectionFactory } from '~/mcp/MCPConnectionFactory';
 import { getMCPServerGeneration } from '~/mcp/oauth/cleanup';
 import { preProcessGraphTokens } from '~/utils/graph';
+import { IssuerError } from '~/mcp/oauth/issuer';
 import { MCPConnection } from '~/mcp/connection';
 import { processMCPEnv } from '~/utils';
 
@@ -160,6 +162,7 @@ describe('MCPConnectionFactory', () => {
     } as t.MCPOptions;
 
     mockFlowManager = {
+      endCancelledFlow: jest.fn(),
       getLeaseGeneration: jest.fn().mockResolvedValue(0),
       acquireLease: jest.fn().mockResolvedValue({
         generation: 0,
@@ -192,6 +195,7 @@ describe('MCPConnectionFactory', () => {
       isConnected: jest.fn(),
       setOAuthTokens: jest.fn(),
       getOAuthCredentialSetId: jest.fn().mockReturnValue('rejected-generation'),
+      getLastConnectionCheckError: jest.fn(),
       setAuthorizationHeader: jest.fn(),
       stopReconnecting: jest.fn(),
       on: jest.fn().mockReturnValue(mockConnectionInstance),
@@ -1606,6 +1610,46 @@ describe('MCPConnectionFactory', () => {
       mockConnectionInstance.connect.mockRejectedValue(new Error('OAuth authentication required'));
     });
 
+    it.each([true, false])(
+      'fails with the refusal of a sign-in, not with the answer of the server (returnOnOAuth: %s)',
+      async (returnOnOAuth) => {
+        const refusal = new IssuerError('test-server');
+        const serverConfig: t.MCPOptions = { type: 'sse', url: 'https://api.example.com' };
+        mockProcessMCPEnv.mockReturnValue(serverConfig);
+        const oauthStart = jest.fn();
+        mockMCPOAuthHandler.initiateOAuthFlow.mockRejectedValue(refusal);
+        mockConnectionInstance.isConnected.mockResolvedValue(false);
+        let askForSignIn: (data: { serverUrl: string }) => Promise<void> = async () => undefined;
+        mockConnectionInstance.on.mockImplementation((event, handler) => {
+          if (event === 'oauthRequired') askForSignIn = handler as typeof askForSignIn;
+          return mockConnectionInstance;
+        });
+        mockConnectionInstance.connect.mockImplementation(async () => {
+          await askForSignIn({ serverUrl: 'https://api.example.com' });
+          throw new Error('OAuth authentication required');
+        });
+
+        await expect(
+          MCPConnectionFactory.create(
+            {
+              serverName: 'test-server',
+              serverConfig,
+              dbSourced: false,
+              useSSRFProtection: false,
+            },
+            {
+              useOAuth: true,
+              user: mockUser,
+              flowManager: mockFlowManager,
+              returnOnOAuth,
+              oauthStart,
+            },
+          ),
+        ).rejects.toBe(refusal);
+        expect(oauthStart).not.toHaveBeenCalled();
+      },
+    );
+
     it.each(['current', 'missing', 'expired', 'superseded', 'cancelled'])(
       'publishes only the exact stored fresh-flow deadline when the flow is %s',
       async (state) => {
@@ -1759,6 +1803,8 @@ describe('MCPConnectionFactory', () => {
         undefined,
         'test-tenant',
         { proxyUrl: 'http://proxy.example.com:8080' },
+        false,
+        'evidence',
       );
 
       // initFlow must be awaited BEFORE the redirect to guarantee state is stored
@@ -1920,6 +1966,92 @@ describe('MCPConnectionFactory', () => {
         expect.any(MCPOAuthDeferredError),
       );
     });
+
+    it.each([true, false])(
+      'starts a new sign-in instead of joining a cancelled one (returnOnOAuth: %s)',
+      async (returnOnOAuth) => {
+        const cancelled = {
+          status: 'PENDING' as const,
+          type: 'mcp_oauth',
+          metadata: { state: 'old', authorizationUrl: 'https://auth.example.com/cancelled' },
+          createdAt: Date.now(),
+          cancel: { at: Date.now() + 10_000, error: 'User cancelled OAuth flow' },
+        };
+        mockFlowManager.getFlowState.mockResolvedValue(cancelled);
+        let ended: unknown;
+        let endedFirst: unknown;
+        mockFlowManager.endCancelledFlow.mockImplementation(async (_flowId, _type, flow) => {
+          ended = flow;
+        });
+        mockMCPOAuthHandler.initiateOAuthFlow.mockImplementation(async () => {
+          endedFirst = ended;
+          return {
+            authorizationUrl: 'https://auth.example.com/fresh',
+            flowId: 'user123:test-server',
+            flowMetadata: { state: 'fresh' } as MCPOAuthFlowMetadata,
+          };
+        });
+        mockFlowManager.initFlowIfCurrent.mockImplementation(async (_flowId, type, metadata) => {
+          mockFlowManager.getFlowState.mockResolvedValueOnce({
+            type,
+            status: 'PENDING',
+            metadata,
+            createdAt: Date.now(),
+          });
+          return true;
+        });
+        mockFlowManager.createFlow.mockResolvedValue(null);
+        const oauthStart = jest.fn();
+        const serverConfig = { type: 'sse' as const, url: 'https://api.example.com' };
+        mockProcessMCPEnv.mockReturnValue(serverConfig);
+        const factory = new InspectableMCPConnectionFactory(
+          { serverName: 'test-server', serverConfig },
+          {
+            useOAuth: true,
+            user: mockUser,
+            returnOnOAuth,
+            oauthStart,
+            flowManager: mockFlowManager,
+          },
+        );
+
+        if (returnOnOAuth) {
+          mockConnectionInstance.isConnected.mockResolvedValue(false);
+          let required: ((data: Record<string, unknown>) => Promise<void>) | undefined;
+          mockConnectionInstance.on.mockImplementation((event, handler) => {
+            if (event === 'oauthRequired') {
+              required = handler as (data: Record<string, unknown>) => Promise<void>;
+            }
+            return mockConnectionInstance;
+          });
+          await MCPConnectionFactory.create(
+            { serverName: 'test-server', serverConfig },
+            {
+              user: mockUser,
+              useOAuth: true,
+              returnOnOAuth,
+              oauthStart,
+              flowManager: mockFlowManager,
+            },
+          ).catch(() => undefined);
+          await required!({ serverUrl: 'https://api.example.com' });
+        } else {
+          await factory.handleOAuthRequiredForTest();
+        }
+
+        expect(endedFirst).toBe(cancelled);
+        expect(mockFlowManager.initFlowIfCurrent).toHaveBeenCalledWith(
+          'user123:test-server',
+          'mcp_oauth',
+          expect.objectContaining({ state: 'fresh' }),
+          cancelled,
+        );
+        expect(oauthStart).not.toHaveBeenCalledWith(
+          'https://auth.example.com/cancelled',
+          expect.anything(),
+        );
+      },
+    );
 
     it('should emit oauthFailed when a PENDING flow expires before replay (returnOnOAuth)', async () => {
       const createdAt = 1000;
@@ -5845,6 +5977,7 @@ describe('MCPConnectionFactory', () => {
               throw new Error('Connection failed');
             }),
             isConnected: jest.fn().mockResolvedValue(false),
+            getLastConnectionCheckError: jest.fn(),
             setOAuthTokens: jest.fn(),
             getOAuthCredentialSetId: jest.fn().mockReturnValue('rejected-generation'),
             on: jest.fn(),
@@ -5957,6 +6090,7 @@ describe('MCPConnectionFactory', () => {
               return new Promise(() => {});
             }),
             isConnected: jest.fn().mockResolvedValue(false),
+            getLastConnectionCheckError: jest.fn(),
             setOAuthTokens: jest.fn(),
             getOAuthCredentialSetId: jest.fn().mockReturnValue('rejected-generation'),
             on: jest.fn(),
@@ -6620,6 +6754,83 @@ describe('MCPConnectionFactory', () => {
       ).rejects.toThrow('OAuth flow initiated - return early');
     });
 
+    it('should use a sign-in that ends after no tokens were found', async () => {
+      const serverConfig = makeOAuthServerConfig();
+      const tokens: MCPOAuthTokens = {
+        access_token: 'bq-token',
+        token_type: 'Bearer',
+        obtained_at: Date.now(),
+      };
+      mockProcessMCPEnv.mockReturnValue(serverConfig);
+      mockFlowManager.createFlowWithHandler.mockResolvedValueOnce(null).mockResolvedValue(tokens);
+      mockMCPOAuthHandler.generateFlowId.mockReturnValue('flow-bq');
+      mockFlowManager.getFlowState.mockResolvedValue({
+        type: 'mcp_oauth',
+        status: 'COMPLETED',
+        metadata: { state: 'state-xyz' },
+        createdAt: Date.now(),
+        completedAt: Date.now(),
+      });
+      wireEventHandlers(mockConnectionInstance);
+      mockConnectionInstance.isConnected.mockResolvedValue(true);
+
+      await MCPConnectionFactory.create(
+        { serverName: 'bigquery', serverConfig },
+        makeOAuthOptions(),
+      );
+
+      expect(mockConnectionInstance.setOAuthTokens).toHaveBeenCalledWith(tokens);
+      expect(mockFlowManager.deleteFlowIfCurrent).not.toHaveBeenCalled();
+      expect(mockMCPOAuthHandler.initiateOAuthFlow).not.toHaveBeenCalled();
+    });
+
+    it('should keep a finished sign-in whose tokens cannot be read', async () => {
+      const serverConfig = makeOAuthServerConfig();
+      const unavailable = new MCPTokenStorageUnavailableError('bigquery', new Error('down'));
+      mockProcessMCPEnv.mockReturnValue(serverConfig);
+      mockFlowManager.createFlowWithHandler
+        .mockResolvedValueOnce(null)
+        .mockRejectedValue(unavailable);
+      mockMCPOAuthHandler.generateFlowId.mockReturnValue('flow-bq');
+      mockFlowManager.getFlowState.mockResolvedValue({
+        type: 'mcp_oauth',
+        status: 'COMPLETED',
+        metadata: { state: 'state-xyz' },
+        createdAt: Date.now(),
+        completedAt: Date.now(),
+      });
+      wireEventHandlers(mockConnectionInstance);
+
+      await expect(
+        MCPConnectionFactory.create({ serverName: 'bigquery', serverConfig }, makeOAuthOptions()),
+      ).rejects.toBe(unavailable);
+
+      expect(mockFlowManager.deleteFlowIfCurrent).not.toHaveBeenCalled();
+      expect(mockMCPOAuthHandler.initiateOAuthFlow).not.toHaveBeenCalled();
+    });
+
+    it('should end with the reason of its caller when that stops during the sign-in', async () => {
+      const serverConfig = makeOAuthServerConfig();
+      const stop = new AbortController();
+      const reason = new Error('stopped');
+      mockProcessMCPEnv.mockReturnValue(serverConfig);
+      mockFlowManager.createFlowWithHandler.mockResolvedValue(null);
+      mockMCPOAuthHandler.generateFlowId.mockReturnValue('flow-bq');
+      mockMCPOAuthHandler.initiateOAuthFlow.mockImplementation(async () => {
+        stop.abort(reason);
+        throw new Error('sign-in cancelled');
+      });
+      mockFlowManager.getFlowState.mockResolvedValue(null);
+      wireEventHandlers(mockConnectionInstance);
+
+      await expect(
+        MCPConnectionFactory.create(
+          { serverName: 'bigquery', serverConfig },
+          { ...makeOAuthOptions(), signal: stop.signal },
+        ),
+      ).rejects.toBe(reason);
+    });
+
     it('should throw when requiresOAuth is true but url is missing', async () => {
       const serverConfig = {
         type: 'streamable-http' as const,
@@ -6775,7 +6986,7 @@ describe('MCPConnectionFactory', () => {
 
       expect(resolveOboToken).toHaveBeenCalledWith(
         mockUser,
-        oboServerConfig.obo,
+        { ...oboServerConfig.obo, mcpServer: 'obo-srv' },
         oboTokenResolver,
         upstreamTokenProvider,
         undefined,
@@ -6826,7 +7037,7 @@ describe('MCPConnectionFactory', () => {
       );
       expect(resolveOboToken).toHaveBeenCalledWith(
         mockUser,
-        oboServerConfig.obo,
+        { ...oboServerConfig.obo, mcpServer: 'obo-srv' },
         oboTokenResolver,
         expect.any(Function),
         undefined,
@@ -7119,7 +7330,7 @@ describe('MCPConnectionFactory', () => {
       /** The rejected credential is still inside its cached lifetime, so the cache is bypassed. */
       expect(resolveOboToken).toHaveBeenLastCalledWith(
         mockUser,
-        oboServerConfig.obo,
+        { ...oboServerConfig.obo, mcpServer: 'obo-srv' },
         expect.any(Function),
         expect.any(Function),
         undefined,

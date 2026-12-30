@@ -15,7 +15,11 @@ import {
   uniqueAgentName,
   waitForDetachedSubagentsToSettle,
 } from '../agents.helpers';
-import { APPROVAL_PROMPT_MARKER, createApprovalAgent } from '../approvals.helpers';
+import {
+  APPROVAL_PROMPT_MARKER,
+  createApprovalAgent,
+  overrideApprovalWindow,
+} from '../approvals.helpers';
 
 /**
  * A generation that pauses for the reader inside a side chat: the conversation a finished
@@ -79,7 +83,7 @@ async function continueBeside(
   await form.getByRole('combobox', { name: 'Agent', exact: true }).click();
   await page.getByRole('option', { name: parentName }).click();
   await expect(form.getByLabel('Agent name')).toHaveValue(parentName);
-  await form.getByRole('button', { name: 'Select Agent' }).click();
+  await form.getByRole('button', { name: 'Select agent' }).click();
 
   const response = await sendMessageAndWaitForCompletion(
     page,
@@ -129,6 +133,10 @@ test.describe('a pause inside a side chat', () => {
       /** The question is drawn in the side chat, where its conversation is. */
       const question = `Which environment should Bombadil use for ${label}?`;
       await expect(sideChat).toContainText(question, { timeout: 30_000 });
+      /** Once: the card that takes the answer replaces the one that says the agent is asking. */
+      await expect(sideChat.getByRole('button', { name: 'Submit', exact: true })).toBeVisible();
+      await expect(sideChat.getByText(question)).toHaveCount(1);
+      await expect(sideChat.getByText('Asking', { exact: true })).toHaveCount(0);
       /** No hand-off to the main chat's message box is offered from here. */
       await expect(
         sideChat.getByRole('button', { name: 'Answer from the message box' }),
@@ -155,6 +163,50 @@ test.describe('a pause inside a side chat', () => {
       await expect(page.getByRole('main')).not.toContainText(question);
     } finally {
       try {
+        await waitForDetachedSubagentsToSettle(page, conversationIdFromUrl(page));
+      } finally {
+        for (const agentId of createdAgentIds.reverse()) {
+          await cleanupAgent(page, agentId);
+        }
+      }
+    }
+  });
+
+  test('a question nobody answers in time closes in the side chat and keeps the typed answer @scenario:side-chat-closes-expired-question', async ({
+    page,
+  }) => {
+    /* The expiry sweep runs once a minute. */
+    test.setTimeout(300_000);
+    const label = `side-expiry-${Date.now().toString(36)}`;
+    const typed = 'the staging one, please';
+    const createdAgentIds: string[] = [];
+    try {
+      await page.goto('/c/new');
+      await overrideApprovalWindow(page, 10);
+      const child = await createAgent(page, uniqueAgentName('E2E Side Expiry Child'), {
+        tools: [ASK_TOOL_ID],
+      });
+      createdAgentIds.push(child.id);
+      const { sideChat } = await continueBeside(
+        page,
+        child,
+        label,
+        `${ASK_MARKER}${label}`,
+        createdAgentIds,
+      );
+
+      const submit = sideChat.getByRole('button', { name: 'Submit', exact: true });
+      await sideChat.getByPlaceholder('Type your answer').fill(typed);
+
+      const error = sideChat
+        .getByRole('alert')
+        .filter({ hasText: 'This request expired before it was answered.' });
+      await expect(error).toBeVisible({ timeout: 150_000 });
+      await expect(submit).toBeHidden();
+      await expect(sideChat.getByRole('textbox', { name: 'Message input' })).toHaveValue(typed);
+    } finally {
+      try {
+        await overrideApprovalWindow(page, null);
         await waitForDetachedSubagentsToSettle(page, conversationIdFromUrl(page));
       } finally {
         for (const agentId of createdAgentIds.reverse()) {

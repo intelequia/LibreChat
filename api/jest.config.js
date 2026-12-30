@@ -5,6 +5,7 @@ const esModules = [
   '@a2a-js/sdk',
   'mongodb',
   '@librechat/agents',
+  '@librechat/code',
   'openid-client',
   'oauth4webapi',
   'jose',
@@ -38,6 +39,7 @@ module.exports = {
     './test/jestSetup.js',
     './test/__mocks__/logger.js',
     require.resolve('../config/jest.setup.mongo.cjs'),
+    require.resolve('../config/jest.setup.loopback.cjs'),
   ],
   moduleNameMapper: {
     '~/(.*)': '<rootDir>/$1',
@@ -48,5 +50,5 @@ module.exports = {
   transform: {
     '\\.[cm]?[jt]sx?$': swcTransformer,
   },
-  transformIgnorePatterns: [`/node_modules/(?!(${esModules})/).*/`],
+  transformIgnorePatterns: [`/node_modules/(?!.*/node_modules/)(?!(${esModules})/).*/`],
 };

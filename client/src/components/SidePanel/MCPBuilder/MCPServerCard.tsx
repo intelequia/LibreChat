@@ -151,16 +151,21 @@ export default function MCPServerCard({
     statusDotColor,
     (isInitializing || serverStatus?.connectionState === 'connecting') && 'animate-pulse',
   );
+  /** A tile's mark is as large as on the other pages of the workspace. */
+  const markClassName = tile ? 'size-10 rounded-xl' : 'size-8 rounded-lg';
   const icon = (
     <div className="text-text-primary relative shrink-0">
       {server.config?.iconPath ? (
-        <CustomIcon
-          src={server.config.iconPath}
-          className="size-8 rounded-lg object-cover"
-          alt=""
-        />
+        <span className={cn('block overflow-hidden', markClassName)}>
+          <CustomIcon src={server.config.iconPath} className="size-full object-cover" alt="" />
+        </span>
       ) : (
-        <div className="bg-surface-tertiary text-text-secondary flex size-8 items-center justify-center rounded-lg">
+        <div
+          className={cn(
+            'bg-surface-tertiary text-text-secondary flex items-center justify-center',
+            markClassName,
+          )}
+        >
           <SectionIcons.mcp className="size-5" aria-hidden="true" />
         </div>
       )}
@@ -198,7 +203,10 @@ export default function MCPServerCard({
             <p
               ref={descriptionRef}
               data-mcp-description={isDescriptionTruncated ? '' : undefined}
-              className="text-text-secondary text-xs max-sm:line-clamp-2 sm:truncate"
+              className={cn(
+                'text-text-secondary text-xs max-sm:line-clamp-2 sm:truncate',
+                tile && 'mt-1 leading-relaxed',
+              )}
             >
               {description}
             </p>
@@ -244,7 +252,8 @@ export default function MCPServerCard({
           role="group"
           aria-label={label}
           className={cn(
-            'border-border-light relative flex min-h-16 items-center gap-3 rounded-2xl border px-3.5 py-3',
+            /** As tall as with a description: two lines of it on a phone, one from `sm` up. */
+            'border-border-light relative flex min-h-22.25 items-center gap-3 rounded-2xl border px-3.5 py-3 sm:min-h-17.5',
             canEdit && 'has-[[data-mcp-description]:hover]:bg-surface-hover',
           )}
         >
@@ -257,7 +266,7 @@ export default function MCPServerCard({
               onClick={handleEditClick}
             />
           )}
-          <div className="pointer-events-none relative flex min-w-0 flex-1 items-center gap-3">
+          <div className="pointer-events-none relative flex min-w-0 flex-1 items-center gap-3 max-sm:items-start max-sm:self-start">
             {icon}
             {info}
             {status}

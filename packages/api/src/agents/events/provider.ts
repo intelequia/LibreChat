@@ -194,15 +194,42 @@ export interface Followed {
   url?: string;
 }
 
+/** An item as the holder of a token sees it at the provider. */
+export interface Seen {
+  /** What kind of item it is, as its stored key names it, such as `pr` or `issue`. */
+  kind: string;
+  /** The item the one way it is shown and matched, as the provider spells it now. */
+  reference: string;
+}
+
+/** What of a provider a conversation can follow, in words a model reads. */
+export interface Follows {
+  /** How an item is named to `followable`. */
+  named: string;
+  /** Each kind of item as `Seen` names it, with the events about one and what each reports. */
+  kinds: Readonly<
+    Record<string, { name: string; events: Readonly<Partial<Record<AgentEventType, string>>> }>
+  >;
+}
+
+/** An item to look at: named as `reference` reads one, or by its stored key. */
+export type Sought = { reference: string } | { item: string };
+
 /** Following a provider's items from a conversation. */
 export interface Watching {
   /**
    * Finds what `reference` names through one install, where `reference` is what the
    * provider's own `reference` read. `missing` unless that install would receive the item's
    * events (being able to read it is not enough), which includes it not existing. Throws a
-   * `ProviderError` when the provider cannot be asked.
+   * `ProviderError` when the provider cannot be asked. `kind` is what `see` said the item is;
+   * without one it is taken to be a pull request.
    */
-  find(installation: string, reference: string): Promise<Reply<Followed>>;
+  find(
+    installation: string,
+    reference: string,
+    kind?: string,
+    preview?: boolean,
+  ): Promise<Reply<Followed>>;
 }
 
 /** One attempt a provider made at delivering an event to the deployment's webhook. */
@@ -393,11 +420,6 @@ export interface Replying {
     kind: 'answer' | 'error',
   ): Promise<ReplyResult>;
   /**
-   * Whether the item waits on an answer whatever its subscription chose, such as a Linear
-   * agent session, which shows as unanswered until the agent responds. Absent, none does.
-   */
-  awaits?(target: ReplyTarget): boolean;
-  /**
    * Shows the item that an agent took the event up, for one that expects a sign within
    * seconds of being raised, such as a new Linear agent session. Called once the event was
    * queued for a run; `key` is the delivery's own id. Never throws.
@@ -411,8 +433,13 @@ export interface Replying {
  */
 export interface TokenStore {
   /** A token connection with its token, secret, webhooks and wanted revision; `null` when gone. */
-  held(id: string, host?: string): Promise<HeldToken | null>;
-  canChangeHooks?(id: string): Promise<boolean>;
+  held(
+    id: string,
+    host?: string,
+    /** A read-only follow check only needs a credential for a repository covered by the hooks. */
+    preview?: (hooks: StoredHook[]) => boolean,
+  ): Promise<HeldToken | null>;
+  canChangeHooks?(id: string, creating?: string): Promise<boolean>;
   /**
    * Saves a token connection's webhooks as a pass left them, and marks `revision` applied when it
    * is still the one wanted: `false` when a change arrived meanwhile, for the next pass.
@@ -442,6 +469,7 @@ export interface TokenStore {
 
 /** How a token connection's check ended: see `TokenHooks.check`. */
 export type HookCheck =
+  | 'private_access'
   | 'ok'
   | 'gone'
   | 'unavailable'
@@ -470,14 +498,19 @@ export interface TokenHooks {
    * held; `unavailable` when the provider could not be asked; or the first target refused, with
    * what the token lacks there where the provider said.
    */
-  check(connection: string, targets: readonly string[]): Promise<HookCheck>;
+  check(connection: string, targets: readonly string[], writers?: boolean): Promise<HookCheck>;
   /**
    * Brings one connection's webhooks in line with what is wanted now, or removes a connection
    * being removed. Direct disconnects and the leader both honor the persisted removal time plus graceMs. `guard` is
    * asked before each change at the provider; once it answers `false` (leadership lost, or the
    * job stopping) the pass ends there with `ReconcileStopped`, recording nothing.
    */
-  reconcile(connection: string, guard?: () => Promise<boolean>, graceMs?: number): Promise<boolean>;
+  reconcile(
+    connection: string,
+    guard?: () => Promise<boolean>,
+    graceMs?: number,
+    confirmRemoval?: boolean,
+  ): Promise<boolean>;
 }
 
 /** What a provider's own client is built with. */
@@ -537,6 +570,13 @@ export interface Source {
   /** The actor rule. Absent, a subscription that asks for write access starts nothing. */
   actors?: Actors;
   watch?: Watching;
+  /**
+   * An item as the account whose `token` this is sees it, whatever installs the source can
+   * reach. `missing` or `forbidden` when that account may not read it, and `credential` when
+   * the provider no longer takes the token. Throws a `ProviderError` when the provider cannot
+   * be asked. Absent where the provider cannot be asked as a person.
+   */
+  see?(token: string, target: Sought): Promise<Reply<Seen>>;
   redelivery?: Redelivery;
   /**
    * Whether an event is the deployment's own app acting in the install, such as an agent's
@@ -591,6 +631,8 @@ export interface Provider<S = unknown> {
   addressed?: boolean;
   /** The provider's events an agent can be subscribed to, by stored id. */
   entries: Readonly<Partial<Record<AgentEventType, Entry>>>;
+  /** What a conversation can follow of it with the `subscribe` tool; absent, nothing. */
+  follows?: Follows;
   /** Its events that report on no one's action, so no actor rule applies to them. */
   actorless?: readonly AgentEventType[];
   /**
@@ -612,6 +654,11 @@ export interface Provider<S = unknown> {
    * never asked of it; see `groupOf`. A later `custom` grouping derives its key here as well.
    */
   group?(occurrence: Occurrence, by: SubscriptionGroupBy): Group | null;
+  /**
+   * Whether the item waits on an answer whatever its subscription chose, such as a Linear
+   * agent session, which shows as unanswered until the agent responds. Absent, none does.
+   */
+  awaits?(target: ReplyTarget): boolean;
   /** Event types for an item whose turns can be stopped by the provider. */
   stopEvents?(item: string): readonly string[] | undefined;
   /** Fixed model-facing description of a reply destination, absent for an invalid target. */
@@ -665,6 +712,11 @@ export interface Provider<S = unknown> {
    * not configured. Absent when nothing of the provider's is followed.
    */
   reference?(input: string, settings: S | null): string | null;
+  /**
+   * As `reference`, for every kind of item the `subscribe` tool can follow, which may be more
+   * than `watch` takes: for GitHub, issues as well. Absent when the tool follows none.
+   */
+  followable?(input: string, settings: S | null): string | null;
   /**
    * Its block of the events config resolved against the environment: `null` when the block is
    * absent or a reference in it does not resolve. Holds credentials; never logged or returned.

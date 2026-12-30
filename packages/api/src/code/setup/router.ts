@@ -37,11 +37,12 @@ import { isEnabled } from '~/utils/common';
 interface SetupRouterDependencies {
   backend: BrowserSetupBackend;
   signal?: AbortSignal;
+  /** The deployment's own public address, used when librechat.yaml names none. */
+  publicURL?: string;
   getAppConfig: (options: GetAppConfigOptions) => Promise<AppConfig>;
   registry: () => SetupRegistry;
   requireJwtAuth: RequestHandler;
   requireSameOrigin: RequestHandler;
-  checkBan: RequestHandler;
   banStore: BanLookup;
 }
 
@@ -126,6 +127,7 @@ export function createCodeSetupRouter(deps: SetupRouterDependencies): Router {
     if (runtime != null) return runtime;
     const store = deps.backend.createStore();
     const policy = createSetupPolicy({
+      publicURL: deps.publicURL,
       getAppConfig: deps.getAppConfig,
       principalAuthEnabled: isCodeApiJwtAuthEnabled,
       principalAuthReady: assertCodeApiJwtSigningReady,
@@ -172,8 +174,9 @@ export function createCodeSetupRouter(deps: SetupRouterDependencies): Router {
   }
 
   async function admit(req: Request): Promise<string> {
+    if (!isCodeApiJwtAuthEnabled()) throw new SetupPolicyError('SETUP_UNAVAILABLE');
     const cached = await deps.getAppConfig({ baseOnly: true, failClosed: true });
-    return await limit(req, readSetupConfig(cached, false));
+    return await limit(req, readSetupConfig(cached, deps.publicURL, false));
   }
 
   async function machine(
@@ -260,7 +263,7 @@ export function createCodeSetupRouter(deps: SetupRouterDependencies): Router {
   }
 
   const browser = Router();
-  browser.use(deps.requireJwtAuth, deps.checkBan);
+  browser.use(deps.requireJwtAuth);
   async function browserSession(
     req: Request,
   ): Promise<{ session: BrowserSetupSession; userId: string }> {

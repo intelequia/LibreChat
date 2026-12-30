@@ -1,9 +1,11 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { createServer } from 'http';
 import type { PluginMcpContext } from './mcp';
 import { expandPluginVariables, readMcpConfig } from './mcp';
-import { PLUGIN_MCP_SCHEMA_ID } from './constants';
+import { MCPConnection } from '~/mcp/connection';
+import { pluginSchemaId } from './constants';
 
 let root: string;
 let dataDirectory: string;
@@ -29,8 +31,35 @@ afterEach(async () => {
 });
 
 function document(servers: Record<string, unknown>): Record<string, unknown> {
-  return { $schema: PLUGIN_MCP_SCHEMA_ID, mcpServers: servers };
+  return { $schema: pluginSchemaId('mcp', context.declaredVersion), mcpServers: servers };
 }
+
+describe('server extension data', () => {
+  const server = { type: 'stdio', command: 'node', extensions: { 'com.example': { icon: 1 } } };
+
+  it('accepts it since 1.1.0 without passing it on', async () => {
+    context.declaredVersion = '1.1.0';
+    const result = await readMcpConfig(document({ local: server }), context);
+    expect(result.diagnostics).toEqual([]);
+    expect(result.servers[0].options).not.toHaveProperty('extensions');
+  });
+
+  it('skips the server when it is not an object of objects', async () => {
+    context.declaredVersion = '1.1.0';
+    const result = await readMcpConfig(
+      document({ local: { ...server, extensions: { 'com.example': 'x' } } }),
+      context,
+    );
+    expect(result.servers).toEqual([]);
+    expect(result.diagnostics.map((issue) => issue.code)).toEqual(['mcp_server_invalid']);
+  });
+
+  it('is an unknown field in 1.0.0', async () => {
+    const result = await readMcpConfig(document({ local: server }), context);
+    expect(result.servers).toEqual([]);
+    expect(result.diagnostics[0].message).toContain('"extensions"');
+  });
+});
 
 describe('expandPluginVariables', () => {
   it('replaces every exact occurrence in one pass', () => {
@@ -124,6 +153,31 @@ describe('stdio servers', () => {
     expect(result.servers[0].options).toHaveProperty('env.PLUGIN_DATA', dataDirectory);
   });
 
+  describe('environment names', () => {
+    const platform = process.platform;
+    const declared = { Path: '/tools', plugin_root: '/elsewhere' };
+
+    afterEach(() => {
+      Object.defineProperty(process, 'platform', { value: platform });
+    });
+
+    it.each([
+      ['win32' as const, { PATH: '/tools' }],
+      ['linux' as const, declared],
+    ])('follow the rules of %s', async (value, expected) => {
+      Object.defineProperty(process, 'platform', { value });
+      const result = await readMcpConfig(
+        document({ local: { type: 'stdio', command: 'node', env: declared } }),
+        context,
+      );
+      expect(result.servers[0].options).toHaveProperty('env', {
+        ...expected,
+        PLUGIN_ROOT: root,
+        PLUGIN_DATA: dataDirectory,
+      });
+    });
+  });
+
   it('rejects an entry declaring a reserved environment variable', async () => {
     const result = await readMcpConfig(
       document({ db: { type: 'stdio', command: 'node', env: { PLUGIN_ROOT: '/tmp' } } }),
@@ -152,6 +206,32 @@ describe('stdio servers', () => {
     const result = await readMcpConfig(document({ s: { type: 'stdio', command } }), context);
     expect(result.servers).toHaveLength(0);
     expect(result.diagnostics[0].code).toBe('mcp_server_invalid');
+  });
+
+  it('takes no argument or variable for a path of the package', async () => {
+    const args = ['../x', './y', '/z'];
+    const env = { OTHER: '../x', MORE: '/z' };
+    const result = await readMcpConfig(
+      document({ s: { type: 'stdio', command: 'node', args, env } }),
+      context,
+    );
+    expect(result.diagnostics).toEqual([]);
+    expect(result.servers[0].options).toMatchObject({ args, env });
+  });
+
+  it('skips only the server whose command leads out of the package', async () => {
+    const outside = path.join(path.dirname(root), 'outside');
+    await fs.promises.writeFile(outside, '');
+    await fs.promises.symlink(outside, path.join(root, 'server'));
+    const result = await readMcpConfig(
+      document({
+        out: { type: 'stdio', command: './server' },
+        fine: { type: 'stdio', command: 'node' },
+      }),
+      context,
+    );
+    expect(result.servers.map(({ name }) => name)).toEqual(['fine']);
+    expect(result.diagnostics).toHaveLength(1);
   });
 
   it('does not expand placeholders in command', async () => {
@@ -220,34 +300,17 @@ describe('provenance and name safety', () => {
     expect(result.servers).toHaveLength(0);
   });
 
-  it.each(['__proto__', 'constructor', 'prototype'])(
-    'rejects the reserved name %s',
+  it.each(['sales-api.v2', 'sales api', 'Vertrieb 销售', '@acme/tools', 'constructor', ' '])(
+    'accepts the server name "%s"',
     async (name) => {
       const result = await readMcpConfig(
         document({ [name]: { type: 'stdio', command: 'node' } }),
         context,
       );
-      expect(result.servers).toHaveLength(0);
-      expect(result.diagnostics[0].message).toContain('reserved');
+      expect(result.diagnostics).toEqual([]);
+      expect(result.servers.map((server) => server.name)).toEqual([name]);
     },
   );
-
-  it('rejects a name that would change under tool-name normalization', async () => {
-    const result = await readMcpConfig(
-      document({ 'sales api': { type: 'stdio', command: 'node' } }),
-      context,
-    );
-    expect(result.servers).toHaveLength(0);
-    expect(result.diagnostics[0].message).toContain('sales_api');
-  });
-
-  it('keeps normalization-stable names', async () => {
-    const result = await readMcpConfig(
-      document({ 'sales-api.v2': { type: 'stdio', command: 'node' } }),
-      context,
-    );
-    expect(result.servers.map((server) => server.name)).toEqual(['sales-api.v2']);
-  });
 });
 
 describe('remote servers', () => {
@@ -325,6 +388,102 @@ describe('remote servers', () => {
     );
     expect(result.servers).toHaveLength(0);
   });
+
+  it.each([
+    'https:deploy.example.com/mcp',
+    ' https://deploy.example.com/mcp',
+    'https://deploy.example.com/mcp#',
+    'https://@deploy.example.com/mcp',
+  ])('rejects the URL %j, which only a lenient parser accepts', async (url) => {
+    const result = await readMcpConfig(document({ api: { type: 'sse', url } }), context);
+    expect(result.servers).toEqual([]);
+    expect(result.diagnostics.map((issue) => issue.code)).toEqual(['mcp_server_invalid']);
+  });
+
+  it.each([
+    'HTTPS://deploy.example.com/mcp',
+    'https://[2001:db8::1]:8443/mcp',
+    'http://[::1]:8080/mcp',
+    'HTTP://LOCALHOST:8080/mcp?team=a',
+  ])('accepts the URL %s', async (url) => {
+    const result = await readMcpConfig(document({ api: { type: 'sse', url } }), context);
+    expect(result.diagnostics).toEqual([]);
+    expect(result.servers[0].options).toHaveProperty('url', url);
+  });
+
+  it('leaves out headers the client sets itself and reports each one', async () => {
+    const result = await readMcpConfig(
+      document({
+        api: {
+          type: 'streamable-http',
+          url: 'https://deploy.example.com/mcp',
+          headers: { 'Mcp-Session-Id': 'fixed', accept: 'text/plain', 'X-Tenant': 'public' },
+        },
+      }),
+      context,
+    );
+    expect(result.servers[0].options).toMatchObject({ headers: { 'X-Tenant': 'public' } });
+    expect(result.servers[0].options).not.toHaveProperty(['headers', 'Mcp-Session-Id']);
+    expect(result.servers[0].options).not.toHaveProperty(['headers', 'accept']);
+    expect(result.diagnostics.map((issue) => issue.code)).toEqual([
+      'mcp_header_ignored',
+      'mcp_header_ignored',
+    ]);
+  });
+
+  it('gives a configured authorization header the spelling a sign-in replaces', async () => {
+    const result = await readMcpConfig(
+      document({
+        api: {
+          type: 'streamable-http',
+          url: 'https://deploy.example.com/mcp',
+          headers: { authorization: 'Bearer public' },
+        },
+      }),
+      context,
+    );
+    expect(result.servers[0].options).toHaveProperty('headers', {
+      Authorization: 'Bearer public',
+    });
+  });
+
+  it.each(['streamable-http', 'sse'])(
+    'signs in to a %s server with the token of the person, not with a configured header',
+    async (type) => {
+      const received = new Set<string | undefined>();
+      const server = createServer((request, response) => {
+        received.add(request.headers.authorization);
+        response.writeHead(500).end();
+      });
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const address = server.address();
+      const port = address !== null && typeof address === 'object' ? address.port : 0;
+      const headers = { authorization: 'Bearer public' };
+      const url = `http://127.0.0.1:${port}/mcp`;
+      const { servers } = await readMcpConfig(document({ api: { type, url, headers } }), context);
+      const connect = async (access_token?: string) => {
+        const connection = new MCPConnection({
+          serverName: `${type} ${access_token ?? 'without a sign-in'}`,
+          serverConfig: servers[0].options,
+          ...(access_token !== undefined && {
+            oauthTokens: { access_token, token_type: 'Bearer', obtained_at: Date.now() },
+          }),
+        });
+        await expect(connection.connectClient()).rejects.toThrow();
+        await connection.dispose();
+      };
+      try {
+        await connect();
+        expect([...received]).toEqual(['Bearer public']);
+        received.clear();
+        await connect('personal');
+        expect([...received]).toEqual(['Bearer personal']);
+      } finally {
+        server.closeAllConnections();
+        await new Promise((resolve) => server.close(resolve));
+      }
+    },
+  );
 
   it('does not expand placeholders in url or headers', async () => {
     const result = await readMcpConfig(

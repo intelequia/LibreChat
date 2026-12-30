@@ -4,7 +4,6 @@ import { dataService } from 'librechat-data-provider';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { render, screen, cleanup, waitFor } from '@testing-library/react';
 import type { RunGrantView } from 'librechat-data-provider';
-import { splitToolKey } from '~/components/MCP/GrantTools';
 import Consent from '../Consent';
 
 jest.mock('~/hooks', () => ({ useLocalize: () => (key: string) => key }));
@@ -307,8 +306,8 @@ it("lists each of the agent's other tools as its own item, and sends the ones th
   jest.mocked(dataService.confirmScheduleMCPConsent).mockResolvedValue(view);
   display();
   // Built-in tools go by name; anything else, such as an action, by its key.
-  const code = await screen.findByRole('checkbox', { name: 'com_ui_schedule_consent_tool_code' });
-  const search = screen.getByRole('checkbox', { name: 'com_ui_schedule_consent_tool_web' });
+  const code = await screen.findByRole('checkbox', { name: 'com_ui_run_code' });
+  const search = screen.getByRole('checkbox', { name: 'com_ui_web_search' });
   const action = screen.getByRole('checkbox', { name: 'send_action_mail.example' });
   for (const box of [code, search, action]) expect(box).not.toBeChecked();
   await userEvent.click(screen.getByRole('checkbox', { name: 'query' }));
@@ -341,9 +340,7 @@ describe('a grant that can be made for the whole agent', () => {
     expect(screen.getByText('com_ui_schedule_consent_everything_note')).toBeVisible();
     // There is nothing to tick: no tool is listed, and none is left out.
     expect(screen.queryByRole('checkbox', { name: 'query' })).not.toBeInTheDocument();
-    expect(
-      screen.queryByRole('checkbox', { name: 'com_ui_schedule_consent_tool_web' }),
-    ).not.toBeInTheDocument();
+    expect(screen.queryByRole('checkbox', { name: 'com_ui_web_search' })).not.toBeInTheDocument();
     expect(screen.queryByText('com_ui_schedule_consent_none_selected')).not.toBeInTheDocument();
     expect(confirm()).toBeEnabled();
     await userEvent.click(confirm());
@@ -363,7 +360,7 @@ describe('a grant that can be made for the whole agent', () => {
     jest.mocked(dataService.confirmScheduleMCPConsent).mockResolvedValue(standing);
     display();
     await userEvent.click(await whole());
-    const web = screen.getByRole('checkbox', { name: 'com_ui_schedule_consent_tool_web' });
+    const web = screen.getByRole('checkbox', { name: 'com_ui_web_search' });
     for (const box of [web, tool('export'), tool('query')]) expect(box).toBeChecked();
     expect(confirm()).toBeEnabled();
     await userEvent.click(tool('export'));
@@ -393,7 +390,7 @@ describe('a grant that can be made for the whole agent', () => {
     jest.mocked(dataService.confirmScheduleMCPConsent).mockResolvedValue(stored);
     display();
     await userEvent.click(await whole());
-    const web = screen.getByRole('checkbox', { name: 'com_ui_schedule_consent_tool_web' });
+    const web = screen.getByRole('checkbox', { name: 'com_ui_web_search' });
     // A tool the agents took up after the grant was made is covered by it too.
     for (const box of [web, tool('export'), tool('query')]) expect(box).toBeChecked();
     await userEvent.click(tool('query'));
@@ -420,17 +417,14 @@ describe('a grant that can be made for the whole agent', () => {
     jest.mocked(dataService.getScheduleMCPConsent).mockResolvedValue(listed);
     display();
     expect(await whole()).not.toBeChecked();
-    const web = screen.getByRole('checkbox', { name: 'com_ui_schedule_consent_tool_web' });
+    const web = screen.getByRole('checkbox', { name: 'com_ui_web_search' });
     expect(tool('query')).toBeChecked();
     for (const box of [web, tool('export')]) expect(box).not.toBeChecked();
     // Ticking the whole agent and unticking it again leaves the listed choice as it was.
     await userEvent.click(await whole());
     await userEvent.click(await whole());
     expect(tool('query')).toBeChecked();
-    for (const box of [
-      screen.getByRole('checkbox', { name: 'com_ui_schedule_consent_tool_web' }),
-      tool('export'),
-    ])
+    for (const box of [screen.getByRole('checkbox', { name: 'com_ui_web_search' }), tool('export')])
       expect(box).not.toBeChecked();
   });
 
@@ -547,29 +541,6 @@ it('lists a tool on a server the operator did not declare by its name and server
     ),
   );
 });
-it('reads the tool and the server out of a key against the servers in use, not by position', () => {
-  // A server name may contain the delimiter. So may a tool's.
-  expect(splitToolKey('lookup_mcp_Finance_mcp_EU', ['Finance_mcp_EU', 'EU'])).toEqual({
-    name: 'lookup',
-    server: 'Finance_mcp_EU',
-  });
-  expect(splitToolKey('read_mcp_log_mcp_notes', ['notes'])).toEqual({
-    name: 'read_mcp_log',
-    server: 'notes',
-  });
-  // The agent may have the key under the normalized spelling of the server.
-  expect(splitToolKey('lookup_mcp_My_Notes', ['My Notes'])).toEqual({
-    name: 'lookup',
-    server: 'My Notes',
-  });
-  // A selection of a whole server is told by its marker even with no server to match.
-  expect(splitToolKey('sys__all__sys_mcp_Finance_mcp_EU', [])).toEqual({
-    name: 'sys__all__sys',
-    server: 'Finance_mcp_EU',
-  });
-  expect(splitToolKey('send_action_mail.example', ['notes'])).toBeUndefined();
-});
-
 it('offers a selection of a whole server as its own item, which ticks and locks each named tool', async () => {
   const whole: RunGrantView = {
     ...view,
@@ -816,7 +787,7 @@ it('authorizes a schedule whose agent uses no MCP server, once one of its tools 
   display();
   const confirm = await screen.findByRole('button', { name: 'com_ui_schedule_consent_confirm' });
   expect(confirm).toBeDisabled();
-  await userEvent.click(screen.getByRole('checkbox', { name: 'com_ui_schedule_consent_tool_web' }));
+  await userEvent.click(screen.getByRole('checkbox', { name: 'com_ui_web_search' }));
   expect(confirm).toBeEnabled();
   await userEvent.click(confirm);
   await waitFor(() =>
@@ -859,12 +830,8 @@ it('starts from the other tools the stored grant allows, and names them when the
   };
   jest.mocked(dataService.getScheduleMCPConsent).mockResolvedValue(granted);
   const first = display();
-  expect(
-    await screen.findByRole('checkbox', { name: 'com_ui_schedule_consent_tool_web' }),
-  ).toBeChecked();
-  expect(
-    screen.getByRole('checkbox', { name: 'com_ui_schedule_consent_tool_code' }),
-  ).not.toBeChecked();
+  expect(await screen.findByRole('checkbox', { name: 'com_ui_web_search' })).toBeChecked();
+  expect(screen.getByRole('checkbox', { name: 'com_ui_run_code' })).not.toBeChecked();
   first.clear();
   cleanup();
   jest.mocked(dataService.getScheduleMCPConsent).mockResolvedValue({ ...granted, offer: null });

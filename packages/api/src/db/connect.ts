@@ -1,4 +1,4 @@
-import { logger } from '@librechat/data-schemas';
+import { logger, cleanMongoUri, mongoQueryStart } from '@librechat/data-schemas';
 import { optionalEnabled } from '~/utils/common';
 
 /** Applied when `MONGO_MAX_IDLE_TIME_MS` is unset or invalid and the URI does not set `maxIdleTimeMS`. */
@@ -16,6 +16,8 @@ export interface MongoConnectionOptions {
   waitQueueTimeoutMS?: number;
   autoIndex?: boolean;
   autoCreate?: boolean;
+  /** Has the driver report every command. Large results are then decoded twice. */
+  monitorCommands?: boolean;
 }
 
 export interface MongoConnectionLike {
@@ -82,7 +84,7 @@ function uriHasQueryParam(uri: string | undefined, paramName: string): boolean {
   if (!uri) {
     return false;
   }
-  const queryStart = uri.indexOf('?');
+  const queryStart = mongoQueryStart(uri);
   if (queryStart === -1) {
     return false;
   }
@@ -199,11 +201,14 @@ export function createMongoConnector<TConn extends MongoConnectionLike = MongoCo
   uri,
   env,
   cacheHost,
-}: MongoConnectorConfig<TConn>): () => Promise<TConn> {
+}: MongoConnectorConfig<TConn>): (
+  extra?: Pick<MongoConnectionOptions, 'monitorCommands'>,
+) => Promise<TConn> {
   if (!uri) {
     throw new Error('Please define the MONGO_URI environment variable');
   }
 
+  const address = cleanMongoUri(uri);
   const host: { mongoose?: MongoConnectionCache<TConn> } = cacheHost ?? {};
   if (!host.mongoose) {
     host.mongoose = { conn: null, promise: null };
@@ -212,7 +217,7 @@ export function createMongoConnector<TConn extends MongoConnectionLike = MongoCo
 
   attachConnectionListeners(mongoose.connection);
 
-  return async function connectDb(): Promise<TConn> {
+  return async function connectDb(extra): Promise<TConn> {
     if (cached.conn && cached.conn.readyState === 1) {
       return cached.conn;
     }
@@ -223,12 +228,12 @@ export function createMongoConnector<TConn extends MongoConnectionLike = MongoCo
     }
 
     if (!cached.promise) {
-      const opts = buildMongoConnectionOptions(env ?? process.env, uri);
+      const opts = { ...buildMongoConnectionOptions(env ?? process.env, address), ...extra };
       logger.info('Mongo Connection options');
       logger.info(JSON.stringify(opts, null, 2));
       mongoose.set('strictQuery', true);
       const pending = mongoose
-        .connect(uri, opts)
+        .connect(address, opts)
         .then(async ({ connection }) => {
           await prepareCollections(connection, opts);
           return connection;

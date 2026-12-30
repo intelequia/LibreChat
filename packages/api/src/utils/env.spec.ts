@@ -8,6 +8,7 @@ import {
   resolveHeaders,
   processMCPEnv,
   encodeHeaderValue,
+  toSendableAddress,
 } from './env';
 import { getUserApiKeyVariable } from '~/mcp/registry/binding';
 import { applyRequestHeaders } from '~/mcp/utils';
@@ -2996,5 +2997,125 @@ describe('resolveHeaders agent placeholders', () => {
     });
 
     expect(result['X-Agent-Name']).toBe('{{LIBRECHAT_AGENT_NAME}}');
+  });
+});
+
+describe('values sent in a request', () => {
+  /** Builds the header the way a run does, then hands it to the platform that sends it. */
+  const sent = (template: string, input: Partial<Parameters<typeof resolveHeaders>[0]> = {}) =>
+    new Headers(resolveHeaders({ ...input, headers: { 'X-Value': template } })).get('x-value');
+
+  it.each([
+    [
+      'a name with a line break',
+      '{{LIBRECHAT_USER_NAME}}',
+      { user: createTestUser({ name: 'First\nLast' }) },
+      'FirstLast',
+    ],
+    [
+      'an id with control characters',
+      'id {{LIBRECHAT_BODY_CONVERSATIONID}}',
+      { body: { conversationId: 'c\r\n\u0000 1' } },
+      'id c 1',
+    ],
+    [
+      'an id outside Latin-1',
+      '{{LIBRECHAT_BODY_PARENTMESSAGEID}}',
+      { body: { parentMessageId: 'id-\u65e5' } },
+      `b64:${Buffer.from('id-\u65e5').toString('base64')}`,
+    ],
+    [
+      'an accented name, kept as before',
+      '{{LIBRECHAT_USER_NAME}}',
+      { user: createTestUser({ name: 'Jos\u00e9' }) },
+      'Jos\u00e9',
+    ],
+    ['a configured value with a line break', 'made-up-\r\nvalue', {}, 'made-up-value'],
+  ])('can send %s', (_label, template, input, expected) => {
+    expect(sent(template, input)).toBe(expected);
+  });
+
+  it.each([
+    ['http://user@host:1/v1?a=b', 'http://redacted@host:1'],
+    ['https://user@host/v1', 'https://redacted@host'],
+    ['http://user@host:port', 'redacted'],
+    ['https://host/run/@scope/model', 'https://host/run/@scope/model'],
+    ['https://host/v1', 'https://host/v1'],
+  ])('passes on the address %s as %s', (address, expected) => {
+    expect(toSendableAddress(address)).toBe(expected);
+  });
+});
+
+describe('a value that is put into a template', () => {
+  const user = {
+    id: 'person-1',
+    name: 'Ada {{LIBRECHAT_BODY_CONVERSATIONID}}',
+    username: '{{LIBRECHAT_USER_USERNAME}}',
+  };
+  const body = { conversationId: 'convo-1' };
+  const written =
+    '{{LIBRECHAT_BODY_CONVERSATIONID}} {{LIBRECHAT_USER_NAME}} ${MADE_UP_SETTING} {{OTHER}}';
+  const customUserVars = { SAVED: written, OTHER: 'other-value' };
+
+  beforeEach(() => {
+    process.env.MADE_UP_SETTING = 'set-by-the-operator';
+  });
+  afterEach(() => {
+    delete process.env.MADE_UP_SETTING;
+  });
+
+  it('stays as it was saved in every part of a server configuration', () => {
+    const remote = processMCPEnv({
+      options: {
+        type: 'streamable-http',
+        url: 'https://example.com/{{SAVED}}',
+        headers: { 'X-Saved': '{{SAVED}}' },
+        oauth_headers: { 'X-Saved': '{{SAVED}}' },
+        oauth: { scope: '{{SAVED}}' },
+      },
+      user,
+      body,
+      customUserVars,
+    }) as {
+      url: string;
+      headers: Record<string, string>;
+      oauth_headers: Record<string, string>;
+      oauth: { scope: string };
+    };
+    const local = processMCPEnv({
+      options: { type: 'stdio', command: 'node', args: ['{{SAVED}}'], env: { SAVED: '{{SAVED}}' } },
+      user,
+      body,
+      customUserVars,
+    }) as { args: string[]; env: Record<string, string> };
+
+    expect(remote.url).toBe(`https://example.com/${written}`);
+    expect(remote.headers['X-Saved']).toBe(written);
+    expect(remote.oauth_headers['X-Saved']).toBe(written);
+    expect(remote.oauth.scope).toBe(written);
+    expect(local.args).toEqual([written]);
+    expect(local.env.SAVED).toBe(written);
+  });
+
+  it('stays as it is where the template is filled as far as it can be', () => {
+    const headers = resolveHeaders({
+      headers: {
+        'X-Saved': '{{SAVED}}',
+        'X-Name': '{{LIBRECHAT_USER_NAME}}',
+        'X-Username': '{{LIBRECHAT_USER_USERNAME}}',
+        'X-Operator': '${MADE_UP_SETTING} {{LIBRECHAT_BODY_MESSAGEID}};',
+      },
+      user,
+      body,
+      customUserVars,
+      stripUnresolved: true,
+    });
+
+    expect(headers).toEqual({
+      'X-Saved': written,
+      'X-Name': user.name,
+      'X-Username': user.username,
+      'X-Operator': 'set-by-the-operator ;',
+    });
   });
 });

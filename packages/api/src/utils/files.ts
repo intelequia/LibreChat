@@ -2,9 +2,12 @@ import path from 'path';
 import crypto from 'node:crypto';
 import { createReadStream } from 'fs';
 import { readFile, stat } from 'fs/promises';
+import { redactKeys } from '@librechat/data-schemas';
 import type { Response } from 'express';
 import {
+  EmptyExtractedTextError,
   CodeUploadsNotConfiguredError,
+  UnsupportedProviderFileError,
   UnsupportedProviderAudioError,
   UnsupportedTextEncodingError,
 } from '~/files/upload/errors';
@@ -120,8 +123,10 @@ export function resolveUploadErrorMessage(
   redactDetails = false,
 ): string {
   if (
+    error instanceof UnsupportedProviderFileError ||
     error instanceof UnsupportedProviderAudioError ||
     error instanceof UnsupportedTextEncodingError ||
+    error instanceof EmptyExtractedTextError ||
     error instanceof OpenIDReauthRequiredError
   ) {
     return error.message;
@@ -141,20 +146,21 @@ export function resolveUploadErrorMessage(
   if (errorMessage.includes('file_ids')) {
     return redactDetails
       ? `${defaultMessage}: File limit reached`
-      : `${defaultMessage}: ${errorMessage}`;
+      : `${defaultMessage}: ${redactKeys(errorMessage)}`;
   }
 
   if (errorMessage.startsWith(DESTINATION_REJECTION_PREFIX)) {
     for (const [fragment, userMessage] of DESTINATION_REJECTIONS) {
       if (errorMessage.includes(fragment)) {
-        return redactDetails ? userMessage : errorMessage;
+        return redactDetails ? userMessage : redactKeys(errorMessage);
       }
     }
   }
 
   for (const [fragment, userMessage] of USER_FACING_UPLOAD_ERRORS) {
     if (errorMessage.includes(fragment)) {
-      return redactDetails ? userMessage : errorMessage;
+      /** An OCR or speech provider's explanation can carry one of these phrases. */
+      return redactDetails ? userMessage : redactKeys(errorMessage);
     }
   }
 

@@ -2,7 +2,7 @@ import { RecoilRoot } from 'recoil';
 import { createStore, Provider } from 'jotai';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen, waitFor, fireEvent } from '@testing-library/react';
+import { render, screen, waitFor, fireEvent, within } from '@testing-library/react';
 import { eventConnectionsDialogAtom } from '~/components/Events/state';
 import Integrations from '../Integrations';
 
@@ -41,7 +41,7 @@ jest.mock('librechat-data-provider', () => ({
   ...jest.requireActual('librechat-data-provider'),
   dataService: {
     ...jest.requireActual('librechat-data-provider').dataService,
-    getIntegrations: async () => ({ providers: [], accounts: [] }),
+    getIntegrations: async () => mockState.integrations,
     getLangfuseConnection: () => mockHttp.getLangfuseConnection(),
     updateLangfuseConnection: (data: object) => mockHttp.updateLangfuseConnection(data),
     getChannelLinksSummary: () => mockHttp.getChannelLinksSummary(),
@@ -77,6 +77,7 @@ const initial = {
     ],
   } as object,
   access: { read: false, manage: false, use: true } as object,
+  integrations: { providers: [], accounts: [] } as object,
 };
 const mockState: Record<keyof typeof initial, object> = { ...initial };
 
@@ -141,6 +142,65 @@ describe('Integrations', () => {
     expect(await screen.findByText('com_ui_pr_account_not_in_use')).toBeInTheDocument();
   });
 
+  it('says a connected account is not in use when the server offers GitHub no longer', async () => {
+    Object.assign(mockState, {
+      startup: { agentEventsEnabled: false },
+      integrations: {
+        providers: [],
+        accounts: [
+          {
+            id: 'a1',
+            provider: 'github',
+            account: { id: '1', login: 'octocat' },
+            features: { pulls: true, events: false, tools: false },
+            defaults: { pulls: true, events: false, tools: false },
+            status: 'expired',
+          },
+        ],
+      },
+    });
+    renderList();
+    expect(await screen.findByText('com_ui_pr_account_not_in_use')).toBeInTheDocument();
+    expect(
+      screen.queryByText('com_ui_integrations_account_reconnect_needed'),
+    ).not.toBeInTheDocument();
+  });
+
+  it.each([
+    { provider: 'github', name: 'com_ui_pr_provider_github' },
+    { provider: 'gitlab', name: 'com_ui_pr_provider_gitlab' },
+  ])('lists the $provider account by its login once the server knows it', async ({ provider }) => {
+    const startup = { pullRequestsConnect: provider };
+    const pull = { provider, connected: true, configured: true };
+    Object.assign(mockState, { startup, pull: { ...pull, naming: true } });
+    renderList();
+    await screen.findByTestId(`integration-${provider}`);
+    expect(screen.queryByText('mona-lane')).not.toBeInTheDocument();
+    /** The provider was still being asked: the list reads again by itself, then stops. */
+    mockState.pull = { ...pull, account: { login: 'mona-lane' } };
+    expect(await screen.findByText('mona-lane', undefined, { timeout: 3000 })).toBeInTheDocument();
+    const reads = mockHttp.getPullRequestConnection.mock.calls.length;
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    expect(mockHttp.getPullRequestConnection).toHaveBeenCalledTimes(reads);
+  });
+
+  it('keeps an ended sign-in with the connected ones and says it needs a reconnect', async () => {
+    Object.assign(mockState, {
+      startup: { pullRequestsConnect: 'gitlab' },
+      pull: {
+        provider: 'gitlab',
+        connected: false,
+        configured: true,
+        expired: true,
+        account: { login: 'mona-lane' },
+      },
+    });
+    renderList();
+    expect(await screen.findByText('mona-lane')).toBeInTheDocument();
+    expect(screen.getByText('com_ui_integrations_account_reconnect_needed')).toBeInTheDocument();
+    expect(screen.getByTestId('integration-gitlab')).toHaveTextContent('com_ui_manage');
+  });
+
   it('lists no GitHub entry when the deployment offers only Linear', async () => {
     Object.assign(mockState, {
       startup: { agentEventsEnabled: true },
@@ -165,7 +225,13 @@ describe('Integrations', () => {
   it('keeps Slack listed when its workspaces fail to load, so its row can offer Retry', async () => {
     Object.assign(mockState, { slack: new Error('down') });
     renderList();
-    expect(await screen.findByText('com_ui_slack_workspaces_error')).toBeInTheDocument();
+    expect(await screen.findByText('com_ui_slack_workspaces_load_error')).toBeInTheDocument();
+    /* Opening the dialog reads the list again, which must not take the row and dialog away. */
+    const row = screen.getByRole('region', { name: 'com_ui_slack_workspaces_title' });
+    await userEvent.click(within(row).getByRole('button', { name: 'com_ui_manage' }));
+    expect(
+      await screen.findByRole('dialog', { name: 'com_ui_slack_workspaces_title' }),
+    ).toBeInTheDocument();
   });
 
   it('keeps a disabled Discord listed when its stored apps fail to load', async () => {
@@ -206,10 +272,11 @@ describe('Integrations', () => {
     const text = (key: string) => screen.getByText(key);
     const before = (a: HTMLElement, b: HTMLElement) =>
       (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
-    await screen.findByText('octocat');
+    const shared = await screen.findByText(/com_ui_integrations_github_shared_connect.*octocat/);
     const connected = text('com_ui_integrations_connected');
     const available = text('com_ui_integrations_available');
-    for (const key of ['com_ui_pr_provider_github', 'octocat', 'com_ui_events_provider_webhooks']) {
+    expect(before(connected, shared)).toBe(true);
+    for (const key of ['com_ui_pr_provider_github', 'com_ui_events_provider_webhooks']) {
       expect(before(connected, text(key))).toBe(true);
       expect(before(text(key), available)).toBe(true);
     }

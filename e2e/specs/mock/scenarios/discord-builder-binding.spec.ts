@@ -57,8 +57,17 @@ test('recovers into Settings with the keyboard and manages an existing agent bin
       (r) => r.fulfill({ json: { configured: false, canManage: false, workspaces: [] } }),
     );
     await page.route('**/api/agents/' + id + '/channels', (r) => r.fulfill({ json: [] }));
+    const app = {
+      applicationId,
+      revision,
+      name: 'Support',
+      botUserId: '55',
+      publicKey: 'ab'.repeat(32),
+    };
     await page.route('**/api/channels/discord/apps', (r) =>
-      r.fulfill({ json: { applications: [], setup: { oauthCallbackUrl: '/callback' } } }),
+      r.fulfill({
+        json: { applications: installed ? [app] : [], setup: { oauthCallbackUrl: '/callback' } },
+      }),
     );
     await page.route('**/api/channels/discord/guilds**', (r) =>
       r.fulfill({ json: { guilds: installed ? [guild] : [] } }),
@@ -146,7 +155,7 @@ test('recovers into Settings with the keyboard and manages an existing agent bin
     const recovery = first.dialog.getByRole('button', { name: 'Open Discord settings' });
     await recovery.focus();
     await page.keyboard.press('Enter');
-    const settings = page.getByRole('dialog', { name: /Settings/ });
+    const settings = page.getByRole('dialog', { name: /Settings/i });
     await expect(
       settings.getByRole('button', { name: 'Manage Discord applications' }),
     ).toBeVisible();
@@ -174,10 +183,9 @@ test('recovers into Settings with the keyboard and manages an existing agent bin
     if (process.env.E2E_CHANNEL_VISUAL_PREFIX)
       await page.screenshot({ path: process.env.E2E_CHANNEL_VISUAL_PREFIX + '-builder.png' });
     await remove.click();
-    await expect(
-      restored.getByRole('status').filter({ hasText: 'Engineering, channel 789' }),
-    ).toBeVisible();
-    await restored.getByRole('button', { name: 'Confirm', exact: true }).click();
+    const confirm = page.getByRole('alertdialog', { name: 'Remove assignment?', exact: true });
+    await expect(confirm).toContainText('Engineering');
+    await confirm.getByRole('button', { name: 'Remove assignment', exact: true }).click();
     await expect(restored.getByRole('button', { name: /Engineering.*789/ })).toHaveCount(0);
   } finally {
     await cleanupAgent(page, id);

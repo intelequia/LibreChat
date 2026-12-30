@@ -38,7 +38,13 @@ export interface AgentToolLoad
   signal: AbortSignal;
   agent: Pick<
     LoadToolsInput,
-    'tools' | 'model' | 'provider' | 'tool_options' | 'repositoryInstructions'
+    | 'tools'
+    | 'actions'
+    | 'model'
+    | 'provider'
+    | 'tool_options'
+    | 'secret_tools'
+    | 'repositoryInstructions'
   > & { id: string };
 }
 
@@ -68,6 +74,7 @@ export interface AgentRun {
   signal: AbortSignal;
   conversationId?: string | null;
   requestFiles: NonNullable<InitializeAgentParams['requestFiles']>;
+  namedFileIds?: InitializeAgentParams['namedFileIds'];
   /** The skills switch of an agent that is not saved. */
   skillsToggle?: boolean;
   /** The turn is already in flight, so linked prompts are not counted again. */
@@ -132,10 +139,12 @@ export function createToolLoader(
 ): LoadTools {
   return async function loadTools({
     tools,
+    actions,
     model,
     agentId,
     provider,
     tool_options,
+    secret_tools,
     tool_resources,
     repositoryInstructions,
     prefetchRepositoryInstructions,
@@ -144,7 +153,16 @@ export function createToolLoader(
     attachedEnvironmentOptOut,
     accessibleMcpServerNames,
   }) {
-    const agent = { id: agentId, tools, provider, model, tool_options, repositoryInstructions };
+    const agent = {
+      id: agentId,
+      tools,
+      actions,
+      provider,
+      model,
+      tool_options,
+      secret_tools,
+      repositoryInstructions,
+    };
     try {
       return await load({
         agent,
@@ -252,6 +270,7 @@ export async function prepareAgentRun<TAdmitted, TTurn extends RunTurn, TContext
   const shared = {
     signal,
     requestFiles,
+    namedFileIds: run.namedFileIds,
     requestBody,
     conversationId,
     parentMessageId,

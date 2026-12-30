@@ -138,6 +138,9 @@ export type ProvisionState = {
   codeEnvDestinations?: Map<string, string>;
   /** Files that need embedding into the vector DB for file_search */
   vectorDBFiles: TFile[];
+  /** Files the RAG API turned down this turn. Searches run without them and say so; the next
+   *  turn queues them again. */
+  refusedVectorFiles?: Array<{ file: TFile; reason: unknown }>;
   /** Set of file_ids confirmed alive in code env (from staleness check) */
   aliveFileIds: Set<string>;
   /** The active agent's own resource files, which are the only ones provisioned under its
@@ -472,6 +475,7 @@ const computeProvisionState = async ({
   hasEntityEmbeddings,
   legacySearchProbeTimeoutMs = DEFAULT_LEGACY_SEARCH_PROBE_TIMEOUT_MS,
   staleSafeWindowMs,
+  onReadyCodeFile,
 }: {
   req?: TurnCaller;
   attachments: Array<TFile>;
@@ -498,6 +502,7 @@ const computeProvisionState = async ({
   hasEntityEmbeddings?: THasEntityEmbeddings;
   legacySearchProbeTimeoutMs?: number;
   staleSafeWindowMs?: number;
+  onReadyCodeFile?: (file: TFile) => void;
 }): Promise<ProvisionState | undefined> => {
   if (!enabledToolResources || enabledToolResources.size === 0 || attachments.length === 0) {
     return undefined;
@@ -774,7 +779,8 @@ const computeProvisionState = async ({
          * pre-categorization pass marks such a file processed on the strength of the
          * reference it does have, so the processed flag cannot gate this. */
         queueForCodeEnv(file);
-      } else if (!processedResourceFiles.has(`${EToolResources.execute_code}:${file.file_id}`)) {
+      } else {
+        onReadyCodeFile?.(file);
         addFileToResource({
           file,
           resourceType: EToolResources.execute_code,
@@ -862,6 +868,7 @@ export const primeResources = async ({
   codeBridgeWorkerId,
   conversationImageFiles,
   screenConversationImageFiles,
+  onReadyCodeFile,
 }: {
   req?: TurnCaller;
   principal?: Pick<IUser, 'id' | 'role'>;
@@ -914,6 +921,9 @@ export const primeResources = async ({
   /** Applies endpoint and content policies to fallback conversation images against the
    *  remaining shared size budget after current, deferred, and persistent files. */
   screenConversationImageFiles?: (files: Array<TFile>) => Array<TFile>;
+  /** Called for each file whose existing code reference this execution reuses, so nothing
+   *  is queued for it. A caller whose code session starts empty has to hand it over itself. */
+  onReadyCodeFile?: (file: TFile) => void;
 }): Promise<{
   attachments: Array<TFile | undefined> | undefined;
   requestAttachments: Array<TFile | undefined> | undefined;
@@ -1252,6 +1262,7 @@ export const primeResources = async ({
         hasEntityEmbeddings,
         legacySearchProbeTimeoutMs: appConfig?.fileConfig?.legacySearchProbeTimeoutMs,
         staleSafeWindowMs: appConfig?.fileConfig?.codeEnvLivenessSafeWindowMs,
+        onReadyCodeFile,
       });
       return {
         attachments: attachments.length > 0 ? attachments : undefined,
@@ -1326,6 +1337,7 @@ export const primeResources = async ({
       hasEntityEmbeddings,
       legacySearchProbeTimeoutMs: appConfig?.fileConfig?.legacySearchProbeTimeoutMs,
       staleSafeWindowMs: appConfig?.fileConfig?.codeEnvLivenessSafeWindowMs,
+      onReadyCodeFile,
     });
 
     return {

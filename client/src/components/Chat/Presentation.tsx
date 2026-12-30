@@ -1,4 +1,4 @@
-import { Suspense, useCallback, useEffect, useMemo, useRef } from 'react';
+import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import { useAtomValue, useSetAtom } from 'jotai';
 import { EModelEndpoint } from 'librechat-data-provider';
 import { useRecoilValue, useSetRecoilState, useResetRecoilState } from 'recoil';
@@ -181,6 +181,9 @@ export default function Presentation({
 
   useEffect(() => migrateStoredFileDeletions(), []);
 
+  /** `index.html` gives the page the chat's canvas while it loads. From here the chat draws its own. */
+  useLayoutEffect(() => document.documentElement.removeAttribute('data-chat-boot'), []);
+
   /* The deployment's answer about the undocked window, resolved once by the
    * host and handed to the pane. Until the config has actually answered the
    * capability is unknown, and offering the control then would both let a user
@@ -358,6 +361,8 @@ export default function Presentation({
               onClose={closeExhibit}
               onAsk={hasAgent ? askAgent : undefined}
               fileLimit={startupConfig?.exhibitsFileSizeLimit}
+              canMark={startupConfig?.exhibitsMarkup}
+              canNote={startupConfig?.exhibitsNotes}
             />
           </PublicLinksContext.Provider>
         </Suspense>

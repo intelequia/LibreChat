@@ -1,6 +1,14 @@
 import type { ScheduledPause } from '~/agents/hitl/admission';
+import type { GenerationJobMetadata } from '~/types/stream';
 import type { A2AParent } from '~/agents/a2a/child';
-import { isTriggered, readScheduled } from '~/agents/chat/origin';
+import {
+  isTriggered,
+  readTurnKind,
+  readScheduled,
+  isOwnQueuedTurn,
+  isChannelMessage,
+} from '~/agents/chat/origin';
+import { getStartedCodeApprovalMode } from '~/agents/hitl/byom';
 import { resolveScheduledPause } from '~/agents/hitl/admission';
 import { createTriggerExecutionContext } from './context';
 import { findMCPRequestContext } from '~/mcp/request';
@@ -8,6 +16,10 @@ import { canA2AChildAsk } from '~/agents/a2a/child';
 import { grantExecution } from './execution';
 
 type TriggerRequest = Parameters<typeof createTriggerExecutionContext>[0];
+/** A request as a run holds it, whose types allow for one without a user. */
+export type RunRequest = Partial<TriggerRequest>;
+
+const hasUser = (req: RunRequest): req is TriggerRequest => req.user != null;
 
 /**
  * What a request's turn is to an event subscription: the run a delivery started or a resume
@@ -41,13 +53,52 @@ export function waitsUnattended(req?: TriggerRequest): boolean {
  * schedule's or a subscription's run waits for an owner who is not watching, so it is not.
  */
 export function showsApprovalCard(req?: TriggerRequest): boolean {
+  return req != null && !isTriggered(req) && isOwnersTurn(req);
+}
+
+/** Whether no schedule, subscription or grant is behind this request's run. */
+function isOwnersTurn(req: TriggerRequest): boolean {
   return (
-    req != null &&
-    !isTriggered(req) &&
     !waitsUnattended(req) &&
     subscribed(req) == null &&
     grantExecution(findMCPRequestContext(req)) == null
   );
+}
+
+/**
+ * Whether this request's run works under the approval mode its owner chose last in the chat: a
+ * chat turn, or a message they queued. A schedule's, an event's and an agent's message keep the
+ * mode they started with.
+ */
+export function followsModeChoice(req?: TriggerRequest): boolean {
+  if (req == null) return false;
+  return showsApprovalCard(req) || (isOwnQueuedTurn(req) && isOwnersTurn(req));
+}
+
+/** What the job of this request's run records of its mode, for clients and for a resume. */
+export function getStartedCodeApproval(
+  req: TriggerRequest,
+): Pick<GenerationJobMetadata, 'codeApprovalMode' | 'codeApprovalModeSentAt'> {
+  const { codeApprovalMode, codeApprovalModeSentAt: sentAt } = req.body ?? {};
+  return {
+    codeApprovalMode: getStartedCodeApprovalMode(codeApprovalMode),
+    ...(typeof sentAt === 'number' &&
+      isTriggered(req) &&
+      followsModeChoice(req) && { codeApprovalModeSentAt: sentAt }),
+  };
+}
+
+/**
+ * Whether nobody asked for this request's run as it started: a schedule's occurrence, an event,
+ * or a report of work such a run left behind. A message its user queued for later, or sent in
+ * a channel, is asked for, although nobody sees a card for it.
+ */
+export function startedUnasked(req?: RunRequest): boolean {
+  if (req == null) return false;
+  if (!hasUser(req)) return true;
+  if (waitsUnattended(req) || subscribed(req) != null) return true;
+  if (grantExecution(findMCPRequestContext(req)) != null) return true;
+  return isTriggered(req) && readTurnKind(req) !== 'queued' && !isChannelMessage(req);
 }
 
 /**

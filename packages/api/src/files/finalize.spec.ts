@@ -9,7 +9,7 @@ function setup() {
     failedFileIds: ['kept'],
   });
   const removeAgentResourceFilesFromAllAgents = jest.fn().mockResolvedValue(undefined);
-  const logger = { error: jest.fn() };
+  const logger = { error: jest.fn(), warn: jest.fn() };
   const deps = { deleteFiles, removeAgentResourceFilesFromAllAgents, logger };
   return deps;
 }
@@ -102,4 +102,57 @@ it('keeps best-effort agent cleanup failure distinct from confirmed metadata del
     failedFileIds: ['kept'],
   });
   expect(JSON.stringify(deps.logger.error.mock.calls)).not.toContain('private database detail');
+});
+
+it('names the failed files that an upload still holds', async () => {
+  const getClaimedFiles = jest.fn(async () => [
+    { file_id: 'kept', storageOperations: { provisioning: ['old'] } },
+  ]);
+  const result = await finalizeFileDeletion(
+    { ...params, tenantId: 'tenant', settleHours: 24 },
+    { ...setup(), getClaimedFiles },
+  );
+  expect(result).toEqual({
+    deletedFileIds: ['gone'],
+    failedFileIds: ['kept'],
+    lockedFiles: [{ file_id: 'kept' }],
+  });
+  expect(getClaimedFiles).toHaveBeenCalledWith({
+    userId: 'owner',
+    tenantId: 'tenant',
+    fileIds: ['kept'],
+  });
+});
+
+it('does not look for locks when every file was deleted', async () => {
+  const deps = { ...setup(), getClaimedFiles: jest.fn() };
+  deps.deleteFiles.mockResolvedValue({ deletedFileIds: ['gone', 'kept'], failedFileIds: [] });
+  await finalizeFileDeletion(params, deps);
+  expect(deps.getClaimedFiles).not.toHaveBeenCalled();
+});
+
+it('logs which records an administrator has to act on, and why', async () => {
+  const deps = setup();
+  const record = { _id: 'record-1', file_id: 'kept', embedded: true };
+
+  await finalizeFileDeletion(
+    { ...params, deletedFileIds: [], failedFileIds: ['kept'], files: [record], fileConfig: {} },
+    deps,
+  );
+
+  const logged = JSON.stringify(deps.logger.warn.mock.calls);
+  expect(logged).toContain('record-1');
+  expect(logged).toContain('fileConfig.retainedFileCleanup');
+});
+
+it('does not blame the setup for a text record, which has no copies to clean up', async () => {
+  const deps = setup();
+  const record = { file_id: 'kept', embedded: true, source: 'text' };
+
+  const outcome = await finalizeFileDeletion(
+    { ...params, deletedFileIds: [], failedFileIds: ['kept'], files: [record], fileConfig: {} },
+    deps,
+  );
+
+  expect(outcome).not.toHaveProperty('blockedFileIds');
 });

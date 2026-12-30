@@ -5,9 +5,11 @@ import type {
   TMessage,
   EventSubmission,
   PtcToolCallEvent,
+  ToolProgressEvent,
   ArtifactVersionEvent,
   SubagentUpdateEvent,
   SandboxStartingEvent,
+  ToolRatingEvent,
 } from 'librechat-data-provider';
 
 export type StepEvent =
@@ -20,12 +22,14 @@ export type StepEvent =
   | { event: StepEvents.ON_TOOL_PREPARATION; data: Agents.ToolPreparationMarker }
   | { event: StepEvents.ON_RUN_STEP_COMPLETED; data: { result: Agents.ToolEndEvent } }
   | { event: StepEvents.ON_RUN_STEP_CLOSED; data: Agents.RunStepClosedEvent }
+  | { event: StepEvents.ON_TOOL_RATING; data: ToolRatingEvent }
   | { event: StepEvents.ON_SUMMARIZE_START; data: Agents.SummarizeStartEvent }
   | { event: StepEvents.ON_SUMMARIZE_DELTA; data: Agents.SummarizeDeltaEvent }
   | { event: StepEvents.ON_SUMMARIZE_COMPLETE; data: Agents.SummarizeCompleteEvent }
   | { event: StepEvents.ON_SUBAGENT_UPDATE; data: SubagentUpdateEvent }
   | { event: StepEvents.ON_SANDBOX_STARTING; data: SandboxStartingEvent }
   | { event: StepEvents.ON_PTC_TOOL_CALL; data: PtcToolCallEvent }
+  | { event: StepEvents.ON_TOOL_PROGRESS; data: ToolProgressEvent }
   | { event: StepEvents.ON_ARTIFACT_VERSION; data: ArtifactVersionEvent };
 
 /**
@@ -43,6 +47,7 @@ export type StepEffect =
   | { type: 'skill-authored' }
   | { type: 'artifact-version'; event: ArtifactVersionEvent }
   | { type: 'ptc'; event: PtcToolCallEvent; parentMessageId: string }
+  | { type: 'tool-progress'; event: ToolProgressEvent; messageId: string }
   | { type: 'subagent'; invocationKey: string; events: SubagentUpdateEvent[] }
   | { type: 'subagent-index'; conversationId: string };
 
@@ -59,6 +64,8 @@ type PendingSubagent = { parentMessageId: string; events: SubagentUpdateEvent[] 
 export type StreamState = {
   /** Authoritative streaming copy of each response, ahead of the cache while a flush is queued. */
   messages: Map<string, TMessage>;
+  /** Responses whose copy holds a tool call that still waits for a decision. */
+  awaitingDecision: Set<string>;
   /** Latest model response, after the submission placeholder has been replaced. */
   currentResponseId?: string;
   steps: Map<string, Agents.RunStep>;
@@ -82,6 +89,7 @@ export type StreamState = {
 export function createStreamState(): StreamState {
   return {
     messages: new Map(),
+    awaitingDecision: new Set(),
     steps: new Map(),
     toolCallIds: new Map(),
     firstFragmentByCall: new Map(),
@@ -97,6 +105,7 @@ export function createStreamState(): StreamState {
 
 export function resetStreamState(state: StreamState): void {
   state.messages.clear();
+  state.awaitingDecision.clear();
   state.currentResponseId = undefined;
   state.steps.clear();
   state.toolCallIds.clear();

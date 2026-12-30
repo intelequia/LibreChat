@@ -84,7 +84,7 @@ beforeAll(async () => {
 
   mongoServer = await MongoMemoryServer.create();
   const mongoUri = mongoServer.getUri();
-  await mongoose.connect(mongoUri);
+  await mongoose.connect(mongoUri, { autoIndex: false, autoCreate: false });
 
   // Initialize all models
   createModels(mongoose);
@@ -2635,6 +2635,7 @@ describe('ServerConfigsDB', () => {
             'config.oauth.forward_audience_on_refresh': false,
             'config.oauth.send_resource_parameter': false,
             'config.oauth.skip_offline_access_consent_prompt': true,
+            'config.oauth.skip_issuer_check': true,
             'config.oauth.authorization_url':
               'https://auth.example.com/authorize?audience=https%3A%2F%2Fapi.example.com&client=ok',
             'config.oauth.token_url':
@@ -2651,6 +2652,7 @@ describe('ServerConfigsDB', () => {
       expect(result?.oauth?.forward_audience_on_refresh).toBeUndefined();
       expect(result?.oauth?.send_resource_parameter).toBeUndefined();
       expect(result?.oauth?.skip_offline_access_consent_prompt).toBeUndefined();
+      expect(result?.oauth?.skip_issuer_check).toBeUndefined();
     });
   });
 

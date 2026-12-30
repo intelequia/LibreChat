@@ -182,6 +182,7 @@ jest.mock('~/server/services/ApiKeys/grants', () => ({
 jest.mock('~/server/services/Config', () => ({ getAppConfig: jest.fn() }));
 
 jest.mock('@librechat/api', () => ({
+  createToolValueReader: () => jest.fn(),
   createAgentModelHandlers: (deps) =>
     jest.requireActual('@librechat/api').createAgentModelHandlers(deps),
   createRemoteAgentPorts: (wiring) =>
@@ -215,6 +216,7 @@ jest.mock('@librechat/api', () => ({
     jest.requireActual('@librechat/api').createMarketplaceAwareAgentLoader(...args),
   isGranted: (...args) => mockIsGranted(...args),
   createKeyRunRecorder: jest.requireActual('@librechat/api').createKeyRunRecorder,
+  createProcessPresence: jest.requireActual('@librechat/api').createProcessPresence,
   collectModelBoundAgentFiles: (...args) =>
     jest.requireActual('@librechat/api').collectModelBoundAgentFiles(...args),
   projectsAccessFor: () => async () => true,
@@ -1560,7 +1562,7 @@ describe('OpenAIChatCompletionController', () => {
         traceContext: { endpoint: 'agents' },
       }),
     );
-    expect(createSubagentUsageSink).toHaveBeenCalledWith(expect.any(Array));
+    expect(createSubagentUsageSink).toHaveBeenCalledWith(expect.any(Array), undefined);
   });
 
   it('runs a temporary conversation as temporary for Langfuse', async () => {

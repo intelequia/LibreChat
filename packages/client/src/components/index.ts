@@ -41,6 +41,7 @@ export * from './Toast';
 export * from './Tooltip';
 export * from './Pagination';
 export * from './Progress';
+export * from './Stepper';
 export * from './SegmentedMeter';
 export * from './Collapsible';
 export * from './InputOTP';
@@ -69,6 +70,7 @@ export { default as MultiSelect } from './MultiSelect';
 export {
   default as DropdownPopup,
   dropdownItemSpacing,
+  dropdownRowClasses,
   dropdownPanelClasses,
 } from './DropdownPopup';
 export { default as DelayedRender } from './DelayedRender';
@@ -103,4 +105,4 @@ export type {
 } from './DataTable/DataTable.types';
 export { floatingLabel } from './floating';
 
-export { IconMotion } from './IconMotion';
+export { IconMotion, ActionIcon } from './IconMotion';

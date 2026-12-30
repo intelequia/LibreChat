@@ -26,6 +26,7 @@ const {
   sanitizeUserForAuthResponse,
   getAzureResponseEndpoint,
   clearSessionHintCookie,
+  sendReusedOpenIDSession,
   getOpenIDBearerAudiences,
   selectReusableOpenIDBearer,
 } = require('@librechat/api');
@@ -60,7 +61,8 @@ const {
 } = require('~/server/services/OpenIDRefreshRecovery');
 const OpenIDRefreshFlight = require('~/server/services/OpenIDRefreshFlight');
 
-const AUTH_REFRESH_USER_PROJECTION = '-password -__v -totpSecret -backupCodes -federatedTokens';
+const AUTH_REFRESH_USER_PROJECTION =
+  '-password -__v -totpSecret -backupCodes -federatedTokens +agentTriggerDeletionStartedAt';
 const azureEndpoint = getAzureResponseEndpoint(process.env);
 /**
  * Max age (ms) LibreChat reuses a cached OpenID session token before forcing an IdP refresh.
@@ -291,9 +293,11 @@ const refreshController = async (req, res) => {
                   has_access_token: Boolean(reuseSessionTokens?.accessToken),
                   cloudfront_cookies_set: cloudFrontCookiesSet,
                 });
-                return res.status(200).send({
+                return sendReusedOpenIDSession(res, {
+                  userId: reuseUserId,
                   token: reusableSessionToken.token,
-                  user: sanitizeUserForAuthResponse(user, azureEndpoint),
+                  user,
+                  azureEndpoint,
                 });
               });
             },

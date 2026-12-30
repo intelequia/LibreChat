@@ -15,6 +15,7 @@ import {
   CODE_ENVIRONMENT_REQUEST_TIMEOUT_HARD_MAX_MS,
 } from 'librechat-data-provider';
 import type { CodeEnvironmentUserConfigSchema } from 'librechat-data-provider';
+import type { SealedCommandSecrets } from '@librechat/code/secrets';
 import type { WorkspaceEditMatch, WorkspaceEditMatching } from './edits';
 import type { WorkspaceCommandResources } from './resources';
 import type { WorkspaceCommandFailure } from './failure';
@@ -202,6 +203,8 @@ export interface WorkspaceExecuteCommandRequest {
   timeoutMs?: number;
   maxOutputBytes?: number;
   environmentAction?: { name: string; fingerprint: string };
+  /** Values that only the worker can open. Sent only to one that advertises `commandSecrets`. */
+  secrets?: SealedCommandSecrets;
   /** Runs without holding its worktree. Sent only to a worker that advertises the `detached`
    *  command feature, because older workers reject the field; never with `environmentAction`. */
   detached?: true;
@@ -566,6 +569,7 @@ const DURABLE_ERROR_STATUS: Readonly<Record<string, number>> = {
   ASSIGNMENT_NOT_FOUND: 409,
   REQUEST_CONFLICT: 409,
   FILE_EXISTS: 409,
+  SECRETS_UNAVAILABLE: 409,
   EDIT_CONFLICT: 409,
   SEARCH_TIMEOUT: 504,
   LIST_TIMEOUT: 504,
@@ -711,6 +715,29 @@ export function workspaceErrorKind(error: unknown): ToolErrorKind | undefined {
     code.startsWith('WORKER_') ||
     code.endsWith('_UNAVAILABLE')
     ? 'environment'
+    : undefined;
+}
+
+const NOT_STARTED_CODES: ReadonlySet<string> = new Set([
+  'WORKSPACE_QUARANTINED',
+  'WORKER_OFFLINE',
+  'WORKER_BUSY',
+  'WORKER_QUEUE_FULL',
+  'WORKER_UNAUTHORIZED',
+]);
+
+/** What a workspace failure says about the call, when it says more than that it failed. */
+export function workspaceCause(error: unknown): 'timeout' | 'unstarted' | undefined {
+  if (!(error instanceof WorkspaceToolHttpError)) return undefined;
+  const { reason, upstreamStatus, upstreamBody, upstreamBodyTruncated, upstreamCode } = error;
+  if (reason === 'timeout') return 'timeout';
+  if (reason === 'insufficient_time' || reason === 'generation_lease_unavailable') {
+    return 'unstarted';
+  }
+  return reason === 'rejected' &&
+    (getWorkspaceAdmissionRejection(upstreamStatus, upstreamBody, upstreamBodyTruncated) != null ||
+      (upstreamCode != null && NOT_STARTED_CODES.has(upstreamCode)))
+    ? 'unstarted'
     : undefined;
 }
 
@@ -1571,8 +1598,13 @@ export async function executeWorkspaceTool({
   requestId,
   resumeRequestId,
   synchronousCommandFallback,
+  sealSecrets,
 }: {
   baseURL: string;
+  /** Seals the values for a command as it is sent, after its lane is known. */
+  sealSecrets?: (
+    request: WorkspaceExecuteCommandRequest & { worktree?: string },
+  ) => Promise<SealedCommandSecrets | null>;
   /** Fresh idempotency key. Use resumeRequestId for a previously accepted invocation. */
   requestId?: string;
   resumeRequestId?: string;
@@ -1639,6 +1671,11 @@ export async function executeWorkspaceTool({
   const policy = parsedPolicy.data;
   const lane = linkedWorktrees === true ? toLinkedWorktreeRequest(request) : undefined;
   let wireRequest: WorkspaceToolRequest = lane?.request ?? request;
+  /** Once for all attempts: they carry the same request, and a worker accepts one form for each. */
+  if (sealSecrets && wireRequest.operation === 'execute_command' && resumeRequestId === undefined) {
+    const secrets = await sealSecrets(wireRequest);
+    if (secrets) wireRequest = { ...wireRequest, secrets };
+  }
   const resultFeatureHeaders =
     wireRequest.operation === 'execute_command' ? COMMAND_RESULT_FEATURE_HEADERS : {};
   let executionBudgetMs = getWorkspaceExecutionBudgetMs(wireRequest);

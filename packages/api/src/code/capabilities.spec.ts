@@ -1,13 +1,16 @@
 import { ErrorTypes } from 'librechat-data-provider';
 import type { AppConfig } from '@librechat/data-schemas';
 import type { CodeExecutionContext, CodeEnvironmentConfig } from '~/agents/execution';
+import type { RunSecrets } from '~/agents/host/context';
 import {
+  createWorkerStatusReader,
   CodeWorkspaceSelectionError,
   isNativeSandboxProfile,
   resolveCodeExecutionWorkspaceContext,
   supportsProgrammaticCodeExecution,
 } from './capabilities';
 import { requiresCodeWorkspaceCapabilities } from '~/agents/tools';
+import { withRunTicket } from '~/agents/host/context';
 
 const context: CodeExecutionContext = {
   baseUrl: 'https://bridge.example',
@@ -42,6 +45,86 @@ const deploymentConfig = {
   endpoints: { agents: { statefulCodeSessions: { environments: [environments[1]] } } },
 } as AppConfig;
 const getAppConfig = jest.fn(async () => deploymentConfig);
+
+describe('a run that was handed over', () => {
+  const question = { environmentId: 'personal', workerId: 'worker', baseUrl: context.baseUrl };
+  const answer = (over: object = {}) =>
+    new Response(
+      JSON.stringify({
+        protocolVersion: 1,
+        workerId: 'worker',
+        online: true,
+        ready: true,
+        leaseExpiresInMs: 45_000,
+        capabilities: { statefulWorkspace: true, sandboxProfile: 'native-srt', runtimes: ['bash'] },
+        ...over,
+      }),
+    );
+  afterEach(() => {
+    delete process.env.TEST_CODE_CAPABILITY_TOKEN;
+    jest.restoreAllMocks();
+  });
+
+  it('has the web process ask the bridge, without the token and the configuration', async () => {
+    const fetchSpy = jest.spyOn(globalThis, 'fetch');
+    const load = jest.fn(getAppConfig);
+    const worker = jest.fn<Promise<{ status: 'ready' } | null>, unknown[]>();
+    const secrets = { worker } as unknown as RunSecrets;
+    const isSupported = () =>
+      withRunTicket(
+        'ticket',
+        () => supportsProgrammaticCodeExecution(context, environments, load),
+        { secrets },
+      );
+    const ready = { status: 'ready' as const, statefulWorkspace: true, runtimes: ['bash'] };
+    worker.mockResolvedValueOnce(ready);
+    await expect(isSupported()).resolves.toBe(true);
+    expect(worker).toHaveBeenCalledWith(expect.objectContaining(question));
+    worker.mockResolvedValueOnce(null);
+    await expect(isSupported()).resolves.toBe(false);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(load).not.toHaveBeenCalled();
+  });
+
+  it("is told the state of a worker of its user, with the operator's token", async () => {
+    process.env.TEST_CODE_CAPABILITY_TOKEN = 'handed-over-token';
+    const fetchSpy = jest.spyOn(globalThis, 'fetch').mockResolvedValue(answer());
+    const read = createWorkerStatusReader(getAppConfig);
+    await expect(read(question, environments)).resolves.toMatchObject({
+      status: 'ready',
+      runtimes: ['bash'],
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(fetchSpy).toHaveBeenCalledWith(
+      'https://bridge.example/bridge/workers/worker/status',
+      expect.objectContaining({ headers: { Authorization: 'Bearer handed-over-token' } }),
+    );
+  });
+
+  it.each([
+    ['a worker of someone else', { workerId: 'other' }],
+    ['an environment of someone else', { environmentId: 'other' }],
+    ["an address that is not the operator's", { baseUrl: 'https://elsewhere.example' }],
+  ])('is told nothing about %s', async (_what, over) => {
+    process.env.TEST_CODE_CAPABILITY_TOKEN = 'refused-token';
+    const fetchSpy = jest.spyOn(globalThis, 'fetch');
+    const read = createWorkerStatusReader(getAppConfig);
+    await expect(read({ ...question, ...over }, environments)).resolves.toBeNull();
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('is told nothing where the bridge refuses, and fails where the settings cannot be read', async () => {
+    process.env.TEST_CODE_CAPABILITY_TOKEN = 'refusing-token';
+    jest.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('', { status: 403 }));
+    await expect(
+      createWorkerStatusReader(getAppConfig)(question, environments),
+    ).resolves.toBeNull();
+    const broken = createWorkerStatusReader(async () => {
+      throw new Error('database');
+    });
+    await expect(broken(question, environments)).rejects.toThrow('database');
+  });
+});
 
 describe('supportsProgrammaticCodeExecution', () => {
   beforeEach(() => {
@@ -590,6 +673,29 @@ describe('resolveCodeExecutionWorkspaceContext', () => {
 
       expect(resolved.codeWorkspace?.workspaceId).toBe('docs');
       expect(resolved.codeWorkspace?.detachedCommands).toBe(detached ? true : undefined);
+    },
+  );
+
+  it.each([
+    { version: 1, configured: undefined, expected: true },
+    { version: 1, configured: false, expected: undefined },
+    { version: undefined, configured: true, expected: undefined },
+  ])(
+    'allows secrets for commands only when advertised and not opted out: version $version, commandSecrets=$configured',
+    async ({ version, configured, expected }) => {
+      const body = await workspaceStatus([{ id: 'docs' }]).json();
+      if (version) {
+        body.capabilities.workspaceTools.commandSecrets = { version, publicKey: 'A'.repeat(43) };
+      }
+      jest.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json(body));
+      const workspaces = { allowCheckoutSelection: false, commandSecrets: configured };
+      const resolved = await resolveCodeExecutionWorkspaceContext({
+        context: { ...context, codeEnvironmentConfigSchema: { workspaces } },
+        requestedSelections: [{ environmentId: 'personal', workspaceId: 'docs' }],
+        environments,
+        getAppConfig,
+      });
+      expect(resolved.codeWorkspace?.commandSecrets).toBe(expected);
     },
   );
 

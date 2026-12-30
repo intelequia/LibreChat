@@ -3,6 +3,8 @@ import type {
   IArtifact,
   IArtifactBlob,
   IArtifactLink,
+  IArtifactMarkup,
+  IArtifactNote,
   IArtifactReport,
   IArtifactConsent,
   IArtifactVersion,
@@ -11,6 +13,8 @@ import {
   artifactSchema,
   artifactBlobSchema,
   artifactLinkSchema,
+  artifactMarkupSchema,
+  artifactNoteSchema,
   artifactReportSchema,
   artifactConsentSchema,
   artifactVersionSchema,
@@ -49,6 +53,24 @@ export function createArtifactConsentModel(
   return (
     mongoose.models.ArtifactConsent ||
     mongoose.model<IArtifactConsent>('ArtifactConsent', artifactConsentSchema)
+  );
+}
+
+export function createArtifactMarkupModel(
+  mongoose: typeof import('mongoose'),
+): Model<IArtifactMarkup> {
+  applyTenantIsolation(artifactMarkupSchema);
+  return (
+    mongoose.models.ArtifactMarkup ||
+    mongoose.model<IArtifactMarkup>('ArtifactMarkup', artifactMarkupSchema)
+  );
+}
+
+export function createArtifactNoteModel(mongoose: typeof import('mongoose')): Model<IArtifactNote> {
+  applyTenantIsolation(artifactNoteSchema);
+  return (
+    mongoose.models.ArtifactNote ||
+    mongoose.model<IArtifactNote>('ArtifactNote', artifactNoteSchema)
   );
 }
 

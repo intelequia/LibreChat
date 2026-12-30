@@ -13,13 +13,16 @@ import type { TranslationKeys } from '~/hooks/useLocalize';
 import type { AgentForm, ExtendedFile } from '~/common';
 import type { MemoryChoice } from '../../items/memory';
 import type { BuiltinId } from '../../items/types';
+import Choices, { useToolSecrets } from '~/components/Secrets/Choices';
 import { getMemoryChoice, getMemoryFields } from '../../items/memory';
 import OrchestrationHub from '../../../Advanced/OrchestrationHub';
 import { replaceOtherArtifacts } from '../../items/mutations';
 import { useVerifyAgentToolAuth } from '~/data-provider';
+import CodingSecrets from '~/components/Secrets/Coding';
 import CodeBackground from '../../../Code/Background';
 import CodeSettings from '../../../Code/Settings';
 import SearchAction from '../../../Search/Action';
+import AutomationLimits from './AutomationLimits';
 import FileContext from '../../../FileContext';
 import FileSearch from '../../../FileSearch';
 import CodeFiles from '../../../Code/Files';
@@ -141,8 +144,6 @@ function MemoryUse({ value, onChange }: MemoryUseProps) {
       )}
       <ChoiceCards
         aria-labelledby={titleId}
-        /* Three descriptions side by side do not fit a phone. */
-        className="max-sm:grid-flow-row"
         value={value ?? ''}
         onChange={(next) => {
           if (isMemoryChoice(next)) onChange(next);
@@ -209,16 +210,23 @@ function MemoryPlace({ value, onChange }: MemoryPlaceProps) {
   );
 }
 
-function WebSearchConfig() {
+function WebSearchConfig({ agentId, onUse }: { agentId: string; onUse: () => void }) {
   const { data } = useVerifyAgentToolAuth({ toolId: Tools.web_search }, { retry: 1 });
+  /** With a secret of the agent, nobody's own keys are used. */
+  const { isUsed } = useToolSecrets(agentId, Tools.web_search);
   return (
-    <SearchAction
-      authTypes={data?.authTypes}
-      isToolAuthenticated={data?.authenticated}
-      searchProvider={data?.searchProvider}
-      scraperProvider={data?.scraperProvider}
-      rerankerType={data?.rerankerType}
-    />
+    <div className="flex flex-col gap-5">
+      {!isUsed && (
+        <SearchAction
+          authTypes={data?.authTypes}
+          isToolAuthenticated={data?.authenticated}
+          searchProvider={data?.searchProvider}
+          scraperProvider={data?.scraperProvider}
+          rerankerType={data?.rerankerType}
+        />
+      )}
+      <Choices agentId={agentId} toolKey={Tools.web_search} onUse={onUse} />
+    </div>
   );
 }
 
@@ -250,10 +258,16 @@ export default function BuiltinSection({
         <CodeSettings />
         <CodeBackground />
         <CodeFiles agent_id={agentId} files={codeFiles} />
+        <CodingSecrets agentId={agentId} />
       </div>
     );
   } else if (builtinId === 'web_search') {
-    body = <WebSearchConfig />;
+    body = (
+      <WebSearchConfig
+        agentId={agentId}
+        onUse={() => setValue(AgentCapabilities.web_search, true, { shouldDirty: true })}
+      />
+    );
   } else if (builtinId === 'file_search') {
     body = <FileSearch agent_id={agentId} files={knowledgeFiles} showHeader={false} />;
   } else if (builtinId === 'artifacts') {
@@ -273,6 +287,10 @@ export default function BuiltinSection({
         }}
       />
     );
+  } else if (builtinId === 'schedule') {
+    body = <AutomationLimits capability={AgentCapabilities.schedule} />;
+  } else if (builtinId === 'subscribe') {
+    body = <AutomationLimits capability={AgentCapabilities.subscribe} />;
   } else if (builtinId === 'context') {
     body = <FileContext agent_id={agentId} files={contextFiles} showHeader={false} />;
   } else if (builtinId === 'memory') {

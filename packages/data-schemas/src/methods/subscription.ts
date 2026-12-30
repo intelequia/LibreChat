@@ -11,13 +11,15 @@ import type { SubscriptionRecord } from '~/models/subscription';
 import type { DuplicateKeyError } from './triggerRun';
 import { SUBSCRIPTION_SLOT_INDEX, createAgentEventSubscriptionModel } from '~/models/subscription';
 import { tenantPartitionFilter } from '~/models/plugins/tenantIsolation';
+import { createAgentEventConnectionModel } from '~/models/connection';
 import { createAgentEventWatchModel } from '~/models/watch';
 import { createChannelIndexGate } from './channelIndexes';
 import { runAsSystem } from '~/config/tenantContext';
 import { unchangedRunGrant } from './runGrant';
+import { endWaitingRuns } from './waitingRuns';
 import { DUPLICATE_KEY } from './triggerRun';
 
-/** What an owner may edit. The connection and the agent are fixed when it is created. */
+/** What an owner may edit. Replacing a removed connection is handled separately. */
 const EDITABLE = [
   'events',
   'filters',
@@ -60,23 +62,35 @@ export interface SubscriptionRenewal {
  */
 export type SubscriptionWrite =
   | { ok: true; value: Subscription }
-  | { ok: false; error: { code: 'missing' | 'conflict' } };
+  | { ok: false; error: { code: 'missing' | 'conflict' | 'occupied' } };
 
 export type Subscriptions = {
   /** Stores a subscription without admission, for internal callers. */
   create: (owner: string, draft: SubscriptionDraft) => Promise<Subscription>;
-  /** Admits a new subscription in the caller's tenant, or returns 'limit'. */
+  /**
+   * Admits a new subscription in the caller's tenant, or returns 'limit'. A `grant` its owner
+   * made with it is stored in the same insert.
+   */
   createWithSlot: (
     owner: string,
     draft: SubscriptionDraft,
     max: number,
+    grant?: RunGrant<SubscriptionIdentity>,
   ) => Promise<Subscription | 'limit'>;
+  /**
+   * The subscription the `subscribe` tool's watches run under for this owner, agent and
+   * connection: the one it made before, whatever the owner did with it since, or `draft`
+   * stored as it. 'limit' when the owner may hold no more subscriptions. The draft's `cap` is
+   * applied to one the owner never edited, and only ever lowers one they did.
+   */
+  adopt: (owner: string, draft: SubscriptionDraft, max: number) => Promise<Subscription | 'limit'>;
   /**
    * A subscription by id, or `null` when there is none. With an owner, only that owner's.
    */
   get: (id: string, owner?: string) => Promise<Subscription | null>;
+  watched(id: string, owner: string): Promise<string[]>;
   /** An owner's subscriptions, for one agent or for all, most recently edited first. */
-  list: (owner: string, agentId?: string) => Promise<Subscription[]>;
+  list: (owner: string, agentId?: string, includeConnections?: boolean) => Promise<Subscription[]>;
   /**
    * Applies an owner's edit and moves the revision forward by one. Given the revision the
    * edit was made from, it is refused when the stored one has moved since.
@@ -93,6 +107,7 @@ export type Subscriptions = {
     patch: SubscriptionPatch,
     expected?: number,
     renewal?: SubscriptionRenewal,
+    previousConnection?: string,
   ) => Promise<SubscriptionWrite>;
   /** Deletes an owner's subscription and its watches; `false` when the owner had none by that id. */
   remove: (id: string, owner: string) => Promise<boolean>;
@@ -102,7 +117,8 @@ export type Subscriptions = {
    * The enabled subscriptions on a connection that listen for an event type. It reads the
    * connection's own tenant whatever scope the caller is in, because a delivery arrives
    * before any tenant is in scope, and so that a subscription naming another tenant's
-   * connection is never matched to that connection's deliveries.
+   * connection is never matched to that connection's deliveries. One the `subscribe` tool made
+   * is left out while it starts no chats of its own: only its watches can bring it an event.
    */
   match: (
     connection: Pick<Connection, 'id' | 'tenantId'>,
@@ -182,6 +198,7 @@ function view(row: SubscriptionRecord): Subscription {
     ...(row.chatProjectId != null && { chatProjectId: row.chatProjectId }),
     enabled: row.enabled,
     watch: row.watch === true,
+    ...(row.madeBy != null && { madeBy: row.madeBy }),
     revision: row.revision,
     ...(row.suspended != null && {
       suspended: {
@@ -215,7 +232,11 @@ export function createSubscriptions(mongoose: typeof import('mongoose')): Subscr
     owner: string,
     draft: SubscriptionDraft,
     slot?: number,
+    grant?: RunGrant<SubscriptionIdentity>,
   ): Promise<Subscription> {
+    // A consent names the subscription it is for, which has no id before this.
+    if (grant && (grant.scheduleRevision !== 0 || grant.consents.length > 0))
+      throw new Error('A grant stored with a new subscription must be for its first revision');
     const doc = await Model.create({
       id: `sub_${randomUUID()}`,
       user: owner,
@@ -237,7 +258,9 @@ export function createSubscriptions(mongoose: typeof import('mongoose')): Subscr
       chatProjectId: draft.chatProjectId,
       enabled: draft.enabled,
       watch: draft.watch === true,
+      madeBy: draft.madeBy,
       revision: 0,
+      ...(grant && { grant: subscriptionEnrollmentSchema.parse(grant) }),
     });
     return view(doc.toObject());
   }
@@ -251,6 +274,7 @@ export function createSubscriptions(mongoose: typeof import('mongoose')): Subscr
     owner: string,
     draft: SubscriptionDraft,
     max: number,
+    grant?: RunGrant<SubscriptionIdentity>,
   ): Promise<Subscription | 'limit'> {
     if (max === 0) return 'limit';
     const filter = { user: owner, ...tenantPartitionFilter('Subscription admission') };
@@ -279,7 +303,7 @@ export function createSubscriptions(mongoose: typeof import('mongoose')): Subscr
       while (taken.has(slot)) slot++;
       if (slot >= end) return 'limit';
       try {
-        return await insert(owner, draft, slot);
+        return await insert(owner, draft, slot, grant);
       } catch (error) {
         const conflict = error as DuplicateKeyError;
         if (conflict?.code !== DUPLICATE_KEY) throw error;
@@ -295,19 +319,103 @@ export function createSubscriptions(mongoose: typeof import('mongoose')): Subscr
     return 'limit';
   }
 
+  async function adopt(
+    owner: string,
+    draft: SubscriptionDraft,
+    max: number,
+  ): Promise<Subscription | 'limit'> {
+    const made = {
+      user: owner,
+      agentId: draft.agentId,
+      connection: draft.connection,
+      madeBy: 'agent' as const,
+    };
+    const held = async (): Promise<Subscription | null> => {
+      const row = await Model.findOne(made).lean<SubscriptionRecord>();
+      if (row == null) return null;
+      const wanted = draft.cap?.perHour;
+      const current = row.cap?.perHour;
+      const stands =
+        row.revision === 0
+          ? wanted === current
+          : wanted == null || (current != null && current <= wanted);
+      if (stands) return view(row);
+      // Not an edit of the owner's, so the revision stays, and with it the events already
+      // queued. An edit made meanwhile wins: the filter then finds nothing to write.
+      const updated = await Model.findOneAndUpdate(
+        { ...made, revision: row.revision },
+        wanted == null ? { $unset: { cap: 1 } } : { $set: { cap: { perHour: wanted } } },
+        { returnDocument: 'after', runValidators: true },
+      ).lean<SubscriptionRecord>();
+      return view(updated ?? row);
+    };
+    const existing = await held();
+    if (existing != null) return existing;
+    try {
+      return await createWithSlot(owner, { ...draft, madeBy: 'agent' }, max);
+    } catch (error) {
+      if ((error as DuplicateKeyError)?.code !== DUPLICATE_KEY) throw error;
+      // Another call made it first.
+      const raced = await held();
+      if (raced == null) throw error;
+      return raced;
+    }
+  }
+
+  // The replacement and its source are committed in the same revision. A crash
+  // between writes is repaired by the next owner read or webhook reconciliation.
+  async function relink(row: SubscriptionRecord) {
+    if (!row.previousConnection) return;
+    const { id, user, connection, previousConnection } = row;
+    await Watches.updateMany(
+      { subscription: id, user, connection: previousConnection, expiresAt: { $gt: new Date() } },
+      { $set: { connection } },
+    );
+    await createAgentEventConnectionModel(mongoose).updateOne(
+      { id: connection, kind: 'github_token' },
+      { $inc: { desired: 1 } },
+    );
+    await Model.updateOne(
+      { id, user, connection, previousConnection },
+      { $unset: { previousConnection: 1 } },
+    );
+  }
+
   async function get(id: string, owner?: string): Promise<Subscription | null> {
     const row = await Model.findOne({
       id,
       ...(owner != null && { user: owner }),
     }).lean<SubscriptionRecord>();
+    if (row?.previousConnection) await relink(row);
     return row == null ? null : view(row);
   }
 
-  async function list(owner: string, agentId?: string): Promise<Subscription[]> {
+  async function list(
+    owner: string,
+    agentId?: string,
+    includeConnections = false,
+  ): Promise<Subscription[]> {
     const rows = await Model.find({ user: owner, ...(agentId != null && { agentId }) })
       .sort({ updatedAt: -1 })
       .lean<SubscriptionRecord[]>();
-    return rows.map(view);
+    if (!includeConnections) return rows.map(view);
+    for (const row of rows) if (row.previousConnection) await relink(row);
+    const candidates = rows.filter((row) =>
+      row.events.some((event) => event.startsWith('github.')),
+    );
+    if (!candidates.length) return rows.map(view);
+    const held = await createAgentEventConnectionModel(mongoose).distinct('id', {
+      id: { $in: candidates.map((row) => row.connection) },
+      removing: { $ne: true },
+    });
+    const removed = new Set(candidates.map((row) => row.connection));
+    for (const id of held) removed.delete(id);
+    // Reply actions require a GitHub App installation. A personal token cannot replace it.
+    return rows.map((row) =>
+      removed.has(row.connection) && !row.after?.some((action) => action.kind === 'reply')
+        ? { ...view(row), connectionRemoved: true }
+        : view(row),
+    );
   }
 
   async function update(
@@ -316,11 +424,18 @@ export function createSubscriptions(mongoose: typeof import('mongoose')): Subscr
     patch: SubscriptionPatch,
     expected?: number,
     renewal?: SubscriptionRenewal,
+    previousConnection?: string,
   ): Promise<SubscriptionWrite> {
     if (renewal && (expected == null || renewal.enrollment.scheduleRevision !== expected + 1))
       throw new Error('A renewed grant must be for the revision its edit makes');
     const set: Record<string, unknown> = {};
     const unset: Record<string, 1> = {};
+    if (patch.replacement != null) {
+      if (expected == null || !previousConnection)
+        throw new Error('Replacing a connection requires its source and revision');
+      set.previousConnection = previousConnection;
+      set.connection = patch.replacement;
+    }
     for (const field of EDITABLE) {
       const value = patch[field];
       if (value === null) unset[field] = 1;
@@ -339,7 +454,15 @@ export function createSubscriptions(mongoose: typeof import('mongoose')): Subscr
     }
     if (renewal) set.grant = subscriptionEnrollmentSchema.parse(renewal.enrollment);
     const mine = { id, user: owner };
-    const fenced = { ...mine, ...(expected !== undefined && { revision: expected }) };
+    const fenced = {
+      ...mine,
+      ...(expected !== undefined && { revision: expected }),
+      // Never replace a second time until the prior move has committed its watches.
+      ...(patch.replacement != null && {
+        connection: previousConnection,
+        previousConnection: null,
+      }),
+    };
     const write = (holds: Record<string, unknown>, along: Record<string, 1>) =>
       Model.findOneAndUpdate(
         { ...fenced, ...holds },
@@ -351,11 +474,25 @@ export function createSubscriptions(mongoose: typeof import('mongoose')): Subscr
     // one already left behind stays behind. Two writes, because a path that is not there
     // cannot be moved: the first matches only a subscription that holds a grant. A grant
     // stored between the two is left one revision behind, and so allows nothing.
-    const row = activation
-      ? ((await write({ grant: { $exists: true } }, { 'grant.scheduleRevision': 1 })) ??
-        (await write({}, {})))
-      : await write(renewal ? unchangedRunGrant(renewal.basis, 'grant') : {}, {});
-    if (row != null) return { ok: true, value: view(row) };
+    let row;
+    try {
+      row = activation
+        ? ((await write({ grant: { $exists: true } }, { 'grant.scheduleRevision': 1 })) ??
+          (await write({}, {})))
+        : await write(renewal ? unchangedRunGrant(renewal.basis, 'grant') : {}, {});
+    } catch (error) {
+      // Only one agent-made trigger per owner, agent and connection.
+      if (patch.replacement != null && (error as DuplicateKeyError)?.code === DUPLICATE_KEY)
+        return { ok: false, error: { code: 'occupied' } };
+      throw error;
+    }
+    if (row != null) {
+      const { revision, enabled } = row;
+      const code = enabled ? 'START_CHANGED' : 'START_OFF';
+      await endWaitingRuns(mongoose, { user: owner, source: id, before: revision }, code);
+      if (row.previousConnection) await relink(row);
+      return { ok: true, value: view(row) };
+    }
     // Nothing matched: the owner has no such subscription, or its revision has moved.
     const exists = await Model.exists(mine);
     return { ok: false, error: { code: exists == null ? 'missing' : 'conflict' } };
@@ -364,8 +501,10 @@ export function createSubscriptions(mongoose: typeof import('mongoose')): Subscr
   async function remove(id: string, owner: string): Promise<boolean> {
     const { deletedCount } = await Model.deleteOne({ id, user: owner });
     // Its watches follow pull requests under its grant; without it they can continue nothing.
-    if (deletedCount === 1) await Watches.deleteMany({ subscription: id, user: owner });
-    return deletedCount === 1;
+    if (deletedCount !== 1) return false;
+    await Watches.deleteMany({ subscription: id, user: owner });
+    await endWaitingRuns(mongoose, { user: owner, source: id }, 'START_OFF');
+    return true;
   }
 
   async function purge(owner: string): Promise<number> {
@@ -385,6 +524,7 @@ export function createSubscriptions(mongoose: typeof import('mongoose')): Subscr
         connection: connection.id,
         enabled: true,
         events: event,
+        $nor: [{ madeBy: 'agent', 'group.only': true }],
         ...(connection.tenantId
           ? { tenantId: connection.tenantId }
           : tenantPartitionFilter('Subscription match')),
@@ -415,6 +555,7 @@ export function createSubscriptions(mongoose: typeof import('mongoose')): Subscr
           ? { tenantId: connection.tenantId }
           : tenantPartitionFilter('Subscription listening')),
       }).lean<SubscriptionRecord[]>();
+      for (const row of rows) if (row.previousConnection) await relink(row);
       return rows.map(view);
     });
   }
@@ -515,15 +656,18 @@ export function createSubscriptions(mongoose: typeof import('mongoose')): Subscr
     // the last count of, is turned off, so it happens once.
     const row = await Model.findOne(
       { ...mine, enabled: true, counted: run.key },
-      { failures: 1 },
-    ).lean<Pick<SubscriptionRecord, 'failures'>>();
+      { failures: 1, revision: 1 },
+    ).lean<Pick<SubscriptionRecord, 'failures' | 'revision'>>();
     const failures = row?.failures ?? 0;
-    if (failures < threshold) return { suspended: false };
+    if (row == null || failures < threshold) return { suspended: false };
     const { modifiedCount } = await Model.updateOne(
       { ...mine, enabled: true, counted: run.key, failures },
       { $set: { enabled: false, suspended: { reason: 'failures', at, failures } } },
     );
-    return { suspended: modifiedCount === 1 };
+    if (modifiedCount !== 1) return { suspended: false };
+    const before = row.revision + 1;
+    await endWaitingRuns(mongoose, { user: owner, source: id, before }, 'START_OFF');
+    return { suspended: true };
   }
 
   async function count(connection: Pick<Connection, 'id' | 'tenantId'>): Promise<number> {
@@ -540,8 +684,15 @@ export function createSubscriptions(mongoose: typeof import('mongoose')): Subscr
   return {
     create,
     createWithSlot,
+    adopt,
     get,
     list,
+    watched: (id, owner) =>
+      Watches.distinct('label', {
+        subscription: id,
+        user: owner,
+        expiresAt: { $gt: new Date() },
+      }).exec(),
     update,
     remove,
     purge,

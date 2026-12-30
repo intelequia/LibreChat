@@ -1,6 +1,7 @@
 import { useMemo, useRef, useState, useCallback, useEffect } from 'react';
 import copy from 'copy-to-clipboard';
 import { cn, Button, useLocalize } from '@librechat/client';
+import { parseCommandOutput } from 'librechat-data-provider';
 import type { TAttachment, PartMetadata } from 'librechat-data-provider';
 import type { CSSProperties } from 'react';
 import { toolPanelSpacingClassName, useToolContentPending } from '../../react/parts/disclosure';
@@ -8,9 +9,9 @@ import { parseBackgroundHandle, splitBackgroundAttachments } from '../../core/pa
 import { parseJsonField, areToolCallArgsComplete } from '../../core/parts/parseJsonField';
 import { NAV_CLEARANCE, PANE_COPY_REVEAL, TOOL_ROW_CLASSES } from './rows';
 import useFollowScroll from '../../react/parts/useFollowScroll';
-import { parseCommandOutput } from '../../core/parts/command';
 import CommandTime, { useCommandClock } from './CommandTime';
 import { useToolCallIntent } from '../../react/parts/intent';
+import { usePanelChoice } from '../../react/parts/panel';
 import { useMessagePartsHost } from '../../react/host';
 import useToolCallState from './useToolCallState';
 import useLazyHighlight from './useLazyHighlight';
@@ -21,6 +22,7 @@ import ProgressText from './ProgressText';
 import PtcToolTrace from './PtcToolTrace';
 import BareStatus from './BareStatus';
 import CopyButton from './CopyButton';
+import { RowNote } from './rating';
 import LangIcon from './LangIcon';
 
 /** The SDK's sandbox executors emit this line in place of empty stdout. */
@@ -60,7 +62,7 @@ export default function BashCall({
   stepId?: string;
 }): React.JSX.Element {
   const localize = useLocalize();
-  const [showTimeoutDetails, setShowTimeoutDetails] = useState(false);
+  const [showTimeoutDetails, setShowTimeoutDetails] = usePanelChoice('timeout');
   const command = useMemo(() => parseJsonField(args, commandField), [args, commandField]);
   const isWritingCommand = !command || !areToolCallArgsComplete(args);
   const { useSandboxStarting } = useMessagePartsHost();
@@ -78,6 +80,9 @@ export default function BashCall({
   const verdict = (() => {
     if (result?.timedOut === true) {
       return localize('com_ui_command_timed_out');
+    }
+    if (result?.outOfMemory === true) {
+      return localize('com_ui_command_out_of_memory');
     }
     if (result?.signal != null) {
       return localize('com_ui_command_terminated', { 0: result.signal });
@@ -233,6 +238,7 @@ export default function BashCall({
           />
         </div>
       )}
+      <RowNote open={showCode && phase === 'completed'} />
       <div
         className="tool-call-expand"
         style={
@@ -315,7 +321,6 @@ export default function BashCall({
                 ) : (
                   <OutputRenderer
                     text={output}
-                    copyText={output}
                     error={result == null && outputHasError}
                     segments={outputSegments}
                     variant="terminal"
@@ -331,7 +336,7 @@ export default function BashCall({
                       variant="inline-link"
                       size="bare"
                       aria-expanded={showTimeoutDetails}
-                      onClick={() => setShowTimeoutDetails((previous) => !previous)}
+                      onClick={() => setShowTimeoutDetails(!showTimeoutDetails)}
                     >
                       {localize(showTimeoutDetails ? 'com_ui_hide' : 'com_ui_details')}
                     </Button>

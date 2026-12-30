@@ -957,8 +957,11 @@ export function openapiToFunction(
 
       requestBuilders[operationId] = actionRequest;
 
-      if (generateZodSchemas && (fields.length > 0 || bodyPolicy)) {
-        const schema = openAPISchemaToZod(parametersSchema, openapiSpec.components, budget);
+      if (generateZodSchemas) {
+        const schema =
+          fields.length === 0 && !bodyPolicy
+            ? z.object({})
+            : openAPISchemaToZod(parametersSchema, openapiSpec.components, budget);
         if (bodyPolicy) {
           const policy = bodyPolicy;
           const envelope = schema instanceof z.ZodObject ? schema : z.object({});
@@ -1320,8 +1323,8 @@ export function validateAndParseOpenAPISpec(
       spec: parsedSpec,
       serverUrl: parsedSpec.servers[0].url,
     };
-  } catch (error) {
-    console.error(error);
+  } catch {
+    // Parser exceptions can contain the complete stored action, including filtered values.
     return { status: false, message: 'Error parsing OpenAPI spec.' };
   }
 }

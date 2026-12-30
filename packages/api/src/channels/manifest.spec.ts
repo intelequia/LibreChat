@@ -32,7 +32,7 @@ it.each(transports)('installs the DM capabilities consumed by the %s gateway', (
 });
 
 it.each(transports)(
-  'enables agent view, scope, native Stop, and assistant thread events by default, and omits them when disabled (%s)',
+  'enables agent view, scope and native Stop by default, and omits them when disabled (%s)',
   (transport) => {
     const input = { ...binding, transport, gatewayUrl: 'https://gateway.example' };
     const plain = buildSlackChannelManifest({ ...input, nativeSessions: false });
@@ -51,8 +51,6 @@ it.each(transports)(
     expect(sessions.settings.event_subscriptions.bot_events).toEqual([
       ...plain.settings.event_subscriptions.bot_events,
       'agent_session_stopped',
-      'assistant_thread_started',
-      'assistant_thread_context_changed',
     ]);
   },
 );
@@ -96,8 +94,6 @@ it('declares only bot capabilities used by channels, without public ingress in S
       'reaction_added',
       'reaction_removed',
       'agent_session_stopped',
-      'assistant_thread_started',
-      'assistant_thread_context_changed',
     ],
   });
   expect(manifest.oauth_config.scopes.bot).toEqual([
@@ -130,6 +126,24 @@ it('declares only bot capabilities used by channels, without public ingress in S
     },
   ]);
   expect(JSON.stringify(manifest)).not.toMatch(/users:read\.email|user_scope/);
+});
+
+it('includes the Slack email scope only when verified link matching is enabled', () => {
+  expect(buildSlackChannelManifest(binding).oauth_config.scopes.bot).not.toContain(
+    'users:read.email',
+  );
+  expect(
+    buildSlackChannelManifest({ ...binding, requireSlackLinkEmailMatch: true }).oauth_config.scopes
+      .bot,
+  ).toContain('users:read.email');
+  const redirectUri = 'https://chat.example/api/channels/slack/oauth/callback';
+  expect(buildSlackWorkspaceManifest({ redirectUri }).oauth_config.scopes.bot).not.toContain(
+    'users:read.email',
+  );
+  expect(
+    buildSlackWorkspaceManifest({ redirectUri, requireSlackLinkEmailMatch: true }).oauth_config
+      .scopes.bot,
+  ).toContain('users:read.email');
 });
 
 it('binds both signed HTTP routes to the same exact configured channel', () => {
@@ -262,8 +276,6 @@ describe('buildSlackWorkspaceManifest', () => {
         'reaction_added',
         'reaction_removed',
         'agent_session_stopped',
-        'assistant_thread_started',
-        'assistant_thread_context_changed',
         'app_uninstalled',
         'tokens_revoked',
       ],

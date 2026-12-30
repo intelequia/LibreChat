@@ -1,7 +1,13 @@
 import { agentsEndpointSchema } from 'librechat-data-provider';
+import {
+  startedUnasked,
+  resolveRunPause,
+  followsModeChoice,
+  getStartedCodeApproval,
+} from './pause';
+import { AGENT_QUEUED_TURN_SOURCE } from '~/agents/chat/origin';
 import { getA2ABinding } from '~/agents/a2a/context';
 import { asTurn } from '~/agents/chat/turn.helper';
-import { resolveRunPause } from './pause';
 
 const ask = { canPause: true, sharedStore: false, getCheckpointer: async () => ({}) };
 
@@ -85,5 +91,63 @@ describe('resolveRunPause', () => {
         none,
       );
     });
+  });
+});
+
+describe('startedUnasked', () => {
+  const user = { id: 'owner-1' };
+
+  it('holds for a schedule, an event, and a request of nobody', () => {
+    expect(startedUnasked({ user, ...asTurn({ scheduled: true }) } as never)).toBe(true);
+    expect(startedUnasked(trigger({ type: 'subscription', id: 's' }))).toBe(true);
+    expect(startedUnasked(trigger({ type: 'remote_api_key', id: 'k' }))).toBe(true);
+    expect(startedUnasked({} as never)).toBe(true);
+  });
+
+  it('does not hold for a message, sent now or queued for later', () => {
+    expect(startedUnasked({ user, body: {} } as never)).toBe(false);
+    expect(
+      startedUnasked({
+        user,
+        ...asTurn({
+          triggered: true,
+          body: { agentContinuationAdmission: { source: AGENT_QUEUED_TURN_SOURCE } },
+        }),
+      } as never),
+    ).toBe(false);
+  });
+});
+
+describe('followsModeChoice', () => {
+  const body = { codeApprovalMode: 'fullAccess', codeApprovalModeSentAt: 5 };
+  const queued = (delivery: object = {}) =>
+    ({
+      user: { id: 'owner-1' },
+      body,
+      ...asTurn({
+        triggered: true,
+        body: { agentContinuationAdmission: { source: AGENT_QUEUED_TURN_SOURCE }, ...delivery },
+      }),
+    }) as never;
+
+  it("holds for the owner's messages, sent now or queued for later", () => {
+    expect(followsModeChoice({ user: { id: 'owner-1' }, body } as never)).toBe(true);
+    expect(followsModeChoice(queued())).toBe(true);
+  });
+
+  it("does not hold for an agent's message, a schedule, an event or nobody", () => {
+    expect(followsModeChoice(queued({ sessionRecipient: true }))).toBe(false);
+    const scheduled = { user: { id: 'owner-1' }, ...asTurn({ triggered: true, scheduled: true }) };
+    expect(followsModeChoice(scheduled as never)).toBe(false);
+    expect(followsModeChoice(trigger({ type: 'subscription', id: 's' }))).toBe(false);
+    expect(followsModeChoice(trigger({ type: 'internal', id: 'background-task' }))).toBe(false);
+    expect(followsModeChoice()).toBe(false);
+  });
+
+  it('records when the mode was sent only for a message that waited in the queue', () => {
+    const mode = { codeApprovalMode: 'fullAccess' };
+    expect(getStartedCodeApproval(queued())).toEqual({ ...mode, codeApprovalModeSentAt: 5 });
+    expect(getStartedCodeApproval(queued({ sessionRecipient: true }))).toEqual(mode);
+    expect(getStartedCodeApproval({ user: { id: 'owner-1' }, body } as never)).toEqual(mode);
   });
 });

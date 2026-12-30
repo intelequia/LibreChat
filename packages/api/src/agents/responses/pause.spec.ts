@@ -16,11 +16,12 @@ import {
   createMethods,
 } from '@librechat/data-schemas';
 import type { AppConfig, IRole, ResponseStorage } from '@librechat/data-schemas';
-import type { RunInterruptResult, RunConfig } from '@librechat/agents';
 import type { BaseMessage } from '@langchain/core/messages';
 import type { Agent } from 'librechat-data-provider';
+import type { RunConfig } from '@librechat/agents';
 import type { AgentExecutionEnrollment } from '../remote/lifecycle';
 import type { ResponseExecutionRuntime } from './runtime';
+import type { ReviewInterrupt } from '../hitl/interrupt';
 import type { ServerRequest } from '~/types/http';
 import type { createRun } from '../run';
 import {
@@ -154,7 +155,12 @@ beforeAll(async () => {
     replSet: { count: 1 },
     instanceOpts: [{ args: ['--nounixsocket'] }],
   });
-  await mongoose.connect(mongo.getUri(), { autoIndex: false });
+  // Some tests set the clock to the deadline of a pause, an hour ahead. Mongoose reads a heartbeat
+  // that old as a lost connection, unless heartbeats are this far apart.
+  await mongoose.connect(mongo.getUri(), {
+    autoIndex: false,
+    heartbeatFrequencyMS: 3_600_000,
+  });
   createModels(mongoose);
   storage = createResponseStorage(mongoose);
 });
@@ -343,7 +349,7 @@ async function setup(
   const deps = {
     storage,
     jobs: manager,
-    buildAction: async (interrupt: RunInterruptResult) =>
+    buildAction: async (interrupt: ReviewInterrupt) =>
       buildPendingAction(interrupt.payload, {
         streamId: responseId,
         responseMessageId: responseId,
@@ -1261,6 +1267,30 @@ it('rebuilds the pinned SDK graph from the captured Mongo checkpoint and consume
     });
   }));
 
+it('refuses a pause it cannot show before publishing a review action', () =>
+  scoped(async () => {
+    const f = await setup();
+    const real = f.run.getInterrupt()!;
+    await expect(
+      pauseResponseForReview(
+        {
+          ...f,
+          checkpointer,
+          run: {
+            getInterrupt: () => ({
+              ...real,
+              payload: { type: 'tool_input', id: 'input-1', requests: [] },
+            }),
+          },
+        },
+        f.deps,
+      ),
+    ).rejects.toThrow('Unsupported response interrupt');
+    expect((await storage.read(owner, responseId))?.status).toBe('in_progress');
+    expect(f.unfinishedWrites()).toBe(0);
+    await f.execution.settle(new Error('Unsupported pause'));
+  }));
+
 it('refuses a missing durable checkpoint before publishing a review action', () =>
   scoped(async () => {
     const f = await setup();
@@ -1647,7 +1677,7 @@ it('uses production validation for a real retained question and rejects changed 
         getActions: async () => [],
         getUserMemories: async () => [],
         getRoleByName: async () => ({ name: 'USER', permissions: {} }) as IRole,
-        decryptMetadata: async (metadata) => metadata,
+        openActionMetadata: async ({ metadata }) => metadata,
       },
     });
     const paused = (await storage.read(owner, responseId))!;

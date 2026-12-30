@@ -20,27 +20,16 @@
  * @see https://openresponses.org/specification
  */
 const express = require('express');
-const {
-  createResponse,
-  getResponse,
-  listModels,
-} = require('~/server/controllers/agents/responses');
-const {
-  createBackgroundResponseHandlers,
-  authenticateBackgroundResponses,
-} = require('~/server/services/Responses');
-const {
-  checkAgentPermission,
-  preAuthTenantMiddleware,
-  requireRemoteAgentAuth,
-} = require('./middleware');
-const { admitRun, callerAccess } = require('./run');
+const { listModels } = require('~/server/controllers/agents/responses');
+const { authenticateBackgroundResponses } = require('~/server/services/Responses');
+const redaction = require('~/server/services/Agents/redaction');
+const runIngress = require('~/server/services/Agents/host');
+const { agentRunLimiters } = require('~/server/middleware');
+const { background, response } = require('./execution');
+const { preAuthTenantMiddleware, requireRemoteAgentAuth } = require('./middleware');
+const { callerAccess } = require('./run');
 
 const router = express.Router();
-const background = createBackgroundResponseHandlers({
-  create: createResponse,
-  retrieve: getResponse,
-});
 
 router.use(preAuthTenantMiddleware);
 router.use(authenticateBackgroundResponses(requireRemoteAgentAuth));
@@ -87,7 +76,13 @@ router.use(callerAccess);
  *   "usage": { ... }
  * }
  */
-router.post('/', ...admitRun(background.create, [checkAgentPermission]));
+router.post(
+  '/',
+  ...agentRunLimiters,
+  redaction.responses,
+  runIngress.handOver('responses'),
+  ...response,
+);
 router.post('/:id/cancel', background.cancel);
 
 /**

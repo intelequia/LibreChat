@@ -2,9 +2,11 @@
  * @jest-environment @happy-dom/jest-environment
  */
 import React from 'react';
-import { RecoilRoot } from 'recoil';
+import axios from 'axios';
 import { getDefaultStore } from 'jotai';
+import { RecoilRoot, useRecoilValue } from 'recoil';
 import { Route, Routes, Navigate, MemoryRouter } from 'react-router-dom';
+import { areaDraftsAtom, EMPTY_AREA_DRAFT } from '@librechat/chat/react';
 import { render, act, screen, fireEvent, waitFor } from '@testing-library/react';
 import { useQuery, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import {
@@ -20,7 +22,7 @@ import {
   clearTwoFactorSetupToken,
   persistTwoFactorSetupToken,
 } from 'librechat-data-provider';
-import type { TRole, TUser } from 'librechat-data-provider';
+import type { TRole, TUser, TLogoutResponse } from 'librechat-data-provider';
 import type { TAuthConfig } from '~/common';
 import {
   SESSION_KEY,
@@ -44,6 +46,9 @@ import { useCodeApprovalModePreference } from '../Agents/codeApprovalPreference'
 import { mcpConnectResultsAtom, mcpServerInitStatesAtom } from '~/store/mcp';
 import { AuthContextProvider, useAuthContext } from '../AuthContext';
 import { useGetRole as useRoleQuery } from '~/data-provider/roles';
+import { draftsAtom } from '~/components/Exhibit/edit/store';
+import { emptyBook } from '~/components/Exhibit/markup/book';
+import { bookAtom } from '~/components/Exhibit/unsent';
 import store from '~/store';
 
 const mockNavigate = jest.fn();
@@ -74,17 +79,21 @@ let mockCapturedLoginOptions: {
   onError: (...args: unknown[]) => void;
 };
 
-let mockCapturedLogoutOptions: {
-  onSuccess: (...args: unknown[]) => void;
-  onError: (...args: unknown[]) => void;
-};
-
 const mockEndPullRequestSession = jest.fn();
+const mockSetPullRequestSessionOwner = jest.fn();
 const mockClearTitleGenerationState = jest.fn();
 const mockRefreshMutate = jest.fn();
 const mockLoginMutate = jest.fn();
-const mockLogoutMutate = jest.fn();
 let capturedAuthContext: ReturnType<typeof useAuthContext> | undefined;
+
+jest.mock('~/data-provider/PullRequest/queries', () => ({
+  endPullRequestSession: jest.fn(() => mockEndPullRequestSession()),
+  setPullRequestSessionOwner: jest.fn((userId?: string) => mockSetPullRequestSessionOwner(userId)),
+}));
+
+jest.mock('~/data-provider/SSE/queries', () => ({
+  clearTitleGenerationState: jest.fn(() => mockClearTitleGenerationState()),
+}));
 
 jest.mock('~/data-provider', () => ({
   useLoginUserMutation: jest.fn(
@@ -96,15 +105,7 @@ jest.mock('~/data-provider', () => ({
       return { mutate: mockLoginMutate };
     },
   ),
-  useLogoutUserMutation: jest.fn(
-    (options: {
-      onSuccess: (...args: unknown[]) => void;
-      onError: (...args: unknown[]) => void;
-    }) => {
-      mockCapturedLogoutOptions = options;
-      return { mutate: mockLogoutMutate };
-    },
-  ),
+  useLogoutUserMutation: jest.requireActual('~/data-provider/Auth/mutations').useLogoutUserMutation,
   useRefreshTokenMutation: jest.fn(() => ({ mutate: mockRefreshMutate })),
   useGetUserQuery: jest.fn(() => ({
     data: undefined,
@@ -114,15 +115,17 @@ jest.mock('~/data-provider', () => ({
   useGetRole: jest.fn(() => ({ data: null })),
   endPullRequestSession: jest.fn(() => mockEndPullRequestSession()),
   clearTitleGenerationState: jest.fn(() => mockClearTitleGenerationState()),
-  setPullRequestSessionOwner: jest.fn(),
+  setPullRequestSessionOwner: jest.fn((userId?: string) => mockSetPullRequestSessionOwner(userId)),
   useListRoles: jest.fn(() => ({ data: undefined })),
 }));
 
 const authConfig: TAuthConfig = { loginRedirect: '/login', test: true };
+const adapter = axios.defaults.adapter;
 
 /** A failed logout persists a mark that would keep every later provider signed out, and a sign-in
  * records its account as the owner of the stored choices. */
 afterEach(() => {
+  axios.defaults.adapter = adapter;
   clearLogoutPending();
   localStorage.clear();
 });
@@ -146,6 +149,35 @@ function TestConsumer() {
   );
 }
 
+const dispatchHandoff = (inDocument: boolean) =>
+  act(() => {
+    window.dispatchEvent(
+      new CustomEvent('authRedirectStarted', {
+        detail: { href: '/login/2fa/setup', inDocument },
+      }),
+    );
+  });
+
+async function logout(result: TLogoutResponse | Error = { message: 'ok' }, pending?: () => void) {
+  const answer = Promise.withResolvers<void>();
+  axios.defaults.adapter = async (config) => {
+    if (config.url !== '/api/auth/logout') {
+      throw new Error(`Unexpected request to ${config.url}`);
+    }
+    await answer.promise;
+    if (result instanceof Error) {
+      throw result;
+    }
+    return { data: result, status: 200, statusText: 'OK', headers: {}, config };
+  };
+  await act(async () => capturedAuthContext?.logout());
+  try {
+    pending?.();
+  } finally {
+    await act(async () => answer.resolve());
+  }
+}
+
 function renderProvider() {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
@@ -163,16 +195,16 @@ function renderProvider() {
     </QueryClientProvider>
   );
   const result = render(tree());
-  return { ...result, rerenderProvider: () => result.rerender(tree()) };
+  return { ...result, queryClient, rerenderProvider: () => result.rerender(tree()) };
 }
 
 /** Renders without test:true so silentRefresh actually runs */
-function renderProviderLive() {
-  const queryClient = new QueryClient({
+function renderProviderLive(
+  queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
-  });
-
-  return render(
+  }),
+) {
+  const result = render(
     <QueryClientProvider client={queryClient}>
       <RecoilRoot>
         <MemoryRouter>
@@ -183,24 +215,45 @@ function renderProviderLive() {
       </RecoilRoot>
     </QueryClientProvider>,
   );
+  return { ...result, queryClient };
 }
 
-function renderOptionalProvider() {
-  const queryClient = new QueryClient({
-    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
-  });
+function QueriesEnabledProbe() {
+  const queriesEnabled = useRecoilValue(store.queriesEnabled);
+  return <div data-testid="queries-enabled" data-enabled={String(queriesEnabled)} />;
+}
 
-  return render(
-    <QueryClientProvider client={queryClient}>
-      <RecoilRoot>
-        <MemoryRouter>
-          <AuthContextProvider authConfig={{ loginRedirect: '/login', optional: true }}>
-            <TestConsumer />
-          </AuthContextProvider>
-        </MemoryRouter>
-      </RecoilRoot>
-    </QueryClientProvider>,
-  );
+function renderOptionalProvider(options?: {
+  initialQueriesEnabled?: boolean;
+  queryClient?: QueryClient;
+}) {
+  const queryClient =
+    options?.queryClient ??
+    new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+  return {
+    queryClient,
+    ...render(
+      <QueryClientProvider client={queryClient}>
+        <RecoilRoot
+          initializeState={({ set }) => {
+            if (options?.initialQueriesEnabled !== undefined) {
+              set(store.queriesEnabled, options.initialQueriesEnabled);
+            }
+          }}
+        >
+          <MemoryRouter>
+            <AuthContextProvider authConfig={{ loginRedirect: '/login', optional: true }}>
+              <TestConsumer />
+              <QueriesEnabledProbe />
+            </AuthContextProvider>
+          </MemoryRouter>
+        </RecoilRoot>
+      </QueryClientProvider>,
+    ),
+  };
 }
 
 describe('AuthContextProvider: test mode', () => {
@@ -581,22 +634,26 @@ describe('AuthContextProvider — logout onSuccess/onError handling', () => {
     window.history.replaceState({}, '', '/');
   });
 
-  it('calls window.location.replace and setTokenHeader(undefined) when redirect is present', () => {
+  it('clears the token before the provider logout redirect arrives', async () => {
     const replaceSpy = jest.spyOn(window.location, 'replace').mockImplementation(() => {});
 
     renderProvider();
+    act(() => capturedAuthContext?.completeAuthentication('token', { id: 'alice' } as TUser));
+    expect(capturedAuthContext?.isAuthenticated).toBe(true);
 
-    act(() => {
-      mockCapturedLogoutOptions.onSuccess({
-        message: 'Logout successful',
-        redirect: 'https://idp.example.com/logout?id_token_hint=abc',
-      });
+    const redirect = 'https://idp.example.com/logout?id_token_hint=abc';
+    await logout({ message: 'ok', redirect }, () => {
+      expect(capturedAuthContext?.isAuthenticated).toBe(false);
+      expect(mockSetTokenHeader).toHaveBeenLastCalledWith(undefined);
+      expect(isLogoutPending()).toBe(true);
+      expect(replaceSpy).not.toHaveBeenCalled();
     });
 
-    expect(replaceSpy).toHaveBeenCalledWith('https://idp.example.com/logout?id_token_hint=abc');
-    expect(mockSetTokenHeader).toHaveBeenCalledWith(undefined);
+    expect(replaceSpy).toHaveBeenCalledWith(redirect);
+    expect(isLogoutPending()).toBe(false);
   });
-  it('resets account-scoped chat filters at the logout session boundary', () => {
+
+  it('resets account-scoped chat filters at the logout session boundary', async () => {
     const jotaiStore = getDefaultStore();
     jotaiStore.set(chatFilterStatusAtom, 'archived');
     jotaiStore.set(chatFilterTagsAtom, ['legacy-bookmark']);
@@ -604,9 +661,7 @@ describe('AuthContextProvider — logout onSuccess/onError handling', () => {
 
     renderProvider();
 
-    act(() => {
-      mockCapturedLogoutOptions.onSuccess({ message: 'Logout successful' });
-    });
+    await logout();
 
     expect(jotaiStore.get(chatFilterStatusAtom)).toBe('active');
     expect(jotaiStore.get(chatFilterTagsAtom)).toEqual([]);
@@ -614,7 +669,24 @@ describe('AuthContextProvider — logout onSuccess/onError handling', () => {
     jotaiStore.set(resetChatFilterSessionAtom);
   });
 
-  it('clears MCP connection results and pending OAuth at logout', () => {
+  it.each([
+    ['logout', () => logout()],
+    ['a refused session that leaves the page', () => dispatchHandoff(false)],
+  ])('drops unsaved artifact text, markup, and image marks on %s', async (_case, end) => {
+    const session = getDefaultStore();
+    session.set(draftsAtom, { 'account/one': { from: 1, base: 1, files: {} } });
+    session.set(bookAtom, emptyBook('account/one:1', { width: 800, height: 600 }));
+    session.set(areaDraftsAtom, { 'file-1': { ...EMPTY_AREA_DRAFT, text: 'a red door' } });
+    renderProvider();
+
+    await end();
+
+    expect(session.get(draftsAtom)).toEqual({});
+    expect(session.get(bookAtom)).toBeNull();
+    expect(session.get(areaDraftsAtom)).toEqual({});
+  });
+
+  it('clears MCP connection results and pending OAuth at logout', async () => {
     const session = getDefaultStore();
     session.set(mcpConnectResultsAtom, {
       server: { id: 'attempt', configKey: 'user-config', state: 'connected' },
@@ -632,31 +704,25 @@ describe('AuthContextProvider — logout onSuccess/onError handling', () => {
       },
     });
     renderProvider();
-    act(() => {
-      mockCapturedLogoutOptions.onSuccess({ message: 'Logout successful' });
-    });
+    await logout();
     expect(session.get(mcpConnectResultsAtom)).toEqual({});
     expect(session.get(mcpServerInitStatesAtom)).toEqual({});
   });
 
-  it('ends the sidebar pull request queue at the logout session boundary', () => {
+  it('ends the sidebar pull request queue at the logout session boundary', async () => {
     mockEndPullRequestSession.mockClear();
     renderProvider();
 
-    act(() => {
-      mockCapturedLogoutOptions.onSuccess({ message: 'Logout successful' });
-    });
+    await logout();
 
     expect(mockEndPullRequestSession).toHaveBeenCalled();
   });
 
-  it('clears module-level title generation state at the logout session boundary', () => {
+  it('clears module-level title generation state at the logout session boundary', async () => {
     mockClearTitleGenerationState.mockClear();
     renderProvider();
 
-    act(() => {
-      mockCapturedLogoutOptions.onSuccess({ message: 'Logout successful' });
-    });
+    await logout();
 
     expect(mockClearTitleGenerationState).toHaveBeenCalled();
   });
@@ -677,25 +743,18 @@ describe('AuthContextProvider — logout onSuccess/onError handling', () => {
 
     renderProvider();
 
-    act(() => {
-      mockCapturedLogoutOptions.onSuccess({ message: 'Logout successful' });
-    });
+    await logout();
 
     expect(replaceSpy).not.toHaveBeenCalled();
   });
 
-  it('does not trigger silentRefresh after OIDC redirect', () => {
+  it('does not trigger silentRefresh after OIDC redirect', async () => {
     const replaceSpy = jest.spyOn(window.location, 'replace').mockImplementation(() => {});
 
     renderProviderLive();
     mockRefreshMutate.mockClear();
 
-    act(() => {
-      mockCapturedLogoutOptions.onSuccess({
-        message: 'Logout successful',
-        redirect: 'https://idp.example.com/logout?id_token_hint=abc',
-      });
-    });
+    await logout({ message: 'ok', redirect: 'https://idp.example.com/logout?id_token_hint=abc' });
 
     expect(replaceSpy).toHaveBeenCalled();
     expect(mockRefreshMutate).not.toHaveBeenCalled();
@@ -913,15 +972,23 @@ describe('AuthContextProvider — silentRefresh post-login redirect', () => {
 describe('AuthContextProvider — optional authentication', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    clearLogoutPending();
     window.history.replaceState({}, '', '/share/share-1');
   });
 
   afterEach(() => {
+    clearLogoutPending();
     window.history.replaceState({}, '', '/');
   });
 
-  it('keeps a public route visible when no refresh token exists', () => {
-    renderOptionalProvider();
+  it('keeps a public route visible and public queries enabled when no refresh token exists', () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    queryClient.setQueryData([QueryKeys.sharedStartupConfig, 'share-1'], { appTitle: 'Demo' });
+    queryClient.setQueryData([QueryKeys.messages, 'private-convo'], [{ text: 'private' }]);
+
+    renderOptionalProvider({ queryClient });
 
     const [, refreshOptions] = mockRefreshMutate.mock.calls[0] as [
       unknown,
@@ -936,9 +1003,17 @@ describe('AuthContextProvider — optional authentication', () => {
       'data-auth-ready',
       'true',
     );
+    expect(document.querySelector('[data-testid="queries-enabled"]')).toHaveAttribute(
+      'data-enabled',
+      'true',
+    );
+    expect(queryClient.getQueryData([QueryKeys.sharedStartupConfig, 'share-1'])).toEqual({
+      appTitle: 'Demo',
+    });
+    expect(queryClient.getQueryData([QueryKeys.messages, 'private-convo'])).toBeUndefined();
   });
 
-  it('keeps a public route visible when session refresh fails', () => {
+  it('keeps a public route visible and public queries enabled when session refresh fails', () => {
     renderOptionalProvider();
 
     const [, refreshOptions] = mockRefreshMutate.mock.calls[0] as [
@@ -946,12 +1021,31 @@ describe('AuthContextProvider — optional authentication', () => {
       { onError: (error: unknown) => void },
     ];
     act(() => {
-      refreshOptions.onError(new Error('No session'));
+      refreshOptions.onError({ response: { status: 401 } });
     });
 
     expect(mockNavigate).not.toHaveBeenCalled();
     expect(document.querySelector('[data-testid="consumer"]')).toHaveAttribute(
       'data-auth-ready',
+      'true',
+    );
+    expect(document.querySelector('[data-testid="queries-enabled"]')).toHaveAttribute(
+      'data-enabled',
+      'true',
+    );
+  });
+
+  it('re-enables public queries on a public route when settling after a pending logout', () => {
+    markLogoutPending();
+    renderOptionalProvider({ initialQueriesEnabled: false });
+
+    expect(mockNavigate).not.toHaveBeenCalled();
+    expect(document.querySelector('[data-testid="consumer"]')).toHaveAttribute(
+      'data-auth-ready',
+      'true',
+    );
+    expect(document.querySelector('[data-testid="queries-enabled"]')).toHaveAttribute(
+      'data-enabled',
       'true',
     );
   });
@@ -1057,21 +1151,17 @@ describe('AuthContextProvider — logout error handling', () => {
     window.history.replaceState({}, '', '/');
   });
 
-  it('clears auth state on logout error without external redirect', () => {
-    jest.useFakeTimers();
+  it('clears auth state on logout error without external redirect', async () => {
     const replaceSpy = jest.spyOn(window.location, 'replace').mockImplementation(() => {});
-    const { getByTestId } = renderProvider();
+    renderProvider();
+    act(() => capturedAuthContext?.completeAuthentication('token', { id: 'alice' } as TUser));
+    expect(capturedAuthContext?.isAuthenticated).toBe(true);
 
-    act(() => {
-      mockCapturedLogoutOptions.onError(new Error('Logout failed'));
-    });
-    act(() => {
-      jest.advanceTimersByTime(100);
-    });
+    await logout(new Error('Logout failed'));
 
     expect(replaceSpy).not.toHaveBeenCalled();
-    expect(getByTestId('consumer').getAttribute('data-authenticated')).toBe('false');
-    jest.useRealTimers();
+    expect(capturedAuthContext?.isAuthenticated).toBe(false);
+    expect(isLogoutPending()).toBe(true);
   });
 });
 
@@ -1205,15 +1295,6 @@ describe('AuthContextProvider — custom role detection and fetching', () => {
 describe('AuthContextProvider: enrollment hand-off that keeps the document', () => {
   const mockUseGetUserQuery = jest.requireMock('~/data-provider').useGetUserQuery;
 
-  const dispatchHandoff = (inDocument: boolean) =>
-    act(() => {
-      window.dispatchEvent(
-        new CustomEvent('authRedirectStarted', {
-          detail: { href: '/login/2fa/setup', inDocument },
-        }),
-      );
-    });
-
   const lastUserQueryConfig = () => {
     const calls = mockUseGetUserQuery.mock.calls;
     return calls[calls.length - 1][0];
@@ -1335,26 +1416,21 @@ describe('AuthContextProvider: read-aloud cache at every session end', () => {
     window.history.replaceState({}, '', '/');
   });
 
-  it('empties on logout', () => {
+  it('empties on logout', async () => {
     renderProvider();
-    act(() => mockCapturedLogoutOptions.onSuccess({ message: 'Logout successful' }));
+    await logout();
     expect(getCachedTTSAudio('departing')).toBeUndefined();
   });
 
-  it('empties on an IdP logout redirect', () => {
+  it('empties on an IdP logout redirect', async () => {
     renderProvider();
-    act(() =>
-      mockCapturedLogoutOptions.onSuccess({
-        message: 'Logout successful',
-        redirect: 'https://idp.example.com/logout',
-      }),
-    );
+    await logout({ message: 'ok', redirect: 'https://idp.example.com/logout' });
     expect(getCachedTTSAudio('departing')).toBeUndefined();
   });
 
-  it('empties when the logout request fails', () => {
+  it('empties when the logout request fails', async () => {
     renderProvider();
-    act(() => mockCapturedLogoutOptions.onError(new Error('network')));
+    await logout(new Error('network'));
     expect(getCachedTTSAudio('departing')).toBeUndefined();
   });
 
@@ -1441,6 +1517,7 @@ describe('AuthContextProvider: stored choices belong to one account', () => {
    * answer names the account by `_id` only. */
   const refreshAs = async (_id: string) => {
     mockRefreshMutate.mockClear();
+    request.clearAuthSessionIdentity();
     const view = renderProviderLive();
     const [, options] = mockRefreshMutate.mock.calls[0] as [
       unknown,
@@ -1760,18 +1837,32 @@ describe('AuthContextProvider: role request priority', () => {
 });
 
 /** Makes every `localStorage` access throw, as a browser that blocks site data does. */
-const blockStorage = (): (() => void) => {
+const blockStorage = (): { restore: () => void; deny: jest.Mock<never, []> } => {
   const descriptor = Object.getOwnPropertyDescriptor(window, 'localStorage');
+  const deny = jest.fn((): never => {
+    throw new Error('SecurityError');
+  });
+  const blocked: Storage = {
+    get length(): number {
+      return deny();
+    },
+    key: deny,
+    getItem: deny,
+    setItem: deny,
+    removeItem: deny,
+    clear: deny,
+  };
   Object.defineProperty(window, 'localStorage', {
     configurable: true,
-    get: () => {
-      throw new Error('SecurityError');
-    },
+    value: blocked,
   });
-  return () => {
-    if (descriptor) {
-      Object.defineProperty(window, 'localStorage', descriptor);
-    }
+  return {
+    deny,
+    restore: () => {
+      if (descriptor) {
+        Object.defineProperty(window, 'localStorage', descriptor);
+      }
+    },
   };
 };
 
@@ -1845,14 +1936,6 @@ describe('AuthContextProvider: logout that did not reach the server', () => {
     expect(state?.logoutPending?.()).toBe(false);
     markLogoutPending();
     expect(state?.logoutPending?.()).toBe(true);
-  });
-
-  it('marks the logout pending when the logout request fails', () => {
-    renderProvider();
-
-    act(() => mockCapturedLogoutOptions.onError(new Error('network')));
-
-    expect(isLogoutPending()).toBe(true);
   });
 
   it('stays signed out without a silent refresh and retries the logout once', () => {
@@ -1950,10 +2033,11 @@ describe('AuthContextProvider: logout that did not reach the server', () => {
 
   it('refreshes as before when storage is blocked', () => {
     markLogoutPending();
-    const restore = blockStorage();
+    const { restore, deny } = blockStorage();
     try {
       renderProviderLive();
 
+      expect(deny).toHaveBeenCalled();
       expect(logoutRequest).not.toHaveBeenCalled();
       expect(mockRefreshMutate).toHaveBeenCalledTimes(1);
     } finally {
@@ -2370,7 +2454,6 @@ describe('AuthContextProvider — sign in again from Retry', () => {
 
     expect(logoutRequest).toHaveBeenCalledTimes(1);
     expect(logoutRequest).toHaveBeenCalledWith({ signal: expect.any(AbortSignal) });
-    expect(mockLogoutMutate).not.toHaveBeenCalled();
     expect(mockRefreshMutate).toHaveBeenCalledTimes(1);
     expect(mockNavigate).toHaveBeenCalledWith('/login?redirect_to=%2Fc%2Fconvo-1');
     expect(request.getAuthGeneration()).toBe(generationBefore + 1);
@@ -2539,26 +2622,20 @@ describe('AuthContextProvider — sign in again from Retry', () => {
     expect(mockLoginMutate).toHaveBeenCalledTimes(1);
   });
 
-  it('refreshes silently again once a login completes after Sign in again', () => {
-    jest.useFakeTimers();
+  it('refreshes silently again once a login completes after Sign in again', async () => {
     showRetry();
     fireEvent.click(screen.getByRole('button', { name: 'Sign in again' }));
+    await act(async () => answerLogout());
 
     act(() => {
       mockCapturedLoginOptions.onSuccess({ token: 'new-token', user: { id: 'user-2' } });
     });
-    act(() => {
-      jest.advanceTimersByTime(100);
-    });
-    act(() => {
-      mockCapturedLogoutOptions.onSuccess({ message: 'Logout successful' });
-    });
-    act(() => {
-      jest.advanceTimersByTime(100);
-    });
+    await waitFor(() => expect(capturedAuthContext?.isAuthenticated).toBe(true));
+    mockRefreshMutate.mockClear();
 
-    expect(mockRefreshMutate).toHaveBeenCalledTimes(2);
-    jest.useRealTimers();
+    dispatchHandoff(true);
+
+    expect(mockRefreshMutate).toHaveBeenCalled();
   });
 
   it('ignores a retry that settles after the user chose to sign in again', () => {
@@ -2698,12 +2775,10 @@ describe('AuthContextProvider — session-unavailable reset', () => {
     expect(screen.getByTestId('consumer')).toHaveAttribute('data-authenticated', 'true');
   });
 
-  it('leaves Retry at the logout session boundary', () => {
+  it('leaves Retry at the logout session boundary', async () => {
     showRetry();
 
-    act(() => {
-      mockCapturedLogoutOptions.onSuccess({ message: 'Logout successful' });
-    });
+    await logout();
 
     expect(retryHeading()).not.toBeInTheDocument();
     expect(screen.getByTestId('consumer')).toHaveAttribute('data-authenticated', 'false');
@@ -2735,6 +2810,8 @@ describe('AuthContextProvider — session-unavailable reset', () => {
 describe('AuthContextProvider — stale auth generation', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    request.clearAuthSessionIdentity();
+    clearLogoutPending();
     mockApiBaseUrl.mockReturnValue('');
     capturedAuthContext = undefined;
   });
@@ -2770,16 +2847,14 @@ describe('AuthContextProvider — stale auth generation', () => {
     jest.useRealTimers();
   });
 
-  it('ignores a refresh failure from before a logout that has since completed', () => {
+  it('ignores a refresh failure from before a logout that has since completed', async () => {
     renderProviderLive();
     const [, refreshOptions] = mockRefreshMutate.mock.calls[0] as [
       unknown,
       { onError: (error: unknown) => void },
     ];
 
-    act(() => {
-      mockCapturedLogoutOptions.onSuccess({ message: 'Logout successful' });
-    });
+    await logout();
 
     act(() => {
       refreshOptions.onError({ response: { status: 503 } });
@@ -2789,5 +2864,428 @@ describe('AuthContextProvider — stale auth generation', () => {
       screen.queryByRole('heading', { name: 'Couldn’t check your session' }),
     ).not.toBeInTheDocument();
     expect(screen.getByTestId('consumer')).toBeInTheDocument();
+  });
+});
+
+describe('AuthContextProvider: unified session clearing and account switch handling', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    request.clearAuthSessionIdentity();
+    clearLogoutPending();
+    mockApiBaseUrl.mockReturnValue('');
+    capturedAuthContext = undefined;
+  });
+
+  it('removes cached queries when sign-out fails on the server', async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    queryClient.setQueryData([QueryKeys.messages, 'new'], [{ text: 'unsent turn' }]);
+    queryClient.setQueryData([QueryKeys.allConversations], { pages: [{ conversations: [] }] });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <RecoilRoot>
+          <MemoryRouter>
+            <AuthContextProvider authConfig={authConfig}>
+              <TestConsumer />
+            </AuthContextProvider>
+          </MemoryRouter>
+        </RecoilRoot>
+      </QueryClientProvider>,
+    );
+
+    await logout(new Error('Network error'));
+
+    expect(queryClient.getQueryData([QueryKeys.messages, 'new'])).toBeUndefined();
+    expect(queryClient.getQueryData([QueryKeys.allConversations])).toBeUndefined();
+  });
+
+  it('clears cached queries before completeAuthentication opens the new session', () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    queryClient.setQueryData([QueryKeys.messages, 'new'], [{ text: 'previous turn' }]);
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <RecoilRoot>
+          <MemoryRouter>
+            <AuthContextProvider authConfig={authConfig}>
+              <TestConsumer />
+            </AuthContextProvider>
+          </MemoryRouter>
+        </RecoilRoot>
+      </QueryClientProvider>,
+    );
+
+    act(() => {
+      capturedAuthContext?.completeAuthentication('next-token', {
+        id: 'user-2',
+        role: 'USER',
+      } as TUser);
+    });
+
+    expect(queryClient.getQueryData([QueryKeys.messages, 'new'])).toBeUndefined();
+    expect(capturedAuthContext?.isAuthenticated).toBe(true);
+    expect(capturedAuthContext?.user?.id).toBe('user-2');
+  });
+
+  it('clears tab state on authSessionMismatch without logging out or wiping another account storage', async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    queryClient.setQueryData([QueryKeys.messages, 'convo-a'], [{ text: 'account A message' }]);
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <RecoilRoot>
+          <MemoryRouter>
+            <AuthContextProvider authConfig={{ loginRedirect: '/login' }}>
+              <TestConsumer />
+            </AuthContextProvider>
+          </MemoryRouter>
+        </RecoilRoot>
+      </QueryClientProvider>,
+    );
+
+    act(() => {
+      capturedAuthContext?.completeAuthentication('alice-token', {
+        id: 'alice-id',
+        role: 'USER',
+      } as TUser);
+    });
+
+    // Simulate another tab having signed in as Bob and writing Bob's draft to shared storage.
+    localStorage.setItem('librechat-storage-owner', 'bob-id');
+    localStorage.setItem(`${LocalStorageKeys.TEXT_DRAFT}new`, JSON.stringify('bob draft'));
+    mockRefreshMutate.mockClear();
+
+    const logoutRequest = jest.fn();
+    axios.defaults.adapter = logoutRequest;
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent('authSessionMismatch', {
+          cancelable: true,
+          detail: { userId: 'bob-id', tenantId: null },
+        }),
+      );
+    });
+
+    expect(queryClient.getQueryData([QueryKeys.messages, 'convo-a'])).toBeUndefined();
+    expect(capturedAuthContext?.isAuthenticated).toBe(false);
+    expect(capturedAuthContext?.user).toBeUndefined();
+    expect(logoutRequest).not.toHaveBeenCalled();
+    expect(mockRefreshMutate).not.toHaveBeenCalled();
+    expect(localStorage.getItem(`${LocalStorageKeys.TEXT_DRAFT}new`)).toBe(
+      JSON.stringify('bob draft'),
+    );
+  });
+
+  it('clears shared storage on authSessionMismatch when the departing account still owns it', () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <RecoilRoot>
+          <MemoryRouter>
+            <AuthContextProvider authConfig={authConfig}>
+              <TestConsumer />
+            </AuthContextProvider>
+          </MemoryRouter>
+        </RecoilRoot>
+      </QueryClientProvider>,
+    );
+
+    act(() => {
+      capturedAuthContext?.completeAuthentication('alice-token', {
+        id: 'alice-id',
+        role: 'USER',
+      } as TUser);
+    });
+
+    localStorage.setItem(`${LocalStorageKeys.TEXT_DRAFT}new`, JSON.stringify('alice draft'));
+
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent('authSessionMismatch', {
+          cancelable: true,
+          detail: { userId: 'bob-id', tenantId: null },
+        }),
+      );
+    });
+
+    expect(localStorage.getItem(`${LocalStorageKeys.TEXT_DRAFT}new`)).toBeNull();
+  });
+
+  it('preserves saved account choices while clearing drafts on a signed-out load and same-account re-auth', () => {
+    localStorage.setItem('librechat-storage-owner', 'alice-id');
+    localStorage.setItem(LocalStorageKeys.LAST_MODEL, JSON.stringify({ openAI: 'gpt-4o' }));
+    localStorage.setItem(
+      `${LocalStorageKeys.LAST_CONVO_SETUP}_0`,
+      JSON.stringify({ endpoint: 'openAI', model: 'gpt-4o' }),
+    );
+    localStorage.setItem(`${LocalStorageKeys.TEXT_DRAFT}new`, JSON.stringify('stale draft'));
+
+    renderProviderLive();
+
+    const [, refreshOptions] = mockRefreshMutate.mock.calls[0] as [
+      unknown,
+      { onError: (error: unknown) => void },
+    ];
+    act(() => {
+      refreshOptions.onError({ response: { status: 401 } });
+    });
+
+    // Drafts are cleared, while saved choices stay available for the returning account.
+    expect(localStorage.getItem(`${LocalStorageKeys.TEXT_DRAFT}new`)).toBeNull();
+    expect(localStorage.getItem(LocalStorageKeys.LAST_MODEL)).toBe(
+      JSON.stringify({ openAI: 'gpt-4o' }),
+    );
+    expect(localStorage.getItem(`${LocalStorageKeys.LAST_CONVO_SETUP}_0`)).toBe(
+      JSON.stringify({ endpoint: 'openAI', model: 'gpt-4o' }),
+    );
+
+    // Same account signing back in via completeAuthentication keeps its saved choices.
+    act(() => {
+      capturedAuthContext?.completeAuthentication('alice-token-2', {
+        id: 'alice-id',
+        role: 'USER',
+      } as TUser);
+    });
+    expect(localStorage.getItem(LocalStorageKeys.LAST_MODEL)).toBe(
+      JSON.stringify({ openAI: 'gpt-4o' }),
+    );
+
+    // Different account signing in via completeAuthentication clears the previous owner's choices.
+    act(() => {
+      capturedAuthContext?.completeAuthentication('bob-token', {
+        id: 'bob-id',
+        role: 'USER',
+      } as TUser);
+    });
+    expect(localStorage.getItem(LocalStorageKeys.LAST_MODEL)).toBeNull();
+    expect(localStorage.getItem(`${LocalStorageKeys.LAST_CONVO_SETUP}_0`)).toBeNull();
+  });
+
+  it('rejects a silent refresh on mount when another account answers for an already-known tab identity', () => {
+    request.setAuthSessionIdentity({ id: 'alice-id' });
+    const mismatchEvents: Array<CustomEvent<{ userId: string }>> = [];
+    const listener = (event: Event) => {
+      event.preventDefault();
+      mismatchEvents.push(event as CustomEvent<{ userId: string }>);
+    };
+    window.addEventListener('authSessionMismatch', listener);
+
+    try {
+      renderProviderLive();
+
+      const [, refreshOptions] = mockRefreshMutate.mock.calls[0] as [
+        unknown,
+        { onSuccess: (data: unknown) => void },
+      ];
+      act(() => {
+        refreshOptions.onSuccess({
+          token: 'bob-token',
+          user: { id: 'bob-id', role: 'USER' },
+        });
+      });
+
+      expect(mismatchEvents).toHaveLength(1);
+      expect(mismatchEvents[0].detail.userId).toBe('bob-id');
+      expect(capturedAuthContext?.isAuthenticated).toBe(false);
+    } finally {
+      window.removeEventListener('authSessionMismatch', listener);
+      request.clearAuthSessionIdentity();
+    }
+  });
+
+  it('resets React auth state when userQuery fails so redirecting to /login does not bounce back', () => {
+    const mockUseGetUserQuery = jest.requireMock('~/data-provider').useGetUserQuery as jest.Mock;
+    mockUseGetUserQuery.mockReturnValue({ data: undefined, isError: false, error: null });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    const tree = () => (
+      <QueryClientProvider client={queryClient}>
+        <RecoilRoot>
+          <MemoryRouter>
+            <AuthContextProvider authConfig={authConfig}>
+              <TestConsumer />
+            </AuthContextProvider>
+          </MemoryRouter>
+        </RecoilRoot>
+      </QueryClientProvider>
+    );
+
+    const { rerender } = render(tree());
+
+    act(() => {
+      capturedAuthContext?.completeAuthentication('alice-token', {
+        id: 'alice-id',
+        role: 'USER',
+      } as TUser);
+    });
+    expect(capturedAuthContext?.isAuthenticated).toBe(true);
+    expect(capturedAuthContext?.user?.id).toBe('alice-id');
+
+    mockUseGetUserQuery.mockReturnValue({
+      data: undefined,
+      isError: true,
+      error: new Error('Request failed with status code 500'),
+    });
+    try {
+      mockRefreshMutate.mockClear();
+      rerender(tree());
+
+      expect(capturedAuthContext?.isAuthenticated).toBe(false);
+      expect(capturedAuthContext?.user).toBeUndefined();
+      expect(capturedAuthContext?.token).toBeUndefined();
+      expect(mockRefreshMutate).not.toHaveBeenCalled();
+      expect(mockNavigate).toHaveBeenCalledWith(expect.stringContaining('/login'), {
+        replace: true,
+      });
+    } finally {
+      mockUseGetUserQuery.mockReturnValue({ data: undefined, isError: false, error: null });
+    }
+  });
+
+  it('signs out the departing tab without ending the other account’s session or clearing its storage', async () => {
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({
+            defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+          })
+        }
+      >
+        <RecoilRoot>
+          <MemoryRouter>
+            <AuthContextProvider authConfig={authConfig}>
+              <TestConsumer />
+            </AuthContextProvider>
+          </MemoryRouter>
+        </RecoilRoot>
+      </QueryClientProvider>,
+    );
+
+    act(() => {
+      capturedAuthContext?.completeAuthentication('alice-token', {
+        id: 'alice-id',
+        role: 'USER',
+      } as TUser);
+    });
+
+    // Tab 2 signs in as Bob and writes Bob's draft and model.
+    localStorage.setItem('librechat-storage-owner', 'bob-id');
+    localStorage.setItem(`${LocalStorageKeys.TEXT_DRAFT}new`, JSON.stringify('bob draft'));
+    localStorage.setItem(LocalStorageKeys.LAST_MODEL, JSON.stringify({ openAI: 'gpt-bob' }));
+
+    const logoutRequest = jest.fn();
+    axios.defaults.adapter = logoutRequest;
+    await act(async () => capturedAuthContext?.logout());
+
+    expect(capturedAuthContext?.isAuthenticated).toBe(false);
+    expect(logoutRequest).not.toHaveBeenCalled();
+    expect(isLogoutPending()).toBe(false);
+
+    expect(localStorage.getItem(`${LocalStorageKeys.TEXT_DRAFT}new`)).toBe(
+      JSON.stringify('bob draft'),
+    );
+    expect(localStorage.getItem(LocalStorageKeys.LAST_MODEL)).toBe(
+      JSON.stringify({ openAI: 'gpt-bob' }),
+    );
+  });
+});
+
+describe('AuthContextProvider: sign-in after a write outlived its session', () => {
+  const account = { id: 'bob-id', role: 'USER' } as TUser;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    window.history.replaceState({}, '', '/login');
+    request.clearAuthSessionIdentity();
+  });
+
+  afterEach(() => {
+    request.clearAuthSessionIdentity();
+    window.history.replaceState({}, '', '/');
+  });
+
+  it.each([
+    [
+      'a password',
+      'still in flight',
+      () => mockCapturedLoginOptions.onSuccess({ token: 't', user: account }),
+    ],
+    [
+      'a second factor',
+      'still in flight',
+      () => capturedAuthContext?.completeAuthentication('t', account),
+    ],
+    [
+      'a password',
+      'already answered',
+      () => mockCapturedLoginOptions.onSuccess({ token: 't', user: account }),
+    ],
+  ])('signs in with %s when a write was %s', async (_factor, write, signIn) => {
+    const replaceSpy = jest.spyOn(window.location, 'replace').mockImplementation(() => {});
+    const { queryClient } = renderProvider();
+    const pending = write === 'still in flight';
+    await act(async () => {
+      void queryClient
+        .getMutationCache()
+        .build(queryClient, {
+          mutationFn: () => (pending ? new Promise(() => {}) : Promise.resolve('saved')),
+        })
+        .execute();
+    });
+    request.setAuthSessionIdentity({ id: 'alice-id' });
+    await logout();
+    mockNavigate.mockClear();
+
+    act(() => signIn());
+
+    /** A fresh page drops the write; otherwise the app moves on in place. */
+    await waitFor(() =>
+      pending
+        ? expect(replaceSpy).toHaveBeenCalledWith('/c/new')
+        : expect(mockNavigate).toHaveBeenCalledWith('/c/new', { replace: true }),
+    );
+    if (!pending) {
+      expect(replaceSpy).not.toHaveBeenCalled();
+    }
+    replaceSpy.mockRestore();
+  });
+
+  it('loads a fresh page when a silent refresh signs in after a write outlived its session', async () => {
+    const replaceSpy = jest.spyOn(window.location, 'replace').mockImplementation(() => {});
+    window.history.replaceState({}, '', '/c/new');
+    const answerRefresh = (user: TUser) =>
+      act(async () => mockRefreshMutate.mock.lastCall?.[1].onSuccess({ token: 't', user }));
+    const { queryClient, unmount } = renderProviderLive();
+    await answerRefresh({ id: 'alice-id', role: 'USER' } as TUser);
+    await waitFor(() => expect(screen.getByTestId('consumer').dataset.authenticated).toBe('true'));
+    await act(async () => {
+      void queryClient
+        .getMutationCache()
+        .build(queryClient, { mutationFn: () => new Promise(() => {}) })
+        .execute();
+    });
+
+    mockRefreshMutate.mockClear();
+    await logout();
+    unmount();
+    // A provider on the next route shares the page's outstanding writes.
+    renderProviderLive(queryClient);
+    expect(mockRefreshMutate).toHaveBeenCalled();
+    await answerRefresh(account);
+
+    await waitFor(() => expect(replaceSpy).toHaveBeenCalledWith('/c/new'));
+    expect(screen.getByTestId('consumer').dataset.authenticated).toBe('false');
+    replaceSpy.mockRestore();
   });
 });

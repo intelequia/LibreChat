@@ -1,9 +1,9 @@
 const express = require('express');
 const {
   reportLocatorTraversalFailure,
-  agentStartupTelemetryMiddleware,
   isEnabled,
   GenerationJobManager,
+  createActiveJobsHandler,
   handleQueuedCompactionRequest,
   createBackgroundChildAbortGuard,
   TERMINAL_PUBLICATION_RECONNECT_ERROR,
@@ -19,11 +19,9 @@ const {
   createMessageFilterPii,
   createPrivateTextIngress,
   isPrivateTextChatSubmission,
-  isPreDenialTextSubmission,
   keyRunContext,
   isAgentTriggerRequest,
   exemptAgentTriggerFromIpLimiter,
-  applyTurnMemoryPolicy,
   captureTurnOrigin,
   authenticateFixedDispatch,
   exemptTriggerFromUserLimiter,
@@ -40,13 +38,13 @@ const {
   attachReplayStream,
   closeReconnectableStream,
   toClientResumeState,
+  rejectImageArea,
 } = require('@librechat/api');
 const {
   bindProtectedTelemetry,
   createSseStreamTelemetry,
   protectChatReplayTelemetry,
   protectDetachedDispatchTelemetry,
-  protectChatTelemetry,
 } = require('@librechat/api/telemetry');
 const { logger } = require('@librechat/data-schemas');
 const {
@@ -56,7 +54,6 @@ const {
   requireJwtAuth,
   requireTermsAcceptance,
   messageIpLimiter,
-  strictConfigMiddleware,
   messageUserLimiter,
   loadStreamKeepaliveMs,
   loadReplayConfig,
@@ -75,8 +72,10 @@ const {
   getServerGenerationProtocol,
   negotiateExistingGenerationProtocol,
 } = require('~/server/controllers/agents/protocol');
-const { getFiles, getConvoCodeApprovalMode } = require('~/models');
+const db = require('~/models');
+const { getFiles, getConvoCodeApprovalMode, getScheduledChat } = db;
 const stop = require('~/server/services/Agents/stop');
+const runIngress = require('~/server/services/Agents/host');
 const responses = require('./responses');
 const a2a = require('./a2a');
 const {
@@ -91,6 +90,7 @@ const files = require('./files');
 const openai = require('./openai');
 const { v1 } = require('./v1');
 const chat = require('./chat');
+const { applyMemoryPolicy, loadConfig: chatConfigMiddleware, loadTextConfig } = require('./turn');
 const fixedStream = require('./fixedStream');
 
 const { LIMIT_MESSAGE_IP, LIMIT_MESSAGE_USER } = process.env ?? {};
@@ -162,14 +162,15 @@ router.use('/v1/conversations', conversations);
 router.use('/v1', openai);
 
 router.use('/chat', protectChatReplayTelemetry);
-router.use(requireJwtAuth);
+// The chat denial can save a turn, so checkBan runs after privateTextIngress below.
+router.use((req, res, next) => requireJwtAuth(req, res, next, { deferBan: true }));
 // Capture the short-lived trigger identity immediately after authentication. Downstream
 // middleware reads this stable decision instead of re-verifying an expired token.
 router.use((req, _res, next) => {
   captureTurnOrigin(req, isAgentTriggerRequest(req));
-  applyTurnMemoryPolicy(req);
   next();
 });
+router.use(applyMemoryPolicy);
 // A delivery an API key posted spends under that key and keeps a record of its run.
 router.use(keyRunContext);
 router.post('/chat/fixed/dispatch', authenticateFixedDispatch);
@@ -180,16 +181,12 @@ const privateTextIngress = createPrivateTextIngress({
   getFilters: (req) => req.config?.filters,
   getLegacyPii: (req) => req.config?.messageFilter?.pii,
   getKey: () => process.env.CREDS_KEY ?? '',
+  store: db,
 });
-const chatConfigMiddleware = protectChatTelemetry(strictConfigMiddleware);
-const startupConfigMiddleware = protectChatTelemetry(
-  strictConfigMiddleware,
-  agentStartupTelemetryMiddleware,
-);
 router.use(
   '/chat',
   rejectPrivateScheduleStream,
-  unless((req) => !isPreDenialTextSubmission(req), startupConfigMiddleware),
+  loadTextConfig,
   unless((req) => !isPrivateTextChatSubmission(req), privateTextIngress),
 );
 router.use(checkBan);
@@ -457,17 +454,15 @@ router.get('/chat/stream/:streamId', rejectPrivateScheduleStream, async (req, re
 
 /**
  * @route GET /chat/active
- * @desc Get all active generation job IDs for the current user
+ * @desc Get all active generation job IDs for the current user; with `?scheduled=<conversationId>`
+ * also what schedules plan for that chat
  * @access Private
- * @returns { activeJobIds: string[] }
+ * @returns { activeJobIds: string[], scheduled?: TScheduledChat }
  */
-router.get('/chat/active', async (req, res) => {
-  const activeJobIds = await GenerationJobManager.getActiveJobIdsForUser(
-    req.user.id,
-    req.user.tenantId,
-  );
-  res.json({ activeJobIds });
-});
+router.get(
+  '/chat/active',
+  createActiveJobsHandler({ jobs: GenerationJobManager, getScheduledChat }),
+);
 
 /**
  * @route GET /chat/status/:conversationId
@@ -810,6 +805,7 @@ router.post(
 router.post(
   '/chat/steer',
   chatConfigMiddleware,
+  rejectImageArea,
   rejectProtectedAssistantSteer,
   ...steerLimiters,
   createMessageFilterPii({
@@ -832,6 +828,7 @@ router.post(
 router.post(
   '/chat/steer/deliver',
   chatConfigMiddleware,
+  rejectImageArea,
   rejectProtectedAssistantSteer,
   ...steerLimiters,
   createMessageFilterPii({
@@ -874,6 +871,7 @@ router.post(
 router.post(
   '/chat/queued-turns',
   chatConfigMiddleware,
+  rejectImageArea,
   ...steerLimiters,
   createMessageFilterPii({
     onTraversalFailure: reportLocatorTraversalFailure,
@@ -887,6 +885,7 @@ router.post(
 router.post(
   ['/chat/queued-turns/v2', '/chat/queued-turns/v3'],
   chatConfigMiddleware,
+  rejectImageArea,
   ...steerLimiters,
   createMessageFilterPii({
     onTraversalFailure: reportLocatorTraversalFailure,
@@ -942,6 +941,7 @@ if (useMessageUserLimiter) {
   );
 }
 
+chatRouter.use(runIngress.handOver('chat'));
 chatRouter.use('/', chat);
 router.use('/chat', chatRouter);
 

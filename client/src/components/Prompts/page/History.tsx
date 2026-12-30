@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { Check, Circle, Rocket, Trash2 } from 'lucide-react';
 import { Button, Skeleton, TooltipAnchor, useToastContext } from '@librechat/client';
 import type { TPrompt, TPromptGroup } from 'librechat-data-provider';
-import { cn, formatTimeAgo, getPromptMutationErrorKey } from '~/utils';
+import { cn, formatRelativeTime, getPromptMutationErrorKey } from '~/utils';
 import DeletePrompt from '~/components/Prompts/dialogs/DeletePrompt';
 import { Section } from '~/components/Workspace/Page/Section';
 import { useMakePromptProduction } from '~/data-provider';
@@ -16,6 +16,8 @@ interface HistoryProps {
   selectionIndex: number;
   canEdit: boolean;
   onSelect: (index: number) => void;
+  /** Called when the person deploys a version themselves. */
+  onDeploy?: () => void;
   /** Offers Delete on each version that can go without taking the prompt with it. */
   canDelete?: boolean;
   /** Called once a version has been deleted. */
@@ -31,6 +33,7 @@ export default function History({
   selectionIndex,
   canEdit,
   onSelect,
+  onDeploy,
   canDelete = false,
   onDeleted,
 }: HistoryProps) {
@@ -54,6 +57,7 @@ export default function History({
     if (prompt._id == null) {
       return;
     }
+    onDeploy?.();
     makeProduction.mutate({
       id: prompt._id,
       groupId: group._id ?? '',
@@ -67,6 +71,10 @@ export default function History({
           { count: prompts.length },
         )
       : null;
+
+  // Share formatters only within this render so the next one picks up system defaults.
+  let absolute: Intl.DateTimeFormat | undefined;
+  let relative: Intl.RelativeTimeFormat | undefined;
 
   return (
     <Section title={localize('com_ui_prompt_version_history')}>
@@ -99,6 +107,17 @@ export default function History({
             const isSelected = index === selectionIndex;
             const isLast = index === prompts.length - 1;
             const date = new Date(prompt.createdAt);
+            // Match toLocaleString's default date and time fields, including seconds.
+            absolute ??= new Intl.DateTimeFormat(undefined, {
+              year: 'numeric',
+              month: 'numeric',
+              day: 'numeric',
+              hour: 'numeric',
+              minute: 'numeric',
+              second: 'numeric',
+              hour12,
+            });
+            relative ??= new Intl.RelativeTimeFormat(i18n.language, { numeric: 'auto' });
             const title = localize('com_ui_version_var', { 0: number });
             return (
               <li
@@ -132,7 +151,7 @@ export default function History({
                 </div>
                 <div
                   className={cn(
-                    'group focus-within:ring-ring-primary relative ms-2 mb-2 flex flex-1 items-start gap-2 overflow-hidden rounded-xl border p-3 transition-colors focus-within:ring-2',
+                    'group focus-within:ring-focus-control relative ms-2 mb-2 flex flex-1 items-start gap-2 overflow-hidden rounded-xl border p-3 transition-colors focus-within:ring-2',
                     isLive &&
                       'border-status-success-border bg-status-success-subtle hover:border-status-success-strong',
                     !isLive &&
@@ -179,9 +198,11 @@ export default function History({
                     <time
                       className="text-text-secondary mt-1 text-xs"
                       dateTime={prompt.createdAt}
-                      title={date.toLocaleString(undefined, { hour12 })}
+                      title={
+                        Number.isNaN(date.getTime()) ? date.toLocaleString() : absolute.format(date)
+                      }
                     >
-                      {formatTimeAgo(date, Date.now(), i18n.language)}
+                      {formatRelativeTime(date, Date.now(), relative)}
                     </time>
                   </div>
                   <div className="relative flex shrink-0 items-center gap-1">

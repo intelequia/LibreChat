@@ -1,8 +1,6 @@
 import { ErrorEvent } from 'eventsource';
-import { SseError } from '@modelcontextprotocol/sdk/client/sse.js';
 import { McpError, ErrorCode } from '@modelcontextprotocol/sdk/types.js';
-import { UnauthorizedError } from '@modelcontextprotocol/sdk/client/auth.js';
-import { StreamableHTTPError } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { SdkError, SdkErrorCode, SseError, UnauthorizedError } from '@modelcontextprotocol/client';
 import {
   MCPApiKeyReentryRequiredError,
   getMCPErrorResponse,
@@ -14,8 +12,45 @@ import {
   createScheduledMCPTransportError,
   ScheduledMCPBearerError,
   MCPAuthenticationRejectedError,
+  logMCPCallEnd,
 } from './errors';
+import { MCPQuestionError, MCPQuestionRefusedError } from './questions';
+import { httpError } from './__tests__/helpers/httpError';
 import { OboTokenResolutionError } from './oauth/obo';
+
+describe('logMCPCallEnd', () => {
+  const label = '[MCP][calendar][book]';
+  const end = (error: unknown, stopped = false) => {
+    const logger = { debug: jest.fn(), error: jest.fn() };
+    const controller = new AbortController();
+    if (stopped) controller.abort(new DOMException('Stopped', 'AbortError'));
+    const cancelled = logMCPCallEnd({ error, label, logger, signal: controller.signal });
+    return { cancelled, debug: logger.debug.mock.calls, errors: logger.error.mock.calls };
+  };
+
+  it('keeps a Stop and a question of the server out of the error log', () => {
+    expect(end(new DOMException('Stopped', 'AbortError'), true)).toEqual({
+      cancelled: true,
+      debug: [[`${label} Tool call cancelled by user abort`]],
+      errors: [],
+    });
+    const questions = [
+      new MCPQuestionError({ server: 'calendar', questions: [] }, 'book'),
+      new MCPQuestionRefusedError('calendar', 'book', 'more time than a call may take'),
+    ];
+    for (const question of questions) {
+      expect(end(question)).toEqual({ cancelled: false, debug: [], errors: [] });
+    }
+  });
+
+  it('logs a failure, also one in the moment of a Stop, and an abort nobody asked for', () => {
+    const failure = new Error('refused');
+    const errors = [[`${label} Error calling MCP tool:`, failure]];
+    expect(end(failure)).toEqual({ cancelled: false, debug: [], errors });
+    expect(end(failure, true)).toEqual({ cancelled: false, debug: [], errors });
+    expect(end(new DOMException('timeout', 'AbortError')).errors).toHaveLength(1);
+  });
+});
 
 describe('MCP initialization propagation', () => {
   it.each([
@@ -42,7 +77,7 @@ describe('MCP initialization propagation', () => {
 
 describe('direct bearer transport rejection classification', () => {
   it.each([
-    new StreamableHTTPError(401, 'unauthorized'),
+    httpError(401, 'unauthorized'),
     new SseError(403, 'forbidden', new ErrorEvent('error')),
     new UnauthorizedError(),
     new MCPTransportAuthenticationError(401),
@@ -54,7 +89,7 @@ describe('direct bearer transport rejection classification', () => {
     new McpError(ErrorCode.InternalError, 'downstream HTTP 401 invalid_token'),
     new McpError(401, 'invalid_token'),
     new Error('HTTP 401 invalid_token'),
-    new StreamableHTTPError(500, 'downstream HTTP 401'),
+    httpError(500, 'downstream HTTP 401'),
   ])('does not infer transport rejection from tool codes or messages: %s', (error) => {
     expect(isMCPTransportAuthenticationError(error)).toBe(false);
   });
@@ -64,8 +99,8 @@ describe('sign-in classification', () => {
   const quoted = 'upstream said HTTP 401: OAuth authentication required, invalid_token';
 
   it.each([
-    new StreamableHTTPError(500, `Error POSTing to endpoint: ${quoted}`),
-    new StreamableHTTPError(503, `Error POSTing to endpoint: ${quoted}`),
+    httpError(500, `Error POSTing to endpoint: ${quoted}`),
+    httpError(503, `Error POSTing to endpoint: ${quoted}`),
     new SseError(502, quoted, new ErrorEvent('error')),
     new Error(`Error POSTing to endpoint (HTTP 500): ${quoted}`),
   ])('does not read a server failure that quotes a 401 as a sign-in: %s', (error) => {
@@ -74,22 +109,19 @@ describe('sign-in classification', () => {
   });
 
   it.each([
-    new StreamableHTTPError(401, `Error POSTing to endpoint: ${quoted}`),
-    new StreamableHTTPError(403, `Error POSTing to endpoint: ${quoted}`),
+    httpError(401, `Error POSTing to endpoint: ${quoted}`),
+    httpError(403, `Error POSTing to endpoint: ${quoted}`),
     new SseError(401, 'Non-200 status code (401)', new ErrorEvent('error')),
     new Error('Error POSTing to endpoint (HTTP 401): no'),
     new Error(quoted),
-    new StreamableHTTPError(-1, quoted),
+    new SdkError(SdkErrorCode.ClientHttpUnexpectedContent, quoted),
   ])('still reads a refusal, or an error without a status, as a sign-in: %s', (error) => {
     expect(isOAuthAuthenticationError(error)).toBe(true);
     expect(readsAsMCPSignIn(error)).toBe(true);
   });
 
   it('still starts a sign-in for a server that answers 400 to a missing token', () => {
-    const error = new StreamableHTTPError(
-      400,
-      'Error POSTing to endpoint: no authorization header',
-    );
+    const error = httpError(400, 'Error POSTing to endpoint: no authorization header');
     expect(isOAuthAuthenticationError(error)).toBe(true);
   });
 
@@ -134,7 +166,7 @@ describe('scheduled resource transport recovery', () => {
   });
   it.each([
     new MCPTransportAuthenticationError(403),
-    new StreamableHTTPError(403, 'Forbidden'),
+    httpError(403, 'Forbidden'),
     new SseError(403, 'Forbidden', new ErrorEvent('error')),
     Object.assign(new Error('Resource denied'), { statusCode: 403 }),
   ])('maps a genuine resource 403 to restore_permission: %s', (error) => {

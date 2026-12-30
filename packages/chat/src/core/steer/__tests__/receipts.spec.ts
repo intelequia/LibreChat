@@ -185,6 +185,11 @@ describe('reconcileServerQueuedTurns', () => {
     });
   });
 
+  it('restores that a message was sent after a stop from its receipt alone', () => {
+    const [row] = reconcileServerQueuedTurns([], [receipt('a', { afterStop: true })], settled([]));
+    expect(row.afterStop).toBe(true);
+  });
+
   it.each(['local', 'stored'] as const)(
     'keeps a missing preview during %s reconciliation with delivery metadata present',
     (source) => {
@@ -213,6 +218,13 @@ describe('reconcileServerQueuedTurns', () => {
       expect(row.files?.[0]).not.toHaveProperty('text');
     },
   );
+
+  it('says that a row waits only while its receipt does', () => {
+    const waiting = reconcileServerQueuedTurns([], [receipt('a', { waiting: true })], settled([]));
+    expect(waiting[0].server).toMatchObject({ status: 'queued', waiting: true });
+    const taken = reconcileServerQueuedTurns(waiting, [receipt('a')], settled([]));
+    expect(taken[0].server).not.toHaveProperty('waiting');
+  });
 
   it('drops rows whose admission or cancellation is already settled', () => {
     const next = reconcileServerQueuedTurns(

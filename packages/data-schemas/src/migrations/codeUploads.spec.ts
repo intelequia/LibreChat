@@ -330,6 +330,35 @@ it('classifies code, unclassified, and search files and excludes vectordb, unfin
   expect(await claimsOf('pending-delete')).toEqual(['tok-pend']);
 });
 
+it('keeps claims that become unclassified even when search recovery is enabled', async () => {
+  const file = baseFile({
+    metadata: { codeDestination: true },
+    storageOperations: { provisioning: ['claim'] },
+  });
+  await files().insertOne(file);
+  const original = mongoose.mongo.Collection.prototype.updateOne;
+  const spy = jest
+    .spyOn(mongoose.mongo.Collection.prototype, 'updateOne')
+    .mockImplementationOnce(async function (this: unknown, filter, update, options) {
+      await files().updateOne(
+        { file_id: file.file_id },
+        { $unset: { 'metadata.codeDestination': '' } },
+      );
+      return original.call(this, filter, update, options);
+    });
+  try {
+    const result = await recoverStuckCodeUploads(mongoose.connection, {
+      dryRun: false,
+      writersPaused: true,
+      includeSearch: true,
+    });
+    expect(result).toMatchObject({ resolvedFiles: 0, skippedChanged: 1 });
+    expect(await claimsOf(file.file_id)).toEqual(['claim']);
+  } finally {
+    spy.mockRestore();
+  }
+});
+
 it('detects concurrent claim, nested-array, and eligibility changes via atomic CAS', async () => {
   await files().insertMany([
     baseFile({
@@ -549,4 +578,55 @@ it('caps listed records and tenant summaries while resolving all matching rows a
   } finally {
     spy.mockRestore();
   }
+});
+
+it('treats a claim described as a search upload as search, not as unclassified', async () => {
+  const file = baseFile({
+    storageOperations: {
+      provisioning: ['tok'],
+      searchUploads: [{ token: 'tok', namespace: 'agent-1', startedAt: new Date() }],
+    },
+  });
+  await files().insertOne(file);
+  const result = await recoverStuckCodeUploads(mongoose.connection, {
+    dryRun: false,
+    writersPaused: true,
+    includeUnclassified: true,
+  });
+  expect(result).toMatchObject({ resolvedFiles: 0, skippedSearch: 1 });
+  expect(await claimsOf(file.file_id)).toEqual(['tok']);
+});
+
+it('lists and releases every locked file of one account, whatever locked it', async () => {
+  const user = new ObjectId();
+  const provisioning = ['tok'];
+  const search = {
+    provisioning,
+    searchUploads: [{ token: 'tok', namespace: 'agent-1', startedAt: new Date() }],
+  };
+  const own = [
+    baseFile({ user, storageOperations: { provisioning } }),
+    baseFile({ user, storageOperations: { provisioning }, metadata: { codeDestination: true } }),
+    baseFile({ user, storageOperations: search }),
+  ];
+  const other = baseFile({ storageOperations: { provisioning } });
+  await files().insertMany([...own, other, baseFile({ user })]);
+  const ids = own.map((file) => file.file_id).sort();
+
+  const listed = await recoverStuckCodeUploads(mongoose.connection, { userId: user.toHexString() });
+  expect(listed.records.map((record) => record.file_id).sort()).toEqual(ids);
+  expect(await claimsOf(ids[0])).toEqual(provisioning);
+
+  const released = await recoverStuckCodeUploads(mongoose.connection, {
+    userId: user.toHexString(),
+    dryRun: false,
+    writersPaused: true,
+    includeUnclassified: true,
+    includeSearch: true,
+  });
+  expect(released).toMatchObject({ matchedFiles: 3, resolvedFiles: 3, skipped: 0 });
+  for (const id of ids) expect(await claimsOf(id)).toEqual([]);
+  const stored = await files().findOne({ file_id: own[2].file_id });
+  expect(stored?.storageOperations.searchUploads).toEqual([]);
+  expect(await claimsOf(other.file_id)).toEqual(provisioning);
 });

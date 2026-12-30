@@ -5,6 +5,7 @@ import {
   paramDefinitionSchema,
   agentsEndpointSchema,
   azureEndpointSchema,
+  baseEndpointSchema,
   endpointSchema,
   RetentionMode,
   isAllDataRetention,
@@ -627,6 +628,15 @@ describe('endpointSchema addParams validation', () => {
 });
 
 describe('agentsEndpointSchema', () => {
+  it('limits the secrets of an agent, also where only one limit is set', () => {
+    expect(agentsEndpointSchema.parse({}).secrets).toBeUndefined();
+    expect(agentsEndpointSchema.parse({ secrets: { maxPerAgent: 3 } }).secrets).toEqual({
+      maxPerAgent: 3,
+      maxNoteLength: 300,
+    });
+    expect(agentsEndpointSchema.safeParse({ secrets: { maxPerAgent: 21 } }).success).toBe(false);
+  });
+
   it('parses the stable prompt context setting, off by default', () => {
     expect(agentsEndpointSchema.parse({ promptCache: {} }).promptCache?.stableContext).toBe(false);
     expect(
@@ -774,6 +784,23 @@ describe('agentsEndpointSchema', () => {
       statefulCodeSessions: { allowedEnvironments: ['user'], principalWorkers },
     });
     expect(result.statefulCodeSessions?.principalWorkers).toEqual(principalWorkers);
+  });
+
+  it.each([
+    [{}, true],
+    [{ enabled: false }, false],
+  ])('reads browser setup %j as on unless it is switched off', (browserSetup, enabled) => {
+    const result = agentsEndpointSchema.parse({
+      statefulCodeSessions: { allowedEnvironments: ['user'], principalWorkers: { browserSetup } },
+    });
+    const parsed = result.statefulCodeSessions?.principalWorkers?.browserSetup;
+    expect(parsed).toMatchObject({
+      enabled,
+      maxPending: 128,
+      readyWaitMs: 1000,
+      readyCacheMs: 300000,
+    });
+    expect(parsed).not.toHaveProperty('instance');
   });
 
   it.each([-1, 0.5, Infinity, Number.MAX_SAFE_INTEGER + 1])(
@@ -1297,6 +1324,62 @@ describe('agentsEndpointSchema', () => {
     });
 
     expect(result.success).toBe(false);
+  });
+});
+
+describe('side call model parameters', () => {
+  const fields = [
+    'titleModelParameters',
+    'activityModelParameters',
+    'activityPhaseModelParameters',
+    'reasoningLabelModelParameters',
+  ] as const;
+  const accepted = {
+    temperature: 0.2,
+    top_p: 0.5,
+    topP: 0.5,
+    topK: 5,
+    frequency_penalty: 0,
+    presence_penalty: 0,
+    stop: ['X'],
+    max_tokens: 100,
+    maxTokens: 100,
+    maxOutputTokens: 100,
+    reasoning_effort: 'none',
+    verbosity: 'low',
+    useResponsesApi: false,
+    effort: 'low',
+    thinking: false,
+    thinkingBudget: 1024,
+    thinkingLevel: 'low',
+  };
+  const azure = { groups: [{ group: 'g', apiKey: 'k', models: { 'gpt-4': true } }] };
+
+  it.each(fields)('accepts every listed setting in %s, on Azure and under `all` too', (field) => {
+    const block = { [field]: accepted };
+    expect(baseEndpointSchema.parse(block)[field]).toEqual(accepted);
+    expect(azureEndpointSchema.parse({ ...azure, ...block })[field]).toEqual(accepted);
+    const config = configSchema.parse({ version: '1.0.0', endpoints: { all: block } });
+    expect(config.endpoints?.all?.[field]).toEqual(accepted);
+  });
+
+  it.each([
+    ['model', 'gpt-4o'],
+    ['region', 'us-east-1'],
+    ['baseURL', 'https://example.com'],
+    ['apiKey', 'key'],
+    ['headers', {}],
+    ['additionalModelRequestFields', {}],
+    ['reasoning_efort', 'none'],
+  ])('refuses %s', (key, value) => {
+    for (const field of fields) {
+      const block = { [field]: { [key]: value } };
+      expect(baseEndpointSchema.safeParse(block).success).toBe(false);
+      expect(azureEndpointSchema.safeParse({ ...azure, ...block }).success).toBe(false);
+      expect(configSchema.safeParse({ version: '1.0.0', endpoints: { all: block } }).success).toBe(
+        false,
+      );
+    }
   });
 });
 

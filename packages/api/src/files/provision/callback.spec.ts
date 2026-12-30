@@ -1,6 +1,10 @@
 import { Constants } from '@librechat/agents';
-import { FileSources, FileContext, EToolResources } from 'librechat-data-provider';
-import type { FileProvisionCommit, FileStorageClaim } from '@librechat/data-schemas';
+import { ErrorTypes, FileSources, FileContext, EToolResources } from 'librechat-data-provider';
+import type {
+  FileProvisionClaim,
+  FileProvisionCommit,
+  FileStorageClaim,
+} from '@librechat/data-schemas';
 import type { SubagentExecutionContext } from '@librechat/agents';
 import type { CodeEnvRef, TFile } from 'librechat-data-provider';
 import type { ProvisionCallbackDeps, ProvisionToolContext } from './callback';
@@ -10,7 +14,8 @@ import type { ServerRequest } from '~/types';
 import {
   createProvisionFilesCallback,
   createGeneratedFileQueue,
-  getProvisionedCodeFileNotice,
+  FilesUnavailableError,
+  getProvisionedFileNotice,
 } from './callback';
 import { createFileProvisionRecovery, withFileProvisioning } from '../operations';
 import { mergeCodeFilesIntoContext } from '~/agents/codeFilesSession';
@@ -18,6 +23,7 @@ import { getProjectFileOwner, markProjectFile } from '../rag/owner';
 import { prepareQueuedCodeFileContext } from '../code/queued';
 import { createSubagentCodeRouting } from '~/code/targets';
 import { createCodeApiUploadRegistry } from '~/utils';
+import { RagEmbeddingError } from '../rag/errors';
 
 jest.mock('@librechat/data-schemas', () => ({
   logger: { error: jest.fn(), warn: jest.fn(), debug: jest.fn(), info: jest.fn() },
@@ -48,6 +54,17 @@ function makeFile(overrides: Partial<TFile> = {}): TFile {
     context: FileContext.message_attachment,
     ...overrides,
   } as TFile;
+}
+
+async function getUnavailable(provisioning: Promise<unknown>): Promise<FilesUnavailableError> {
+  const error = await provisioning.then(
+    () => undefined,
+    (reason: unknown) => reason,
+  );
+  if (!(error instanceof FilesUnavailableError)) {
+    throw new Error('Expected the files to be unavailable', { cause: error });
+  }
+  return error;
 }
 
 function state(
@@ -125,7 +142,7 @@ function buildHarness({
   );
   const fileStorage = {
     recovery: createFileProvisionRecovery(),
-    acquireFileProvision: jest.fn(async (_claim: FileStorageClaim) => true),
+    acquireFileProvision: jest.fn(async (_claim: FileProvisionClaim) => true),
     releaseFileProvision: jest.fn(async (_claim: FileStorageClaim) => true),
     commitFileProvision: jest.fn(
       async ({ claim, code, entityId, embedded }: FileProvisionCommit) => {
@@ -325,14 +342,12 @@ describe('createProvisionFilesCallback', () => {
       finishWrite();
       await pending;
       expect(harness.fileStorage.releaseFileProvision).toHaveBeenCalledTimes(1);
+      const [{ search, ...claim }] = harness.fileStorage.acquireFileProvision.mock.calls[0];
+      expect(search).toEqual(destination === 'code' ? undefined : { namespace: 'user-1' });
       expect(harness.fileStorage.commitFileProvision).toHaveBeenCalledWith(
-        expect.objectContaining({
-          claim: harness.fileStorage.acquireFileProvision.mock.calls[0][0],
-        }),
+        expect.objectContaining({ claim }),
       );
-      expect(harness.fileStorage.releaseFileProvision.mock.calls[0]).toEqual(
-        harness.fileStorage.acquireFileProvision.mock.calls[0],
-      );
+      expect(harness.fileStorage.releaseFileProvision.mock.calls[0]).toEqual([claim]);
       expect(harness.fileStorage.acquireFileProvision).toHaveBeenCalledWith(
         expect.objectContaining({
           file_id: harness.file.file_id,
@@ -381,7 +396,8 @@ describe('createProvisionFilesCallback', () => {
       await expect(harness.provisionFiles(toolNames, 'agent-a')).rejects.toThrow(
         'Failed to provision',
       );
-      const originalClaim = harness.fileStorage.acquireFileProvision.mock.calls[0][0];
+      const [{ search: _search, ...originalClaim }] =
+        harness.fileStorage.acquireFileProvision.mock.calls[0];
       const next = createProvisionFilesCallback({
         req,
         fileStorage: harness.fileStorage,
@@ -1207,7 +1223,7 @@ describe('createProvisionFilesCallback', () => {
     expect(harness.updateCodeEnvRef).toHaveBeenCalledTimes(1);
   });
 
-  it('aborts the turn when the reference cannot be persisted', async () => {
+  it('refuses the code call when the reference cannot be persisted', async () => {
     const harness = buildHarness({
       contexts: [['agent-a', { provisionState: state([makeFile()], []) }]],
     });
@@ -1303,7 +1319,11 @@ describe('createProvisionFilesCallback', () => {
       codeImpl: jest.fn().mockRejectedValue(rateLimit),
     });
 
-    await expect(provisionFiles([Constants.EXECUTE_CODE], 'agent-a')).rejects.toBe(rateLimit);
+    await expect(provisionFiles([Constants.EXECUTE_CODE], 'agent-a')).rejects.toMatchObject({
+      code: 'CODE_API_RATE_LIMITED',
+      status: 429,
+      cause: rateLimit,
+    });
   });
 
   it('retains every failure when lazy code provisioning has mixed causes', async () => {
@@ -1526,7 +1546,7 @@ describe('createProvisionFilesCallback', () => {
     expect(agentToolContexts.get('agent-a')?.provisionState?.vectorDBFiles).toHaveLength(1);
   });
 
-  it('aborts the turn when search provisioning fails', async () => {
+  it('refuses the search when search provisioning fails', async () => {
     const vectorImpl = jest.fn(async () => {
       throw new Error('rag unreachable');
     });
@@ -1539,6 +1559,199 @@ describe('createProvisionFilesCallback', () => {
       /aborting tool execution rather than searching without them/,
     );
     expect(agentToolContexts.get('agent-a')?.provisionState?.vectorDBFiles).toHaveLength(1);
+  });
+
+  describe('a file the RAG API turned down', () => {
+    const good = () => makeFile({ file_id: 'good', filename: 'good.txt' });
+    const bad = () => makeFile({ file_id: 'bad', filename: 'bad.txt' });
+    const refusal = () => new RagEmbeddingError('RAG_EMBEDDING_REFUSED', { fileRefused: true });
+    const embedExcept = (failures: Record<string, () => Error>) =>
+      jest.fn(async ({ file }: { file: TFile }) => {
+        const failure = failures[file.file_id];
+        if (failure) throw failure();
+        return { embedded: true, fileUpdate: { file_id: file.file_id, embedded: true } };
+      });
+    const attempts = (mock: jest.Mock, fileId: string) =>
+      mock.mock.calls.filter(([{ file }]) => file.file_id === fileId).length;
+
+    it('searches the other files and names it, without another attempt in the same turn', async () => {
+      const vectorImpl = embedExcept({ bad: refusal });
+      const context: ProvisionToolContext = { provisionState: state([], [good(), bad()]) };
+      const { provisionFiles } = buildHarness({ contexts: [['agent-a', context]], vectorImpl });
+
+      for (let call = 0; call < 2; call++) {
+        const files = await provisionFiles(['file_search'], 'agent-a');
+        expect(getProvisionedFileNotice(files, 'file_search')).toBe(
+          'Note: These files could not be prepared for file search and were not searched: "bad.txt". The result covers the other files only.',
+        );
+        expect(getProvisionedFileNotice(files, Constants.EXECUTE_CODE)).toBeUndefined();
+      }
+      expect(attempts(vectorImpl, 'bad')).toBe(1);
+      expect(context.tool_resources?.[EToolResources.file_search]?.files).toEqual([
+        expect.objectContaining({ file_id: 'good' }),
+      ]);
+    });
+
+    it('searches files indexed earlier when the only new one is refused', async () => {
+      const { provisionFiles } = buildHarness({
+        contexts: [
+          [
+            'agent-a',
+            {
+              provisionState: state([], [bad()]),
+              tool_resources: { [EToolResources.file_search]: { file_ids: ['knowledge'] } },
+            },
+          ],
+        ],
+        vectorImpl: embedExcept({ bad: refusal }),
+      });
+
+      const files = await provisionFiles(['file_search'], 'agent-a');
+      expect(getProvisionedFileNotice(files, 'file_search')).toContain('"bad.txt"');
+    });
+
+    it.each([
+      ['an attachment', undefined],
+      ['a file listed on the agent', { [EToolResources.file_search]: { file_ids: ['bad'] } }],
+    ])('does not search when no file is left besides %s', async (_label, tool_resources) => {
+      const { provisionFiles } = buildHarness({
+        contexts: [['agent-a', { provisionState: state([], [bad()]), tool_resources }]],
+        vectorImpl: embedExcept({ bad: refusal }),
+      });
+
+      for (let call = 0; call < 2; call++) {
+        const error = await getUnavailable(provisionFiles(['file_search'], 'agent-a'));
+        expect(error.noteFor('file_search')).toBe(
+          'This tool was not run. These files could not be prepared for file search and cannot be searched: "bad.txt".',
+        );
+      }
+    });
+
+    it.each([
+      ['an unreachable service', () => new RagEmbeddingError('RAG_EMBEDDING_REFUSED')],
+      ['an unknown outcome', () => new RagEmbeddingError('RAG_EMBEDDING_OUTCOME_UNKNOWN')],
+      ['any other failure', () => new Error('storage is down')],
+    ])('still holds the search back after %s', async (_label, failure) => {
+      const context: ProvisionToolContext = { provisionState: state([], [good(), bad()]) };
+      const { provisionFiles } = buildHarness({
+        contexts: [['agent-a', context]],
+        vectorImpl: embedExcept({ bad: failure }),
+      });
+
+      const error = await getUnavailable(provisionFiles(['file_search'], 'agent-a'));
+      expect(error.noteFor('file_search')).toContain('"bad.txt"');
+      expect(context.provisionState?.vectorDBFiles).toEqual([
+        expect.objectContaining({ file_id: 'bad' }),
+      ]);
+    });
+
+    it('names both files while another one may still arrive', async () => {
+      const vectorImpl = embedExcept({
+        bad: refusal,
+        late: () => new RagEmbeddingError('RAG_EMBEDDING_REFUSED'),
+      });
+      const late = makeFile({ file_id: 'late', filename: 'late.txt' });
+      const { provisionFiles } = buildHarness({
+        contexts: [['agent-a', { provisionState: state([], [good(), bad(), late]) }]],
+        vectorImpl,
+      });
+
+      const error = await getUnavailable(provisionFiles(['file_search'], 'agent-a'));
+      expect(error.noteFor('file_search')).toContain('"late.txt", "bad.txt"');
+    });
+
+    it('tells the search about it when the code call beside it cannot run', async () => {
+      const { provisionFiles } = buildHarness({
+        contexts: [['agent-a', { provisionState: state([makeFile()], [good(), bad()]) }]],
+        codeImpl: jest.fn().mockRejectedValue(new Error('code service is down')),
+        vectorImpl: embedExcept({ bad: refusal }),
+      });
+
+      const error = await getUnavailable(
+        provisionFiles([Constants.EXECUTE_CODE, 'file_search'], 'agent-a'),
+      );
+      expect(error.noteFor('file_search')).toBeUndefined();
+      expect(error.files).toHaveLength(0);
+      expect(getProvisionedFileNotice(error.files, 'file_search')).toContain('"bad.txt"');
+    });
+  });
+
+  it('tells each tool only about the files it would have read', async () => {
+    const { provisionFiles } = buildHarness({
+      contexts: [
+        [
+          'agent-a',
+          {
+            provisionState: state(
+              [
+                makeFile({ file_id: 'refused', filename: 'refused.csv' }),
+                makeFile({ file_id: 'limited', filename: 'limited.csv' }),
+              ],
+              [makeFile({ file_id: 'searched', filename: 'searched.pdf' })],
+            ),
+          },
+        ],
+      ],
+      codeImpl: jest.fn(async ({ file }: { file: TFile }) => {
+        if (file.file_id === 'refused') {
+          throw new Error('connect ECONNREFUSED 10.0.0.7:8000');
+        }
+        throw Object.assign(new Error('rate limited'), {
+          code: 'CODE_API_RATE_LIMITED',
+          status: 429,
+        });
+      }),
+      vectorImpl: jest.fn().mockRejectedValue(new Error('rag unreachable at 10.0.0.8')),
+    });
+
+    const error = await getUnavailable(
+      provisionFiles([Constants.EXECUTE_CODE, 'file_search'], 'agent-a'),
+    );
+
+    expect(error.noteFor(Constants.EXECUTE_CODE)).toBe(
+      'This tool was not run. These files could not be handed to the code environment and are not available there: "refused.csv". The code environment has reached its rate limit for uploads, so these files are not available there yet: "limited.csv". Try again later.',
+    );
+    expect(error.noteFor('file_search')).toBe(
+      'This tool was not run. These files could not be prepared for file search and cannot be searched: "searched.pdf".',
+    );
+    expect(error.noteFor('web_search')).toBeUndefined();
+    expect(error.files).toEqual([]);
+  });
+
+  it('keeps uploaded files for the code call when only the search failed', async () => {
+    const context: ProvisionToolContext = {
+      provisionState: state([makeFile()], [makeFile({ file_id: 'searched' })]),
+    };
+    const { provisionFiles } = buildHarness({
+      contexts: [['agent-a', context]],
+      vectorImpl: jest.fn().mockRejectedValue(new Error('rag unreachable')),
+    });
+
+    const error = await getUnavailable(
+      provisionFiles([Constants.EXECUTE_CODE, 'file_search'], 'agent-a'),
+    );
+
+    expect(error.noteFor(Constants.EXECUTE_CODE)).toBeUndefined();
+    expect(error.files.map((file) => file.id)).toEqual(['remote-1']);
+    expect(context.pendingProvisionedCodeFiles).toBeUndefined();
+  });
+
+  it('leaves uploaded files for a later call when the only code call cannot run', async () => {
+    const { provisionFiles } = buildHarness({
+      contexts: [
+        ['agent-a', { provisionState: state([makeFile()], [makeFile({ file_id: 'searched' })]) }],
+      ],
+      vectorImpl: jest.fn().mockRejectedValue(new Error('rag unreachable')),
+    });
+
+    const error = await getUnavailable(
+      provisionFiles([Constants.BASH_PROGRAMMATIC_TOOL_CALLING], 'agent-a'),
+    );
+    expect(error.noteFor(Constants.BASH_PROGRAMMATIC_TOOL_CALLING)).toContain('file search');
+    expect(error.files).toEqual([]);
+
+    const files = await provisionFiles([Constants.EXECUTE_CODE], 'agent-a');
+    expect(files.map((file) => file.id)).toEqual(['remote-1']);
   });
 
   it('ignores tool batches that need neither code nor search', async () => {
@@ -1742,7 +1955,10 @@ describe('createProvisionFilesCallback batched code uploads', () => {
     const { logger } = jest.requireMock('@librechat/data-schemas');
     logger.error.mockClear();
 
-    await expect(h.provisionFiles([Constants.EXECUTE_CODE], 'agent-a')).rejects.toBe(rateLimit);
+    await expect(h.provisionFiles([Constants.EXECUTE_CODE], 'agent-a')).rejects.toMatchObject({
+      code: 'CODE_API_RATE_LIMITED',
+      cause: rateLimit,
+    });
 
     expect(logger.error).toHaveBeenCalledTimes(1);
     expect(provisionState.codeEnvFiles).toHaveLength(30);
@@ -1765,7 +1981,9 @@ describe('createProvisionFilesCallback batched code uploads', () => {
       },
     );
 
-    await expect(h.provisionFiles([Constants.EXECUTE_CODE], 'agent-a')).rejects.toBe(errors[1]);
+    const error = await getUnavailable(h.provisionFiles([Constants.EXECUTE_CODE], 'agent-a'));
+    expect(error.code).toBe('CODE_API_RATE_LIMITED');
+    expect(error.noteFor(Constants.EXECUTE_CODE)).toContain('Try again in 219 seconds.');
   });
 
   it('names the rate limit when other files failed for another reason', async () => {
@@ -1787,6 +2005,7 @@ describe('createProvisionFilesCallback batched code uploads', () => {
     await expect(h.provisionFiles([Constants.EXECUTE_CODE], 'agent-a')).rejects.toMatchObject({
       message:
         'Failed to provision 3 file(s) to the code environment; aborting tool execution rather than running without them. The Code API rate limit turned away 2 of them (retry in 262s)',
+      code: ErrorTypes.CODE_FILES_REFUSED,
       errors: expect.arrayContaining([unknown, rateLimit]),
     });
   });
@@ -1942,6 +2161,19 @@ describe('files a tool generates during the run', () => {
     expect(h.provisionToCodeEnv).toHaveBeenCalledTimes(1);
   });
 
+  it('still prepares the files of a search beside a code call missing an image', async () => {
+    const h = harness([['agent-a', { provisionState: state([], [makeFile()]) }]]);
+    h.queue(Promise.resolve(null), { executingAgentId: 'agent-a' });
+
+    const error = await getUnavailable(
+      h.provisionFiles([Constants.EXECUTE_CODE, 'file_search'], 'agent-a'),
+    );
+
+    expect(error.noteFor(Constants.EXECUTE_CODE)).toContain('1 generated file(s)');
+    expect(error.noteFor('file_search')).toBeUndefined();
+    expect(h.provisionToVectorDB).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps the image with the agent that generated it', async () => {
     const h = harness([
       ['agent-a', {}],
@@ -2082,14 +2314,18 @@ describe('oversized Code API file rejections (HTTP 413)', () => {
     expect(provisioned).toEqual([
       expect.objectContaining({ id: 'remote-small-csv', name: 'notes.csv' }),
     ]);
-    expect(getProvisionedCodeFileNotice(provisioned)).toContain('"scan.pdf" (60 MB)');
-    expect(getProvisionedCodeFileNotice(provisioned)).toContain('upload size limit');
+    expect(getProvisionedFileNotice(provisioned, Constants.EXECUTE_CODE)).toContain(
+      '"scan.pdf" (60 MB)',
+    );
+    expect(getProvisionedFileNotice(provisioned, Constants.EXECUTE_CODE)).toContain(
+      'upload size limit',
+    );
     expect(provisionState.codeEnvFiles).toEqual([]);
     expect(provisionState.tooLargeCodeFiles?.map((f) => f.file_id)).toEqual(['big-pdf']);
 
     const second = await provisionFiles([Constants.EXECUTE_CODE], 'agent-a');
     expect(second).toEqual([]);
-    expect(getProvisionedCodeFileNotice(second)).toBeUndefined();
+    expect(getProvisionedFileNotice(second, Constants.EXECUTE_CODE)).toBeUndefined();
     expect(h.provisionToCodeEnv).toHaveBeenCalledTimes(2);
   });
 
@@ -2152,7 +2388,9 @@ describe('oversized Code API file rejections (HTTP 413)', () => {
     failFlaky = false;
     const recovered = await h.provisionFiles([Constants.EXECUTE_CODE], 'agent-a');
     expect(recovered).toEqual([expect.objectContaining({ id: 'remote-flaky', name: 'flaky.csv' })]);
-    expect(getProvisionedCodeFileNotice(recovered)).toContain('"scan.pdf" (30 MB)');
+    expect(getProvisionedFileNotice(recovered, Constants.EXECUTE_CODE)).toContain(
+      '"scan.pdf" (30 MB)',
+    );
   });
 
   it('clears stale oversized entries once a re-queued file provisions successfully', async () => {
@@ -2177,6 +2415,6 @@ describe('oversized Code API file rejections (HTTP 413)', () => {
     expect(provisioned).toHaveLength(1);
     expect(provisionState.tooLargeCodeFiles).toBeUndefined();
     expect(ctx.pendingOversizedCodeFiles).toBeUndefined();
-    expect(getProvisionedCodeFileNotice(provisioned)).toBeUndefined();
+    expect(getProvisionedFileNotice(provisioned, Constants.EXECUTE_CODE)).toBeUndefined();
   });
 });

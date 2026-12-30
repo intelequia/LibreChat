@@ -304,6 +304,8 @@ endpoints:
       - web_search
       - artifacts
       - artifact_tools
+      - schedule
+      - subscribe
       - subagents
       - subagent_graphs
       - actions

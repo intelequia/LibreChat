@@ -27,7 +27,7 @@ import type { RowSelectionState, SortingState, Updater } from '@tanstack/react-t
 import type { OnTrashed } from '~/hooks/Files/useDeleteFilesFromTable';
 import type { CaptureAttachments } from '~/hooks/Files/useDraftUndo';
 import type { RowToggleHandler } from './Columns';
-import { useDeleteFilesFromTable } from '~/hooks/Files';
+import { useDeleteFailure, useDeleteFilesFromTable } from '~/hooks/Files';
 import { useColumns } from './Columns';
 import { Controls } from './Controls';
 import { useLocalize } from '~/hooks';
@@ -51,7 +51,7 @@ function columnWidth(id: string, size: number, narrow: boolean) {
   if (id === 'actions') {
     return narrow
       ? 'calc(var(--theme-button-height-xs, 1.75rem) + 1rem)'
-      : 'calc(var(--theme-icon-button-size-sm, 2rem) + 2rem)';
+      : 'calc(var(--theme-icon-button-size-sm, 2rem) + 3.25rem)';
   }
   if (id === 'select' && narrow) {
     return 'calc(var(--theme-checkbox-size, 1rem) + 1rem)';
@@ -520,7 +520,8 @@ export default function DataTable({
   const [snapshot, setSnapshot] = useState<TFile[]>([]);
   const bulkTrigger = useRef<HTMLButtonElement>(null);
   const [hasFailure, setHasFailure] = useState(false);
-  const { deleteFiles } = useDeleteFilesFromTable(onTrashed, capture);
+  const { deleteFiles, lockedFiles } = useDeleteFilesFromTable(onTrashed, capture);
+  const describeFailure = useDeleteFailure();
   const deleteFilesRef = useRef(deleteFiles);
   deleteFilesRef.current = deleteFiles;
 
@@ -715,7 +716,7 @@ export default function DataTable({
           </div>
         </div>
       </div>
-      {hasFailure && <Alert variant="error">{localize('com_ui_delete_partial_failure')}</Alert>}
+      {hasFailure && <Alert variant="error">{describeFailure(lockedFiles)}</Alert>}
       <FilesGrid
         data={data}
         total={total}

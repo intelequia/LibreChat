@@ -106,10 +106,12 @@ function resolverMethods() {
       }),
     ),
     releaseAgentQueuedTurn: jest.fn(async () => ({ outcome: 'released' as const, turn })),
-    beginAgentQueuedTurnAdmission: jest.fn(async () => ({
-      outcome: 'started' as const,
-      turn,
-    })),
+    beginAgentQueuedTurnAdmission: jest.fn(
+      async (..._args: Parameters<AgentQueuedTurnMethods['beginAgentQueuedTurnAdmission']>) => ({
+        outcome: 'started' as const,
+        turn,
+      }),
+    ),
     getEffectiveAgentQueuedTurnPredecessor: jest.fn(
       async (
         ..._args: Parameters<AgentQueuedTurnMethods['getEffectiveAgentQueuedTurnPredecessor']>
@@ -184,6 +186,35 @@ describe('Agent queued-turn continuation', () => {
       const prepared = await resolve(delivery, { idempotencyKey: 'delivery-1' } as never);
       expect(prepared?.status).toBe('ready');
       expect(prepared?.status === 'ready' && prepared.codeApprovalMode).toBe(mode);
+    },
+  );
+
+  it.each([undefined, NOW - 1_500])(
+    'hands over the mode a message was sent with, and when: %s',
+    async (sentAt) => {
+      const { methods, spies } = resolverMethods();
+      spies.getConvo.mockResolvedValue({
+        tenantId: 'tenant-1',
+        agent_id: 'agent-1',
+        ...{ codeApprovalMode: 'ask' },
+      });
+      const turn = {
+        ...claim(),
+        codeApprovalMode: 'fullAccess' as const,
+        ...(sentAt != null && { codeApprovalModeSentAt: new Date(sentAt) }),
+      };
+      spies.claimNextAgentQueuedTurn.mockResolvedValue({ outcome: 'acquired', claim: turn });
+      const resolve = createAgentQueuedTurnResolver({
+        methods,
+        getGenerationJob: async () => null,
+      });
+      await expect(
+        resolve(envelope(), { idempotencyKey: 'delivery-1' } as never),
+      ).resolves.toMatchObject({
+        status: 'ready',
+        codeApprovalMode: 'fullAccess',
+        codeApprovalModeSentAt: sentAt ?? turn.createdAt.getTime(),
+      });
     },
   );
 
@@ -511,6 +542,38 @@ describe('Agent queued-turn continuation', () => {
     expect(spies.markAgentQueuedTurnAdmitted).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['one that has settled', { status: 'complete' }, NOW + 50],
+    ['one whose job expired', null, NOW + 50],
+    [
+      'none when this delivery started it',
+      { status: 'complete', metadata: { idempotencyClientRequestId: 'trigger-1' } },
+      undefined,
+    ],
+  ])('admits behind the latest generation: %s', async (_case, job, latest) => {
+    const { methods, spies } = resolverMethods();
+    const reads: string[] = [];
+    const resolve = createAgentQueuedTurnResolver({
+      methods,
+      getGenerationJob: async () => {
+        reads.push('job');
+        return job;
+      },
+      getGenerationEpoch: async () => {
+        reads.push('epoch');
+        return NOW + 50;
+      },
+      now: () => NOW,
+      claimBy: 'worker-1',
+    });
+
+    await resolve(envelope(), { idempotencyKey: 'trigger-1' });
+
+    const [[input]] = spies.beginAgentQueuedTurnAdmission.mock.calls;
+    expect(input.settledGenerationCreatedAt).toBe(latest);
+    expect(reads).toEqual(['epoch', 'job']);
+  });
+
   it('uses the latest admitted queued generation as the effective predecessor epoch', async () => {
     const { methods, spies } = resolverMethods();
     const claimed = claim();
@@ -711,6 +774,116 @@ describe('Agent queued-turn continuation', () => {
     },
   );
 
+  describe('a turn sent after its predecessor was stopped', () => {
+    const RUN = NOW - 10_000;
+    const stopped = { status: 'aborted', createdAt: RUN };
+    const response = (parentMessageId: string, terminal: { unfinished?: true; error?: true }) =>
+      persistedMessage({
+        messageId: 'response-1',
+        parentMessageId,
+        isCreatedByUser: false,
+        createdAt: new Date(NOW),
+        ...terminal,
+      });
+    const settle = async (
+      queued: Partial<AgentQueuedTurnClaim>,
+      job: { status: string; createdAt: number } | null,
+      messages: IMessage[],
+    ) => {
+      const { methods, spies } = resolverMethods();
+      spies.claimNextAgentQueuedTurn.mockResolvedValueOnce({
+        outcome: 'acquired',
+        claim: { ...claim(), expectedPredecessorCreatedAt: RUN, ...queued },
+      });
+      spies.getMessages.mockResolvedValueOnce(messages);
+      const expedite = jest.fn();
+      const resolve = createAgentQueuedTurnResolver({
+        methods,
+        getGenerationJob: async () => job,
+        expedite,
+        now: () => NOW,
+        claimBy: 'worker-1',
+      });
+      const result = await resolve(envelope(), { idempotencyKey: 'trigger-1' });
+      const [[claimed]] = spies.claimNextAgentQueuedTurn.mock.calls;
+      return { result, expedite, claimed, release: spies.releaseAgentQueuedTurn };
+    };
+    const user = persistedMessage({
+      messageId: 'assistant-1',
+      parentMessageId: null,
+      isCreatedByUser: true,
+      createdAt: new Date(NOW - 5_000),
+    });
+
+    it.each([
+      ['its job is kept', stopped],
+      ['its job is gone', null],
+    ])('runs behind the stopped response while %s', async (_label, job) => {
+      const { result, release, expedite, claimed } = await settle({ afterStop: true }, job, [
+        user,
+        response('assistant-1', { unfinished: true }),
+      ]);
+      expect(claimed.abortedRunCreatedAt).toBe(job?.createdAt);
+      expect(result).toMatchObject({ status: 'ready', parentMessageId: 'response-1' });
+      expect(release).not.toHaveBeenCalled();
+      expect(expedite).not.toHaveBeenCalled();
+    });
+
+    it('is woken once a turn from before the stop is held', async () => {
+      const { release, expedite } = await settle({}, stopped, [
+        user,
+        response('assistant-1', { unfinished: true }),
+      ]);
+      expect(expedite).toHaveBeenCalledTimes(1);
+      expect(expedite).toHaveBeenCalledWith({
+        user: envelope().principal.userId,
+        conversationId: envelope().target.conversationId,
+        settled: true,
+      });
+      expect(release.mock.invocationCallOrder[0]).toBeLessThan(
+        expedite.mock.invocationCallOrder[0],
+      );
+    });
+
+    it.each([
+      ['it was sent before the stop', {}, stopped, 'assistant-1', { unfinished: true }],
+      [
+        'a later run was stopped too',
+        { afterStop: true },
+        { status: 'aborted', createdAt: RUN + 1 },
+        'user-2',
+        { unfinished: true },
+      ],
+      [
+        'a later run was stopped too and its job is gone',
+        { afterStop: true },
+        null,
+        'user-2',
+        { unfinished: true },
+      ],
+      [
+        'the run failed',
+        { afterStop: true },
+        { status: 'error', createdAt: RUN },
+        'assistant-1',
+        { error: true },
+      ],
+    ] as const)('waits for its sender when %s', async (_label, queued, job, parent, terminal) => {
+      const { result, release } = await settle(queued, job, [
+        user,
+        persistedMessage({
+          messageId: 'user-2',
+          parentMessageId: 'assistant-1',
+          isCreatedByUser: true,
+          createdAt: new Date(NOW - 1_000),
+        }),
+        response(parent, terminal),
+      ]);
+      expect(result).toEqual({ status: 'settled' });
+      expect(release).toHaveBeenCalledWith(expect.objectContaining({ disposition: 'dead' }));
+    });
+  });
+
   it('allows an explicitly prioritized interrupt successor after its predecessor is unfinished', async () => {
     const { methods, spies } = resolverMethods();
     const prioritized = claim();
@@ -798,6 +971,30 @@ describe('Agent queued-turn continuation', () => {
         claimId: 'trigger-1',
         claimBy: 'worker-1',
         disposition: 'retry',
+      }),
+    );
+  });
+
+  it('gives a message back as waiting while no run process takes it', async () => {
+    const { methods, spies } = resolverMethods();
+    const resolve = createAgentQueuedTurnResolver({
+      methods,
+      getGenerationJob: async () => null,
+      now: () => NOW,
+      claimBy: 'worker-1',
+    });
+    const prepared = await resolve(envelope(), { idempotencyKey: 'trigger-1' });
+    if (prepared?.status !== 'ready') {
+      throw new Error('Expected a ready queued turn');
+    }
+    await prepared.releaseWhileWaiting?.();
+    expect(spies.releaseAgentQueuedTurn).toHaveBeenCalledTimes(1);
+    expect(spies.releaseAgentQueuedTurn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        queuedTurnId: 'queued-turn-1',
+        claimId: 'trigger-1',
+        disposition: 'retry',
+        waiting: true,
       }),
     );
   });

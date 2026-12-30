@@ -15,6 +15,10 @@ export type TArtifact = {
   currentVersion: number;
   /** The page of the current version reads live data. */
   isLive?: true;
+  /** Somebody has kept notes on it. */
+  isNoted?: true;
+  /** Notes on it are shown without names. */
+  hidesNames?: true;
   /** Send as `expectedRevision` when changing the title or description. */
   revision: number;
   /** Permission bits the caller holds. `0` for someone who only manages artifacts. */
@@ -265,11 +269,25 @@ export type TArtifactLink = {
   /** Null when it has no end. */
   expiresAt: string | null;
   createdAt: string;
+  /** It opens nothing now: whoever chose its present state may not make the artifact public. */
+  isBlocked?: true;
+};
+
+/** What may be chosen as the end of a link, as the server checks it. */
+export type TArtifactLinkEnds = {
+  /** Days a new link lasts when nothing is chosen. */
+  usual: number;
+  /** The most days that can be chosen. */
+  most: number;
+  /** Whether a link may have no end. */
+  endless: boolean;
 };
 
 export type TArtifactLinkState = {
   /** Null: the artifact has no public link. */
   link: TArtifactLink | null;
+  /** Only for who may make public links. An older server does not send it. */
+  ends?: TArtifactLinkEnds;
   /** Pages may show other artifacts here, which visitors may not see. */
   hasEmbeds?: true;
 };
@@ -310,6 +328,20 @@ export type TPublicArtifact = {
   expiresAt: string;
 };
 
+/** What an open page has on the screen, by the addresses that its content was loaded from. */
+export type TArtifactCheckRequest = {
+  page: string;
+  /** Of what it shows in its places. */
+  places: string[];
+};
+
+export type TArtifactCheck = {
+  /** `replaced`: ask for the page again, which now shows something else. */
+  page: 'shown' | 'replaced' | 'gone';
+  /** The places to ask for again, by their index in what was sent. */
+  stale: number[];
+};
+
 /**
  * What was found out when a version was displayed. The page writes it itself, so its texts are as
  * untrusted as the artifact.
@@ -335,6 +367,68 @@ export type TArtifactFindings = {
 /** `renderId` is made up by the sender for each display. */
 export type TArtifactReport = TArtifactFindings & { renderId: string };
 
+/** What the page has at a place. Written by the page itself. */
+export type TArtifactElement = { name: string; text?: string };
+
+/** One mark of a drawing. Its number is its place in the list. */
+export type TArtifactMark = {
+  type: 'pen' | 'box' | 'arrow' | 'pin';
+  /** Left, top, width and height in thousandths of what was visible. For an arrow, its tip. */
+  box: [number, number, number, number];
+  element?: TArtifactElement;
+  inside?: TArtifactElement[];
+};
+
+/** Where a person marked a version. Their notes are in the message that names it. */
+export type TArtifactMarkup = {
+  /** Width and height of what was visible, in CSS pixels. */
+  size: [number, number];
+  marks: TArtifactMark[];
+};
+
+export type TSavedArtifactMarkup = { markupId: string };
+
+/** A mark with its note, as it is kept on an artifact. Nothing in it was written by the page. */
+export type TArtifactNoteMark = {
+  type: TArtifactMark['type'];
+  /** Across and down, in thousandths of what was visible. */
+  points: [number, number][];
+  /**
+   * How far the page was scrolled there, in pixels. With `isInPart`, the part of it as well. With
+   * `isFixed`, the part alone, if anything.
+   */
+  scroll: number;
+  /** It moves with the part of the page that scrolls most, and not only with the page. */
+  isInPart?: boolean;
+  /** It stays where it is while the page scrolls. */
+  isFixed?: boolean;
+  note?: string;
+};
+
+export type TKeepArtifactNotes = {
+  size: [number, number];
+  marks: TArtifactNoteMark[];
+  /** What the person was told: whether others see their name with these notes. */
+  isNamed: boolean;
+};
+
+export type TArtifactNote = TArtifactNoteMark & {
+  noteId: string;
+  /** The version it is on. */
+  version: number;
+  size: [number, number];
+  /** Absent if the name is not known, or not shown. */
+  author?: string;
+  /** Shown without a name. `createdAt` is then only the day. */
+  isUnnamed?: true;
+  /** Tells apart those who kept notes without a name, on this artifact alone. */
+  reader?: number;
+  isOwn: boolean;
+  createdAt: string;
+};
+
+export type TArtifactNoteList = { notes: TArtifactNote[] };
+
 /** Answers a run that waits for a report: this client does not display the version. */
 export type TArtifactDecline = {
   /** The `ask` of the event that is answered. */
@@ -357,6 +451,8 @@ export type TArtifactEntry = TArtifact & {
   owner?: string;
   /** It is shared with everyone, and not only with this person. */
   everyone?: true;
+  /** It has a public link. Only told to whoever may share it. */
+  isLinked?: true;
 };
 export type TArtifactList = { data: TArtifactEntry[]; nextCursor: string | null };
 
@@ -394,10 +490,24 @@ export type TArtifactErrorCode =
   | 'view_unavailable'
   | 'report_too_large'
   | 'too_many_reports'
+  /** Drawing on artifacts is switched off, or not for this person. */
+  | 'markup_disabled'
+  | 'markup_too_large'
+  | 'too_many_markups'
+  /** This person, or everybody together, has kept as many notes on the artifact as it can have. */
+  | 'notes_full'
+  /** Names are shown and the person was told that they are not, or the other way round. */
+  | 'names_changed'
+  /** Deleted already, or never one that this person may delete. */
+  | 'note_not_found'
   | 'links_disabled'
   | 'link_conflict'
   | 'invalid_end'
   | 'too_many_links'
+  /** An open page asked too often whether it may go on showing what it shows. */
+  | 'too_many_checks'
+  /** The session has ended: sign in again, or renew it. */
+  | 'sign_in'
   /** The sources do not build. Nothing was saved. */
   | 'build_failed'
   /** This server cannot build now, or not at all. Says nothing about the sources. */

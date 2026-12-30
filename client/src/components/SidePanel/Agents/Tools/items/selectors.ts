@@ -80,6 +80,10 @@ function isBuiltinSelected(
       return form.tools.includes(AgentCapabilities.agent_builder);
     case 'artifact_tools':
       return form.tools.includes(AgentCapabilities.artifact_tools);
+    case 'schedule':
+      return form.tools.includes(AgentCapabilities.schedule);
+    case 'subscribe':
+      return form.tools.includes(AgentCapabilities.subscribe);
     default:
       return false;
   }
@@ -109,6 +113,22 @@ export function mcpServerToken(serverName: string): string {
  */
 export function mcpAllToken(serverName: string): string {
   return `${Constants.mcp_all}${Constants.mcp_delimiter}${serverName}`;
+}
+
+/**
+ * Whether a token is a server-level marker entry (placeholder pin or legacy
+ * bare/prefixed server reference) rather than a concrete tool or wildcard
+ * choice for that server.
+ */
+export function isMcpServerMarker(token: string, serverName: string): boolean {
+  const normalized = normalizeServerName(serverName);
+  return (
+    token === mcpServerToken(serverName) ||
+    token === serverName ||
+    token === `${MCP_PREFIX}${serverName}` ||
+    (normalized !== serverName &&
+      (token === mcpServerToken(normalized) || token === `${MCP_PREFIX}${normalized}`))
+  );
 }
 
 /**

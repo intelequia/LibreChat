@@ -9,6 +9,7 @@ import type {
   SearchResultData,
   TEndpointsConfig,
   TForkConvoRequest,
+  TAcceptRatingRequest,
   TUpdateFeedbackRequest,
   TUpdateFeedbackResponse,
 } from 'librechat-data-provider';
@@ -35,6 +36,7 @@ export type MessageBodySlotProps = {
   enterEdit: (cancel: boolean) => void;
   error: boolean;
   isSubmitting: boolean;
+  isResuming?: boolean;
   unfinished: boolean;
   isCreatedByUser: boolean;
   siblingIdx: number;
@@ -53,6 +55,12 @@ export type EventSubscriptionSlotProps = {
   subscription: string;
   /** The conversation's agent, whose Events section holds the subscription. */
   agentId?: string | null;
+};
+
+/** What the notice under an event turn renders from. */
+export type EventNoticeSlotProps = EventSubscriptionSlotProps & {
+  /** The event turn itself, so a host can tell whether it is still the latest. */
+  messageId: string;
 };
 
 /** The message a row hands a slot that draws one piece of it. */
@@ -139,6 +147,9 @@ export type MessageFeedbackWrite = (
   payload: TUpdateFeedbackRequest,
   events: MessageFeedbackEvents,
 ) => void;
+
+/** Saves that the reader finds the result of a rated tool call fine. */
+export type RatingAccept = (call: TAcceptRatingRequest) => void;
 
 /** The renderer a message is displayed with: `full` for model text, `lite` for user markdown. */
 export type MarkdownVariant = 'full' | 'lite';
@@ -252,6 +263,9 @@ export interface MessagesHost {
   useFollowResponse?: () => boolean;
   /** The read-state storage the list marks a conversation seen through. */
   useSeenSource: () => ConversationSeenSource;
+  /** Whether a run writes an answer into the conversation that the page cannot follow, such as one
+   *  started through the API. The list then shows a waiting row under the question. */
+  useIsAnswering?: (conversationId: string | null | undefined) => boolean;
   /** The conversation's cached messages, refreshed as they stream when isStreaming is set; undefined until loaded or without a conversation. */
   useIsCompactionCovered?: (
     conversationId: string | null | undefined,
@@ -271,6 +285,11 @@ export interface MessagesHost {
   useStreamedAttachments: (messageId: string) => TAttachment[] | undefined;
   /** Writes feedback on one message of a conversation. */
   useMessageFeedback: (conversationId: string, messageId: string) => MessageFeedbackWrite;
+  /**
+   * Keeps with a message that its reader finds a rated tool call fine. The host updates its
+   * messages at once. Without it, the note of such a call has no control for that.
+   */
+  useAcceptRating?: (conversationId: string, messageId: string) => RatingAccept;
 
   /**
    * Renders a message author's icon, for a host with icons of its own. Without it a row draws the
@@ -319,6 +338,8 @@ export interface MessagesHost {
    * it. A host without one shows the event alone.
    */
   renderEventSubscription?: (props: EventSubscriptionSlotProps) => ReactNode;
+  /** Renders what an event turn calls for, such as allowing the tools it ran without. */
+  renderEventNotice?: (props: EventNoticeSlotProps) => ReactNode;
   /** Renders the background activity (subagent runs) launched from a row. */
   renderActivity: (props: ActivitySlotProps) => ReactNode;
   /** The conversation's files by id, which hydrate the files of a thread row. */

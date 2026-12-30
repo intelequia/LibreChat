@@ -9,10 +9,12 @@ import type {
   CreateUserIfAbsent,
   LoginUserResolution,
 } from './provision';
+import type { SaveBufferParams } from '~/storage/types';
 import { resolvePreAuthAppConfig, resolveAppConfigForUser } from '~/app/resolve';
 import { EMAIL_DOMAIN_NOT_ALLOWED, isEmailDomainAllowed } from './domain';
 import { getSafeErrorMetadata } from '~/utils/errors';
 import { createUserOnce } from './provision';
+import { profileEmail } from './profile';
 
 export type SocialUserLookup = {
   findUser: FindUserByFields;
@@ -51,7 +53,7 @@ export async function resolveSocialUser(
     return { user: bound, error: null };
   }
 
-  const address = email?.trim();
+  const address = typeof email === 'string' ? email.trim() : '';
   const user =
     bound ?? (address && emailVerified === true ? await findUser({ email: address }) : null);
   if (!user) {
@@ -142,6 +144,7 @@ export async function authenticateSocialUser(
     throw socialLoginError(EMAIL_DOMAIN_NOT_ALLOWED);
   }
 
+  const usable = profileEmail(email);
   const lookup = { findUser, provider, providerId: id, email, emailVerified };
   const result = await resolveSocialUser(lookup, true);
   if (result.error) {
@@ -149,9 +152,12 @@ export async function authenticateSocialUser(
   }
   const existing = result.user;
   const config = existing ? await resolveAppConfigForUser(getAppConfig, existing) : base;
-  const admittedEmail = getSocialLoginEmail(lookup, existing);
+  const admittedEmail = usable ? getSocialLoginEmail(lookup, existing) : (existing?.email ?? '');
   if (
-    (emailVerified !== true &&
+    (!usable &&
+      emailVerified === true &&
+      !isEmailDomainAllowed(email, config?.registration?.allowedDomains)) ||
+    ((!usable || emailVerified !== true) &&
       !isEmailDomainAllowed(admittedEmail, base?.registration?.allowedDomains)) ||
     !isEmailDomainAllowed(admittedEmail, config?.registration?.allowedDomains)
   ) {
@@ -163,7 +169,12 @@ export async function authenticateSocialUser(
     if (!user) {
       throw socialLoginError();
     }
-    await handleExistingUser(user, avatarUrl, config, emailVerified === true ? email : undefined);
+    await handleExistingUser(
+      user,
+      avatarUrl,
+      config,
+      usable && emailVerified === true ? email : undefined,
+    );
     return user;
   }
   if (existingUsersOnly) {
@@ -172,7 +183,7 @@ export async function authenticateSocialUser(
   if (!allowRegistration) {
     throw socialLoginError('Social registration is disabled');
   }
-  if (!isSocialRegistrationEmailAllowed(lookup)) {
+  if (!usable || !isSocialRegistrationEmailAllowed(lookup)) {
     throw socialLoginError();
   }
   return createSocialUser({
@@ -216,6 +227,34 @@ export async function importSocialAvatar({
   }
   if (avatar) await save?.(avatar);
   return avatar;
+}
+
+/**
+ * Saves an identity provider's avatar buffer into file storage and runs `save` with the resulting
+ * URL. A picture that cannot be stored is logged and skipped so sign-in succeeds and the account
+ * keeps its previous avatar.
+ */
+export async function saveIdentityProviderAvatar({
+  saveBuffer,
+  params,
+  save,
+}: {
+  saveBuffer: (params: SaveBufferParams) => Promise<string | null | undefined>;
+  params: SaveBufferParams;
+  save?: (avatar: string) => Promise<unknown> | unknown;
+}): Promise<string | undefined> {
+  let imagePath: string | null | undefined;
+  try {
+    imagePath = await saveBuffer(params);
+  } catch (error) {
+    logger.warn('[saveIdentityProviderAvatar] Avatar was not updated', getSafeErrorMetadata(error));
+    return undefined;
+  }
+  if (!imagePath) {
+    return undefined;
+  }
+  await save?.(imagePath);
+  return imagePath;
 }
 
 /**

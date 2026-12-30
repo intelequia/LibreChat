@@ -59,6 +59,8 @@ export type TOptions = {
    * context even though the references still show on the user bubble.
    */
   overrideQuotes?: string[];
+  /** The area of a picture the turn asks to change, carried again when such a turn is resent. */
+  overrideImageEdit?: TMessage['imageEdit'];
   /** Request-scoped reasoning selection for this exact submission. */
   overrideReasoning?: TReasoningOverride | null;
   /** Added conversation for multi-convo feature - sent to server as part of submission payload */
@@ -71,6 +73,10 @@ export type TOptions = {
   overrideExpectedPredecessorCreatedAt?: number;
   /** Client-only exact queue position restored if admission is rejected. */
   overrideQueuedMessageOrigin?: unknown;
+  /** The person sends the message although a plugin could not check it. */
+  sendUnchecked?: boolean;
+  /** The message this one is an edited version of. */
+  editOf?: string;
 };
 
 export type TAskFunction = (props: TAskProps, options?: TOptions) => false | void;
@@ -83,8 +89,8 @@ export type RegenerateTarget = Partial<
 /** Re-runs the response to a message; see `ChatSubmissionContract.regenerate`. */
 export type TRegenerateFunction = (
   target: RegenerateTarget,
-  options?: { addedConvo?: TConversation | null },
-) => void;
+  options?: { addedConvo?: TConversation | null; sendUnchecked?: boolean },
+) => false | void;
 
 /** The body a stream handler receives with a turn's messages. */
 export type TBaseResData = {

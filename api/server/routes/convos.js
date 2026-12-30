@@ -10,6 +10,7 @@ const {
   CONVERSATION_SORT_FIELDS,
   openCheckpointDeletion,
   openChatFiles,
+  deleteAllOwnerConversations,
   waitForGenerationPersistence,
   createArchiveAllHandler,
   createArchiveHandler,
@@ -48,6 +49,7 @@ const {
   createGetConversationHandler,
   createSavedSpecTargetResolver,
   resolveImportMaxFileSize,
+  createLegacyImportUploadMiddleware,
   restoreTenantContextFromReq,
   deleteAllSharedLinksWithCleanup,
   deleteConvoSharedLinksWithCleanup,
@@ -618,17 +620,19 @@ router.delete('/', configMiddleware, async (req, res) => {
         .cancel({ userId: req.user.id, tenantId, conversationId: filter.conversationId })
         .catch((error) => logger.warn('[DELETE /convos] Failed to cancel pending title', error));
     } else {
-      /** An empty filter deletes every conversation this owner has, so it runs behind
-       * the same admission fence as `DELETE /all` rather than a bare drain. */
-      const fencedDeletion = await withAgentOwnerDeletionFence(
-        req.user.id,
-        tenantId,
-        () =>
-          deleteOwnerConversationPersistence(req.user.id, filter, tenantId, checkpointer, files),
-        () =>
-          deleteOwnerConversationPersistence(req.user.id, filter, tenantId, checkpointer, files),
+      /** An empty filter deletes every conversation this owner has, so it runs the
+       * same fenced owner-wide deletion and cleanup as `DELETE /all`. */
+      return res.status(201).json(
+        await deleteAllOwnerConversations(req.user.id, {
+          withFence: (deletion, recover) =>
+            withAgentOwnerDeletionFence(req.user.id, tenantId, deletion, recover),
+          deletePersistence: () =>
+            deleteOwnerConversationPersistence(req.user.id, {}, tenantId, checkpointer, files),
+          deleteToolCalls: db.deleteToolCalls,
+          deleteAllSharedLinks: deleteAllSharedLinksWithCleanup,
+          settleFiles: (result) => files.settle(result),
+        }),
       );
-      return res.status(201).json(await files.settle(fencedDeletion.result));
     }
     let deletedConversationIds = [
       ...new Set([
@@ -699,19 +703,17 @@ router.delete('/all', configMiddleware, async (req, res) => {
         : undefined;
     const checkpointer = req.config?.endpoints?.[EModelEndpoint.agents]?.checkpointer;
     const files = openChatFiles(req, db);
-    /** Fences new child admission for this owner, drains the live ones, and deletes
-     * inside that fence: a child admitted on another replica mid-deletion would
-     * otherwise keep running against conversations that no longer exist. */
-    const fencedDeletion = await withAgentOwnerDeletionFence(
-      req.user.id,
-      tenantId,
-      () => deleteOwnerConversationPersistence(req.user.id, {}, tenantId, checkpointer, files),
-      () => deleteOwnerConversationPersistence(req.user.id, {}, tenantId, checkpointer, files),
+    res.status(201).json(
+      await deleteAllOwnerConversations(req.user.id, {
+        withFence: (deletion, recover) =>
+          withAgentOwnerDeletionFence(req.user.id, tenantId, deletion, recover),
+        deletePersistence: () =>
+          deleteOwnerConversationPersistence(req.user.id, {}, tenantId, checkpointer, files),
+        deleteToolCalls: db.deleteToolCalls,
+        deleteAllSharedLinks: deleteAllSharedLinksWithCleanup,
+        settleFiles: (result) => files.settle(result),
+      }),
     );
-    const dbResponse = fencedDeletion.result;
-    await db.deleteToolCalls(req.user.id);
-    await deleteAllSharedLinksWithCleanup(req.user.id);
-    res.status(201).json(await files.settle(dbResponse));
   } catch (error) {
     logger.error('Error clearing conversations', error);
     res.status(500).send('Error clearing conversations');
@@ -807,17 +809,7 @@ const upload = multer({
 });
 const uploadSingle = upload.single('file');
 
-function handleUpload(req, res, next) {
-  uploadSingle(req, res, (err) => {
-    if (err && err.code === 'LIMIT_FILE_SIZE') {
-      return res.status(413).json({ message: 'File exceeds the maximum allowed size' });
-    }
-    if (err) {
-      return next(err);
-    }
-    next();
-  });
-}
+const handleUpload = createLegacyImportUploadMiddleware(uploadSingle);
 
 /**
  * Imports a conversation from a JSON file and saves it to the database.

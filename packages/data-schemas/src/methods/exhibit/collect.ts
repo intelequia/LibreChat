@@ -6,6 +6,8 @@ import type {
   IArtifactVersion,
   IArtifactReport,
   IArtifactConsent,
+  IArtifactMarkup,
+  IArtifactNote,
   IArtifactBlob,
   IArtifactLink,
   LeanArtifact,
@@ -52,7 +54,7 @@ export interface ExhibitCollectMethods {
   /** Puts a blob whose object could not be deleted at the back of the queue. */
   deferArtifactBlob: (blob: LeanArtifactBlob) => Promise<void>;
   /**
-   * Deletes the versions, reports, grants and the public link of a tombstoned artifact and makes
+   * Deletes the versions, reports, drawings, notes, grants and the public link of a tombstoned artifact and makes
    * its content due.
    * Safe to repeat.
    */
@@ -70,7 +72,7 @@ export interface ExhibitCollectMethods {
   /**
    * Deletes the artifacts nobody but this user owns, and the ones they created that nobody
    * was ever granted, which is what a creation that died halfway leaves. Returns how many.
-   * Also deletes their reports about artifacts of others, and the public links they made.
+   * Also deletes their notes and drawings on and reports about artifacts of others, and the public links they made.
    */
   deleteUserArtifacts: (userId: string) => Promise<number>;
 }
@@ -161,12 +163,16 @@ export function createExhibitCollectMethods(
     const ArtifactReport: Model<IArtifactReport> = mongoose.models.ArtifactReport;
     const ArtifactLink: Model<IArtifactLink> = mongoose.models.ArtifactLink;
     const ArtifactConsent: Model<IArtifactConsent> = mongoose.models.ArtifactConsent;
+    const ArtifactMarkup: Model<IArtifactMarkup> = mongoose.models.ArtifactMarkup;
+    const ArtifactNote: Model<IArtifactNote> = mongoose.models.ArtifactNote;
     for (const [tenantId, ids] of tenants) {
       const filter = { artifactId: { $in: ids }, tenantId };
       await Promise.all([
         ArtifactLink.deleteMany(filter),
         ArtifactReport.deleteMany(filter),
         ArtifactConsent.deleteMany(filter),
+        ArtifactMarkup.deleteMany(filter),
+        ArtifactNote.deleteMany(filter),
       ]);
     }
   }
@@ -267,11 +273,15 @@ export function createExhibitCollectMethods(
     const ArtifactReport: Model<IArtifactReport> = mongoose.models.ArtifactReport;
     const ArtifactLink: Model<IArtifactLink> = mongoose.models.ArtifactLink;
     const ArtifactConsent: Model<IArtifactConsent> = mongoose.models.ArtifactConsent;
+    const ArtifactMarkup: Model<IArtifactMarkup> = mongoose.models.ArtifactMarkup;
+    const ArtifactNote: Model<IArtifactNote> = mongoose.models.ArtifactNote;
     const [owned, ungranted] = await Promise.all([
       deps.getSoleOwnedResourceIds(user, ResourceType.ARTIFACT),
       findUngranted(user),
       ArtifactReport.deleteMany({ user }),
       ArtifactConsent.deleteMany({ user }),
+      ArtifactMarkup.deleteMany({ user }),
+      ArtifactNote.deleteMany({ user }),
       ArtifactLink.deleteMany({ publishedBy: user }),
     ]);
     const ids = [...owned, ...ungranted];

@@ -16,6 +16,7 @@ import {
 import type { ToolApprovalGrantStorage, Agents } from 'librechat-data-provider';
 import type { ContentAggregatorResult } from '@librechat/agents';
 import type { AgentApprovalSource, ReviewedToolApprovals, AgentToolApprovalSession } from './modes';
+import type { TurnUsage } from '~/insights/record';
 import type { ToolApprovalHook } from './hooks';
 import {
   createAgentToolApprovalSession,
@@ -36,10 +37,12 @@ import { bindToolReviewAuthority } from '~/tools/approval';
 import { createToolExecuteHandler } from '../handlers';
 import { createMCPStructuredTool } from '~/mcp/tools';
 import { markMCPToolResultError } from '~/mcp/status';
+import { createTurnUsage } from '~/insights/record';
 import { captureRunPendingAction } from './capture';
 import { formatMCPServerTools } from '~/mcp/tools';
 import { formatToolContent } from '~/mcp/parsers';
 import { hydrateResumeRunSteps } from './resume';
+import { isReviewInterrupt } from './interrupt';
 
 let mongo: MongoMemoryServer;
 let storage: ToolApprovalGrantStorage;
@@ -143,6 +146,7 @@ async function build({
   background = false,
   reviewHook,
   beforeExecution,
+  turnUsage,
 }: {
   source: AgentApprovalSource;
   chat: string;
@@ -159,6 +163,7 @@ async function build({
   background?: boolean;
   reviewHook?: ToolApprovalHook;
   beforeExecution?: () => Promise<void>;
+  turnUsage?: TurnUsage;
 }) {
   const session =
     sharedSession ??
@@ -217,6 +222,7 @@ async function build({
     returnContent: true,
     customHandlers: {
       on_tool_execute: createToolExecuteHandler({
+        turnUsage,
         loadTools: async () => {
           await beforeLoad?.();
           return {
@@ -263,6 +269,56 @@ async function build({
   );
   return run;
 }
+it('counts a call that waited for an approval once, after it ran', async () => {
+  const source: AgentApprovalSource = {
+    id: 'agent-a',
+    tool_options: {
+      [name]: {
+        approval_mode: 'always',
+        approval_revision: 'c09e8bb4-00fa-41be-90ca-f53f1a0c1f05',
+      },
+    },
+    toolDefinitions: [definition()],
+  };
+  const write = jest.fn().mockResolvedValue(undefined);
+  const usage = (isResume: boolean) =>
+    createTurnUsage({ enabled: true, isResume, user: { id: 'user' }, secret: 'key', write });
+  const shared = { source, chat: 'counted', saver: new MemorySaver(), eventDriven: true };
+  const first = await build({ ...shared, callId: 'call', turnUsage: usage(false) });
+  await first.processStream({ messages: [new HumanMessage('run')] }, config('counted'));
+  const interrupt = first.getInterrupt();
+  if (!isReviewInterrupt(interrupt)) throw new Error('Expected a pause for review');
+  const { toolApprovalBindings: bindings = {} } = captureRunPendingAction({
+    run: first,
+    resumeAgentIds: [source.id],
+    payload: interrupt.payload,
+    agents: [source],
+    aliases: [],
+    context: {
+      streamId: 'stream',
+      responseMessageId: 'response',
+      conversationId: 'counted',
+      actionId: 'action',
+    },
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  expect(write).not.toHaveBeenCalled();
+
+  const resumed = await build({
+    ...shared,
+    reviewed: { bindings, decisions: [{ tool_call_id: 'call', decision: 'approve' }] },
+    turnUsage: usage(true),
+  });
+  await resumed.resume({ call: { type: 'approve' } }, config('counted'));
+  await new Promise((resolve) => setImmediate(resolve));
+  expect(executions).toBe(1);
+  expect(write).toHaveBeenCalledTimes(1);
+  expect(write.mock.calls[0]).toEqual([
+    expect.objectContaining({ kind: 'tool', itemId: name, cause: undefined }),
+    expect.objectContaining({ kind: 'call', itemId: name, cause: undefined }),
+  ]);
+});
+
 const config = (chat: string) => ({
   configurable: {
     thread_id: chat,
@@ -293,11 +349,12 @@ test.each([
     await first.processStream({ messages: [new HumanMessage('run')] }, config('chat-a'));
     const interrupt = first.getInterrupt();
     expect(interrupt?.payload.type).toBe('tool_approval');
+    if (!isReviewInterrupt(interrupt)) throw new Error('Expected a pause for review');
     expect(executions).toBe(0);
     const captured = captureRunPendingAction({
       run: first,
       resumeAgentIds: [source.id],
-      payload: interrupt!.payload,
+      payload: interrupt.payload,
       agents: [source],
       aliases: [],
       context: {
@@ -2584,3 +2641,51 @@ for (const eventDriven of [false, true]) {
     );
   }
 }
+
+describe.each([false, true])('arguments a person edited (event-driven: %s)', (eventDriven) => {
+  it.each<[string, ToolApprovalHook, number]>([
+    ['runs when the rules accept them', () => ({}), 1],
+    ['is refused when a rule denies them', () => ({ decision: 'deny' }), 0],
+    [
+      'is refused when the check of them fails',
+      () => {
+        throw new Error('broken');
+      },
+      0,
+    ],
+  ])('%s', async (what, check, runs) => {
+    const chat = `edited-${eventDriven}-${what}`;
+    const source: AgentApprovalSource = {
+      id: 'agent-a',
+      tool_options: { [name]: { approval_mode: 'ask' } },
+      toolDefinitions: [definition()],
+    };
+    const shared = {
+      source,
+      chat,
+      eventDriven,
+      saver: new MemorySaver(),
+      reviewHook: ((input, signal) =>
+        input.toolInput.text === 'edited' ? check(input, signal) : {}) as ToolApprovalHook,
+    };
+    const first = await build({ ...shared, callId: 'edited-call' });
+    await first.processStream({ messages: [new HumanMessage('run')] }, config(chat));
+    const bindings = captureRunToolApprovalBindings(
+      first,
+      first.getInterrupt()!.payload as Agents.ToolApprovalInterruptPayload,
+    )!;
+    const editedArguments = { text: 'edited' };
+    const resumed = await build({
+      ...shared,
+      reviewed: {
+        bindings,
+        decisions: [{ tool_call_id: 'edited-call', decision: 'edit', editedArguments }],
+      },
+    });
+    await resumed.resume(
+      { 'edited-call': { type: 'edit', updatedInput: editedArguments } },
+      config(chat),
+    );
+    expect(executions).toBe(runs);
+  });
+});

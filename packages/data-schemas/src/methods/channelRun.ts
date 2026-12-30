@@ -155,7 +155,7 @@ export interface ChannelRunStorage {
     tenantId: string,
     fence: ChannelRunFence,
     now: number,
-    refusal?: ChannelRunRefusal,
+    refusal?: ChannelRunRefusal | 'content_blocked',
   ): Promise<ChannelRunRecord>;
   recordInboundFile(
     tenantId: string,
@@ -336,6 +336,41 @@ function authorityLost(run: ChannelRunRecord): Partial<ChannelRunRecord> {
       ? { progress: { ...run.progress, outcome: 'unknown' as const } }
       : {}),
     ...unsettledPreview(run),
+  };
+}
+
+/**
+ * One answer per message: the run ID that a Slack message has, whichever of Slack's events brings
+ * it. The unique run index gives an ID once. Retries and shortcuts are other requests, with IDs of
+ * their own.
+ */
+function messageRunId({ channelId, admission }: ChannelRunEnrollment): string | undefined {
+  const { eventId, actor, externalMessageKey } = admission;
+  if (!eventId.startsWith('Ev')) return undefined;
+  const { teamId, appId } = actor;
+  return digest({ channelId, teamId, appId, externalMessageKey }).replace(
+    /^(.{8})(.{4})(.{4})(.{4})(.{12}).*$/,
+    '$1-$2-$3-$4-$5',
+  );
+}
+
+/** How far the clock of this server may be behind Slack's. */
+const CLOCK_SKEW_MS = 300_000;
+
+/** A message's run from before runs took the message's ID: it came in after the message was written. */
+function earlierMessageRun({ actor, externalMessageKey }: ChannelRunEnrollment['admission']) {
+  const colon = externalMessageKey.indexOf(':');
+  if (colon < 0) return null;
+  const ts = externalMessageKey.slice(colon + 1);
+  if (!/^\d+(?:\.\d+)?$/.test(ts)) return null;
+  const written = Number(ts) * 1000;
+  if (!Number.isFinite(written)) return null;
+  return {
+    'admission.actor.teamId': actor.teamId,
+    'admission.actor.appId': actor.appId,
+    'admission.externalMessageKey': externalMessageKey,
+    'admission.eventId': { $regex: '^Ev' },
+    receivedAt: { $gte: written - CLOCK_SKEW_MS },
   };
 }
 
@@ -618,13 +653,10 @@ export function createChannelRunStorage(
       previous_response_id?: string;
       background?: boolean;
       store?: boolean;
-      stream?: boolean;
     } = JSON.parse(response.requestJSON);
     const previous =
       run.execution.parentMessageId === NO_PARENT ? undefined : run.execution.parentMessageId;
     const expectedInput = buildChannelResponseInput(run);
-    const expectedPrevious =
-      run.execution.responseId == null ? previous : request.previous_response_id;
     const isSealedFileInput =
       Array.isArray(expectedInput) &&
       request.input != null &&
@@ -633,15 +665,10 @@ export function createChannelRunStorage(
       Object.keys(request.input).length === 1 &&
       typeof (request.input as { sealedFileInput?: unknown }).sealedFileInput === 'string' &&
       (request.input as { sealedFileInput: string }).sealedFileInput.length > 0;
+    /* Only the input of a stored request is sealed and the fingerprint covers the request as
+     * sent, so every other field is taken from the record rather than listed again here. */
     const inputMatches = isSealedFileInput
-      ? digest({
-          model: run.agentId,
-          input: expectedInput,
-          background: true,
-          store: true,
-          ...(expectedPrevious === undefined ? {} : { previous_response_id: expectedPrevious }),
-          ...(request.stream === false ? { stream: false } : {}),
-        }) === response.fingerprint
+      ? digest({ ...request, input: expectedInput }) === response.fingerprint
       : channelResponseInputsEqual(request.input, expectedInput);
     if (
       request.model !== run.agentId ||
@@ -749,18 +776,28 @@ export function createChannelRunStorage(
         if (erased || !allowed) throw new ChannelRunConflict('invalid_transition');
       };
       const payloadHash = digest(input.admission);
+      const messageId = messageRunId(input);
       const replay = async () => {
+        const delivery = {
+          'admission.actor.teamId': actor.teamId,
+          'admission.actor.appId': actor.appId,
+          'admission.eventId': input.admission.eventId,
+        };
+        const earlier = messageId ? earlierMessageRun(input.admission) : null;
         const existing = await runs()
           .findOne({
             tenantId,
             channelId,
-            'admission.actor.teamId': actor.teamId,
-            'admission.actor.appId': actor.appId,
-            'admission.eventId': input.admission.eventId,
+            ...(messageId
+              ? { $or: [delivery, { runId: messageId }, ...(earlier ? [earlier] : [])] }
+              : delivery),
           })
           .read('primary')
           .lean();
         if (!existing) return null;
+        /** Another event of a message that has its run already. */
+        if (existing.admission.eventId !== input.admission.eventId)
+          return { run: existing, duplicate: true };
         if (
           existing.payloadHash !== payloadHash ||
           existing.agentId !== input.agentId ||
@@ -789,7 +826,7 @@ export function createChannelRunStorage(
           .lean(),
       );
       if (!lane) throw new Error('Channel lane unavailable');
-      const runId = randomUUID();
+      const runId = messageId ?? randomUUID();
       try {
         const record = await runs().create({
           ...input,

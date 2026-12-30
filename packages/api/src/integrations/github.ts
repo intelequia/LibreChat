@@ -3,6 +3,7 @@ import type { PullRequestFetch } from '~/pulls/shared';
 import type { GitHubIntegration } from './settings';
 import { pullRequestGrants, oauthEndpoints } from '~/pulls/oauth';
 import { fetchWithSecret, isRecord } from '~/pulls/shared';
+import { parseProfile } from '~/pulls/profile';
 import { gitHubApiBase } from '~/pulls/github';
 
 const USER_AGENT = 'LibreChat-Integrations';
@@ -104,28 +105,24 @@ export async function fetchGitHubProfile(
   if (!response.ok || !isRecord(user) || (typeof id !== 'number' && typeof id !== 'string')) {
     throw new Error(`GitHub user lookup answered ${response.status}`);
   }
-  const text = (v: unknown) => (typeof v === 'string' && v.trim() ? v.slice(0, 256) : undefined);
-  const fields = { login: text(user.login), name: text(user.name), avatar: text(user.avatar_url) };
   return {
-    account: {
-      id: String(id),
-      ...Object.fromEntries(Object.entries(fields).filter(([, v]) => v != null)),
-    },
+    account: { id: String(id), ...parseProfile('github', user) },
     scopes: parseScopes(response.headers.get('x-oauth-scopes')),
   };
 }
 
-/** `DELETE /applications/{client_id}/grant`: revokes every token of this client for the user.
- *  True on 204, and on 404 (already gone). */
+/* The grant covers every token for this GitHub identity. If another person uses it,
+ * revoke only the departing person's token. Only a 204 confirms revocation. */
 export async function revokeGitHubGrant(
   fetchFn: PullRequestFetch,
   gh: GitHubIntegration,
   accessToken: string,
+  shared = false,
 ): Promise<boolean> {
   const basic = Buffer.from(`${gh.clientId}:${gh.clientSecret}`).toString('base64');
   const response = await fetchWithSecret(
     fetchFn,
-    `${gitHubApiBase(gh.host)}/applications/${encodeURIComponent(gh.clientId)}/grant`,
+    `${gitHubApiBase(gh.host)}/applications/${encodeURIComponent(gh.clientId)}/${shared ? 'token' : 'grant'}`,
     {
       method: 'DELETE',
       headers: {
@@ -138,5 +135,5 @@ export async function revokeGitHubGrant(
       signal: signal(gh),
     },
   );
-  return response.status === 204 || response.status === 404;
+  return response.status === 204;
 }

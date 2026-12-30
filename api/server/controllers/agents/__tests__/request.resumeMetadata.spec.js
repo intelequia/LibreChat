@@ -261,6 +261,8 @@ jest.mock('@librechat/data-schemas', () => ({
 }));
 
 jest.mock('@librechat/api', () => ({
+  imageAreaMessageFields: jest.requireActual('@librechat/api').imageAreaMessageFields,
+  isPausedForApproval: jest.requireActual('@librechat/api').isPausedForApproval,
   bindViolationReporter: jest.requireActual('@librechat/api').bindViolationReporter,
   classifyTurnFailure: jest.requireActual('@librechat/api').classifyTurnFailure,
   isTriggered: jest.requireActual('@librechat/api').isTriggered,
@@ -268,6 +270,8 @@ jest.mock('@librechat/api', () => ({
   isManualFire: jest.requireActual('@librechat/api').isManualFire,
   readEventBinding: jest.requireActual('@librechat/api').readEventBinding,
   readChatTurnState: jest.requireActual('@librechat/api').readChatTurnState,
+  announceTurn: jest.requireActual('@librechat/api').announceTurn,
+  admitChatTurn: jest.requireActual('@librechat/api').admitChatTurn,
   updateChatTurnState: jest.requireActual('@librechat/api').updateChatTurnState,
   isConcurrencyExempt: jest.requireActual('@librechat/api').isConcurrencyExempt,
   createScheduleDispatch: jest.requireActual('@librechat/api').createScheduleDispatch,
@@ -297,6 +301,7 @@ jest.mock('@librechat/api', () => ({
     jest.requireActual('@librechat/api').getTrustedNewConversationId(...args),
   buildGenerationStartedResponse: (...args) =>
     jest.requireActual('@librechat/api').buildGenerationStartedResponse(...args),
+  isAnswerEdit: (...args) => jest.requireActual('@librechat/api').isAnswerEdit(...args),
   describeCreatedTurn: (...args) =>
     jest.requireActual('@librechat/api').describeCreatedTurn(...args),
   admitTurnTitle: (...args) => jest.requireActual('@librechat/api').admitTurnTitle(...args),
@@ -385,7 +390,7 @@ jest.mock('@librechat/api', () => ({
   ensureEventTurnConversation: jest.requireActual('@librechat/api').ensureEventTurnConversation,
   getInitializedAgentJobMetadata:
     jest.requireActual('@librechat/api').getInitializedAgentJobMetadata,
-  getStartedCodeApprovalMode: jest.requireActual('@librechat/api').getStartedCodeApprovalMode,
+  getStartedCodeApproval: jest.requireActual('@librechat/api').getStartedCodeApproval,
   persistEventTurnSnapshot: jest.requireActual('@librechat/api').persistEventTurnSnapshot,
   shouldPersistEventInitializationError:
     jest.requireActual('@librechat/api').shouldPersistEventInitializationError,
@@ -404,7 +409,7 @@ jest.mock('@librechat/api', () => ({
   foregroundAppendRetry: jest.requireActual('@librechat/api').foregroundAppendRetry,
   isCompletionTurn: jest.requireActual('@librechat/api').isCompletionTurn,
   assertChatProjectInstructions: jest.requireActual('@librechat/api').assertChatProjectInstructions,
-  getChatProjectTurnFailure: jest.requireActual('@librechat/api').getChatProjectTurnFailure,
+  getInitializationFailure: jest.requireActual('@librechat/api').getInitializationFailure,
   GenerationJobManager: mockGenerationJobManager,
   getReferencedQuotes: jest.fn((quotes) => {
     if (!Array.isArray(quotes)) {
@@ -982,8 +987,8 @@ describe('ResumableAgentController resume metadata', () => {
           targetAgent: 'agent_target',
           expiresAt: new Date(Date.now() + 60_000),
         });
-        const { admission } = await handoff.prepare(scope, id, input);
-        expect(admission).toBeDefined();
+        const { confirmed } = await handoff.prepare(scope, id, input);
+        expect(confirmed).toBeDefined();
         mockGenerationJobManager.claimGeneration.mockResolvedValue(wonGenerationClaim());
         const tools = jest.fn();
         const sendMessage = jest.fn();
@@ -1014,7 +1019,7 @@ describe('ResumableAgentController resume metadata', () => {
           jest.fn(),
           initializeClient,
           null,
-          admission,
+          handoff.admit(scope, confirmed),
         );
         expect(res.status).toHaveBeenCalledWith(409);
         expect(res.json).toHaveBeenCalledWith(
@@ -3471,7 +3476,11 @@ describe('ResumableAgentController resume metadata', () => {
     );
     expect(mockGenerationJobManager.completeJob).toHaveBeenCalledWith(
       'conversation-123',
-      'An attached file could not be read from storage. Try again or upload it again.',
+      JSON.stringify({
+        type: ErrorTypes.HOST_ERROR,
+        code: 'ATTACHMENT_STORAGE_ERROR',
+        message: new AttachmentStorageError().message,
+      }),
       1000,
       expect.objectContaining({ beforeErrorPublication: expect.any(Function) }),
     );
@@ -3505,6 +3514,7 @@ describe('ResumableAgentController resume metadata', () => {
     expect(JSON.parse(stored)).toEqual({
       status: 403,
       code: 'subscription_run_refused',
+      type: ErrorTypes.HOST_ERROR,
       error: 'subscription_run_refused: binding_mismatch',
     });
     expect(stored).not.toContain('mcp_');
@@ -3576,13 +3586,16 @@ describe('ResumableAgentController resume metadata', () => {
 
     expect(mockGenerationJobManager.completeJob).toHaveBeenCalledWith(
       'conversation-123',
-      'Generation failed',
+      '{"type":"host_error","message":"Generation failed"}',
       1000,
       expect.objectContaining({ beforeErrorPublication: expect.any(Function) }),
     );
     expect(mockSaveMessage).toHaveBeenCalledWith(
       expect.objectContaining({ userId: 'user-123' }),
-      expect.objectContaining({ error: true, text: 'Generation failed' }),
+      expect.objectContaining({
+        error: true,
+        text: '{"type":"host_error","message":"Generation failed"}',
+      }),
       expect.any(Object),
     );
     expect(JSON.stringify(mockGenerationJobManager.completeJob.mock.calls)).not.toContain(
@@ -3718,6 +3731,11 @@ describe('ResumableAgentController resume metadata', () => {
     await nextTick();
 
     const safeError = new AttachmentStorageError();
+    const text = JSON.stringify({
+      type: ErrorTypes.HOST_ERROR,
+      code: safeError.code,
+      message: safeError.message,
+    });
     expect(getDownloadStream).toHaveBeenCalledWith(req, file.storageKey, {
       signal: expect.any(AbortSignal),
     });
@@ -3727,13 +3745,13 @@ describe('ResumableAgentController resume metadata', () => {
     );
     expect(mockGenerationJobManager.completeJob).toHaveBeenCalledWith(
       'conversation-123',
-      safeError.message,
+      text,
       1000,
       expect.objectContaining({ beforeErrorPublication: expect.any(Function) }),
     );
     expect(mockSaveMessage).toHaveBeenCalledWith(
       expect.objectContaining({ userId: 'user-123' }),
-      expect.objectContaining({ error: true, text: safeError.message }),
+      expect.objectContaining({ error: true, text }),
       expect.any(Object),
     );
     expect(mockDecrementPendingRequest).toHaveBeenCalled();
@@ -3767,6 +3785,7 @@ describe('ResumableAgentController resume metadata', () => {
     expect(res.json).toHaveBeenCalledWith({
       status: 409,
       code: ErrorTypes.RESOURCE_RECOVERY_REQUIRED,
+      type: ErrorTypes.HOST_ERROR,
       error: 'Attached resources could not be restored',
       generationProtocolVersion: 1,
     });
@@ -3807,6 +3826,7 @@ describe('ResumableAgentController resume metadata', () => {
       JSON.stringify({
         status: 409,
         code: ErrorTypes.RESOURCE_RECOVERY_REQUIRED,
+        type: ErrorTypes.HOST_ERROR,
         error: 'Attached resources could not be restored',
       }),
       1000,
@@ -3884,6 +3904,7 @@ describe('ResumableAgentController resume metadata', () => {
       JSON.stringify({
         status: 403,
         code: ErrorTypes.STATEFUL_CODE_ENVIRONMENT_NOT_ALLOWED,
+        type: ErrorTypes.HOST_ERROR,
         error: 'Stateful code environment is not allowed by this deployment: conversation',
       }),
       1000,
@@ -4730,8 +4751,13 @@ describe('ResumableAgentController resume metadata', () => {
             },
           },
         };
+        const store = {
+          getUserTextKey: async () => null,
+          addUserTextKey: async (key) => key.sealedKey,
+        };
         const next = jest.fn();
-        api.createPrivateTextIngress({
+        await api.createPrivateTextIngress({
+          store,
           getFilters: () => filters,
           getLegacyPii: () => undefined,
           getKey: () => 'ab'.repeat(32),
@@ -4764,7 +4790,7 @@ describe('ResumableAgentController resume metadata', () => {
         expect(client.sendMessage).toHaveBeenCalledTimes(1);
         expect(mockGenerationJobManager.completeJob).toHaveBeenCalledWith(
           conversationId,
-          rejection.message,
+          JSON.stringify({ ...rejection.body, started: true }),
           1000,
           expect.objectContaining({ beforeErrorPublication: expect.any(Function) }),
         );
@@ -5603,6 +5629,7 @@ describe('ResumableAgentController resume metadata', () => {
         'conversation-123',
         JSON.stringify({
           ...metadata,
+          type: ErrorTypes.HOST_ERROR,
           error: error.message,
         }),
         1000,
@@ -6676,6 +6703,141 @@ describe('ResumableAgentController resume metadata', () => {
           jobCreatedAt: 1000,
         },
       ]);
+    });
+  });
+
+  describe.each([
+    ['empty Redis restart (job missing)', async () => false, null],
+    [
+      'Redis outage (connection refused)',
+      async () => {
+        const err = new Error('connect ECONNREFUSED 127.0.0.1:6379');
+        err.code = 'ECONNREFUSED';
+        throw err;
+      },
+      null,
+    ],
+  ])('when Redis loses a running scheduled job (%s)', (_label, completeImpl, storedJob) => {
+    it('settles the started run in the database with onlyStarted', async () => {
+      const prevRedis = mockGenerationJobManager.isRedis;
+      mockGenerationJobManager.isRedis = true;
+      mockIsScheduleFireRequest.mockReturnValue(true);
+      mockIsScheduleLive.mockResolvedValue(true);
+      const abortController = new AbortController();
+      const { REDIS_STREAM_INTERRUPTED } = jest.requireActual('@librechat/api');
+      mockGenerationJobManager.createJob.mockResolvedValueOnce({
+        createdAt: 1000,
+        metadata: { checkpointNamespace: '1000' },
+        readyPromise: Promise.resolve(),
+        abortController,
+        emitter: { on: jest.fn() },
+      });
+      mockGenerationJobManager.completeJob.mockImplementationOnce(completeImpl);
+      mockGenerationJobManager.getJobStore.mockReturnValue({
+        getJob: jest.fn().mockResolvedValue(storedJob),
+      });
+      const scheduledFor = '2026-12-25T18:00:00.000Z';
+      const req = {
+        user: { id: 'user-123' },
+        body: {
+          text: 'Run the scheduled task.',
+          messageId: 'user-msg',
+          conversationId: 'new',
+          scheduleId: 'sched-lost',
+          scheduledFor,
+          endpointOption: { endpoint: 'agents', modelOptions: { model: 'gpt-4.1' } },
+        },
+        config: {},
+      };
+      const client = {
+        options: {},
+        sendMessage: jest.fn(async () => {
+          abortController.abort(REDIS_STREAM_INTERRUPTED);
+          throw REDIS_STREAM_INTERRUPTED;
+        }),
+      };
+      try {
+        await AgentController(
+          req,
+          createResumableResponse(),
+          jest.fn(),
+          jest.fn().mockResolvedValue({ client }),
+          null,
+        );
+        await nextTick();
+
+        expect(mockRecordScheduleOutcome).toHaveBeenCalledWith(
+          expect.objectContaining({
+            scheduleId: 'sched-lost',
+            scheduledFor,
+            status: 'interrupted',
+            onlyStarted: true,
+            jobCreatedAt: 1000,
+          }),
+        );
+      } finally {
+        mockGenerationJobManager.isRedis = prevRedis;
+        mockIsScheduleFireRequest.mockReturnValue(false);
+      }
+    });
+  });
+
+  describe.each([
+    ['Stop already aborted the job', { createdAt: 1000, status: 'aborted' }],
+    ['a replacement generation took over', { createdAt: 2000, status: 'running' }],
+    [
+      'another approval resume owns the job',
+      { createdAt: 1000, status: 'running', providerExecutionId: 'other-provider' },
+    ],
+  ])('when completeJob loses because %s', (_label, liveJob) => {
+    it('does not overwrite the other owner outcome', async () => {
+      const prevRedis = mockGenerationJobManager.isRedis;
+      mockGenerationJobManager.isRedis = true;
+      mockIsScheduleFireRequest.mockReturnValue(true);
+      mockIsScheduleLive.mockResolvedValue(true);
+      const abortController = new AbortController();
+      mockGenerationJobManager.createJob.mockResolvedValueOnce({
+        createdAt: 1000,
+        metadata: { checkpointNamespace: '1000' },
+        readyPromise: Promise.resolve(),
+        abortController,
+        emitter: { on: jest.fn() },
+      });
+      mockGenerationJobManager.completeJob.mockResolvedValueOnce(false);
+      mockGenerationJobManager.getJobStore.mockReturnValue({
+        getJob: jest.fn().mockResolvedValue(liveJob),
+      });
+      const req = {
+        user: { id: 'user-123' },
+        body: {
+          text: 'Run the scheduled task.',
+          messageId: 'user-msg',
+          conversationId: 'new',
+          scheduleId: 'sched-owned',
+          scheduledFor: '2026-12-25T18:00:00.000Z',
+          endpointOption: { endpoint: 'agents', modelOptions: { model: 'gpt-4.1' } },
+        },
+        config: {},
+      };
+      const client = {
+        options: {},
+        sendMessage: jest.fn().mockRejectedValue(new Error('provider failed')),
+      };
+      try {
+        await AgentController(
+          req,
+          createResumableResponse(),
+          jest.fn(),
+          jest.fn().mockResolvedValue({ client }),
+          null,
+        );
+        await nextTick();
+
+        expect(mockRecordScheduleOutcome).not.toHaveBeenCalled();
+      } finally {
+        mockGenerationJobManager.isRedis = prevRedis;
+        mockIsScheduleFireRequest.mockReturnValue(false);
+      }
     });
   });
 

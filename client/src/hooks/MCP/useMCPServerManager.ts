@@ -53,10 +53,16 @@ import {
   mcpConnectResultsAtom,
   mcpServerInitStatesAtom,
 } from '~/store/mcp';
-import { getMCPConnectionView, getMCPConnectKey, reconcileMCPConnectResult } from './connection';
+import {
+  getMCPOwner,
+  getMCPConnectKey,
+  getMCPConnectionView,
+  reconcileMCPConnectResult,
+} from './connection';
 import { useGetStartupConfig, useMCPServersQuery, useMCPToolsQuery } from '~/data-provider';
 import { getMCPReinitializeErrorMessage, getMCPFailure } from './errors';
 import { compareMCPServerNames } from '~/components/MCP/mcpServerUtils';
+import useLoadFailure, { useStaleFailure } from '../useLoadFailure';
 import { openInNewTab } from '~/utils';
 
 export interface MCPServerDefinition {
@@ -113,7 +119,7 @@ export function useMCPServerManager({
   const localize = useLocalize();
   const sessionStore = useStore();
   const { user } = useAuthContext();
-  const ownerKey = JSON.stringify([user?.id, user?.tenantId]);
+  const ownerKey = getMCPOwner(user);
   const [connectResults, setConnectResults] = useAtom(mcpConnectResultsAtom);
   const queryClient = useQueryClient();
   const { showToast } = useToastContext();
@@ -128,7 +134,12 @@ export function useMCPServerManager({
   const mcpServersReady = useCatalogReady('mcpServers');
   const mcpEnabled = canUseMcp && mcpServersReady;
 
-  const { data: loadedServers, isLoading } = useMCPServersQuery({ enabled: mcpEnabled });
+  const serversQuery = useMCPServersQuery({ enabled: mcpEnabled });
+  const { data: loadedServers, isLoading } = serversQuery;
+  /** Set when the server list could not be loaded, which is not the same as having none. */
+  const loadError = useLoadFailure(serversQuery);
+  /** Set when a refresh failed over servers already listed. */
+  const staleError = useStaleFailure(serversQuery);
   const mcpToolsReady = useCatalogReady('mcpTools');
   const { data: discoveredMCPTools } = useMCPToolsQuery({
     enabled:
@@ -1155,6 +1166,8 @@ export function useMCPServerManager({
       selectableServers,
       availableMCPServersMap: loadedServers,
       isLoading,
+      loadError,
+      staleError,
       connectionStatus,
       connectionViews,
       initializeServer,
@@ -1187,6 +1200,8 @@ export function useMCPServerManager({
       selectableServers,
       loadedServers,
       isLoading,
+      loadError,
+      staleError,
       connectionStatus,
       connectionViews,
       initializeServer,

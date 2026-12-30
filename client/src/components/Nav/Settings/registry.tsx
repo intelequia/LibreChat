@@ -25,6 +25,7 @@ import {
 import { EngineSTTSetting, EngineTTSSetting, SpeechInputPresetSetting } from './SpeechControls';
 import EnableTwoFactorItem from '../SettingsTabs/Account/TwoFactorAuthentication';
 import NotificationPosition from '../SettingsTabs/General/NotificationPosition';
+import { TokenCredits, AutoRefill, AutoRefillResult } from './BillingControls';
 import ClockFormatSelector from '../SettingsTabs/General/ClockFormatSelector';
 import ImportConversations from '../SettingsTabs/Data/ImportConversations';
 import AnalyticsConsentToggle from '../SettingsTabs/Data/AnalyticsConsent';
@@ -54,10 +55,10 @@ import { smoothStreamingAtom } from '~/store/smoothStreaming';
 import ChangeEmail from '../SettingsTabs/Account/ChangeEmail';
 import { RevokeKeys } from '../SettingsTabs/Data/RevokeKeys';
 import { ClearChats } from '../SettingsTabs/Data/ClearChats';
-import { TokenCredits, AutoRefill } from './BillingControls';
 import AdminPanel from '../SettingsTabs/General/AdminPanel';
 import SharedLinks from '../SettingsTabs/Data/SharedLinks';
 import ImageResize from '../SettingsTabs/Chat/ImageResize';
+import OwnSecrets from '~/components/Secrets/own/Settings';
 import Passkeys from '../SettingsTabs/Account/Passkeys';
 import { showThinkingAtom } from '~/store/showThinking';
 import ProviderKeys from '../SettingsTabs/ProviderKeys';
@@ -740,6 +741,15 @@ export const registry: SettingEntry[] = [
     show: (ctx) => ctx.hasStatefulCodeSessions,
     Component: CodeEnvironments,
   },
+  {
+    id: 'ownSecrets',
+    tab: DATA,
+    section: 'codeExecution',
+    labelKey: 'com_ui_own_secrets',
+    keywords: ['agent', 'credential', 'key', 'secret', 'token', 'variable'],
+    show: (ctx) => ctx.hasStatefulCodeSessions,
+    Component: OwnSecrets,
+  },
   // Data controls · Your data
   {
     id: 'importConversations',
@@ -928,6 +938,7 @@ export const registry: SettingEntry[] = [
     labelKey: 'com_ui_settings_label_auto_refill',
     show: (ctx) => ctx.balanceEnabled,
     Component: AutoRefill,
+    Result: AutoRefillResult,
   },
   // Account · Danger zone
   {

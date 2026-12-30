@@ -8,10 +8,18 @@
  * @see https://openresponses.org/specification
  */
 
+import type {
+  ResponseAccounting,
+  ScheduleMCPOutcome,
+  ChannelRunFailureCode,
+  ToolCause,
+  ToolRating,
+} from 'librechat-data-provider';
 import type { IAgentEventActorContextMeta, StoredResponseRecord } from '@librechat/data-schemas';
-import type { ResponseAccounting, ScheduleMCPOutcome } from 'librechat-data-provider';
-import type { SummaryContentBlock } from '@librechat/agents';
+import type { ProcessedToolCall, SummaryContentBlock } from '@librechat/agents';
+import type { GoogleThoughtSignatures } from '~/endpoints/google/signatures';
 import type { SubagentBuffer } from '../aggregation';
+import type { UsageRecord } from '../meter';
 
 export type ResponseResumeAdmissionResult =
   | {
@@ -535,15 +543,47 @@ export const responseSummary: unique symbol = Symbol('responseSummary');
  *  reply. Omitted by JSON serialization: no caller sees it. */
 export const responseSubagents: unique symbol = Symbol('responseSubagents');
 
+/** Why the run's tool calls gave no result, by call, for the message that stores the reply.
+ *  Omitted by JSON serialization: no caller sees it. */
+export const responseCauses: unique symbol = Symbol('responseCauses');
+
+/** Whether the results of the run's tool calls deliver, by call, for the message that stores the
+ *  reply. Omitted by JSON serialization: no caller sees it. */
+export const responseRatings: unique symbol = Symbol('responseRatings');
+
+/** A call that reached its tool through the dispatcher tool (`call_tool`), as the model made it. */
+export type ForwardedCall = Required<Pick<ProcessedToolCall, 'args' | 'dispatched'>>;
+
+/** The forwarded calls of the run, by call: the next turn has to repeat them as the model made
+ *  them. Omitted by JSON serialization: a caller sees the calls as they were streamed. */
+export const responseForwards: unique symbol = Symbol('responseForwards');
+
 /** How the run counted and shortened its context, for the next turn. Omitted by JSON serialization:
  *  no caller sees it. */
 export const responseContextMeta: unique symbol = Symbol('responseContextMeta');
 
+/** The signatures Gemini gave with the reply, which it reads again in the next turn. Omitted by JSON
+ *  serialization: no caller sees them. */
+export const responseSignatures: unique symbol = Symbol('responseSignatures');
+
+/** The context and the cost of the run, which a chat shows with the reply. Omitted by JSON
+ *  serialization: a caller gets its usage in the fields of the protocol. */
+export const responseUsageRecord: unique symbol = Symbol('responseUsageRecord');
+
+/** Why the provider's prompt cache starts over with this answer; the chat says so beside it. */
+export const responseCacheReset: unique symbol = Symbol('responseCacheReset');
+
 /** Open Responses API Response - All required fields per spec */
 export interface Response {
   [responseContextMeta]?: IAgentEventActorContextMeta;
+  [responseSignatures]?: GoogleThoughtSignatures;
+  [responseUsageRecord]?: UsageRecord;
+  [responseCacheReset]?: string[];
   [responseSummary]?: RunSummary;
   [responseSubagents]?: ReadonlyMap<string, SubagentBuffer>;
+  [responseCauses]?: ReadonlyMap<string, ToolCause>;
+  [responseRatings]?: ReadonlyMap<string, ToolRating>;
+  [responseForwards]?: ReadonlyMap<string, ForwardedCall>;
   /** Null disables partial private reasoning for the rest of an interrupted generation. */
   [responsePrivateReasoning]?: ResponseReasoningReceipt[] | null;
   /** Nonterminal warning: do not infer completion, cancellation or permission to replay work. */
@@ -563,6 +603,8 @@ export interface Response {
    * run went without them (each `skipped`); on a failed one, why it was refused.
    */
   mcp?: ScheduleMCPOutcome[];
+  /** LibreChat extension, on a failed channel run only: why it failed, for the gateway to word. */
+  reason?: ChannelRunFailureCode;
   /** Response ID */
   id: string;
 

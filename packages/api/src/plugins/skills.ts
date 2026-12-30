@@ -1,10 +1,11 @@
 import fs from 'fs';
 import path from 'path';
+import { DEFAULT_PLUGIN_MAX_LINKED_FILES } from 'librechat-data-provider';
 import type { DeploymentSkill } from '~/skills';
 import type { PluginDiagnostic } from './types';
 import { PLUGIN_SKILLS_DIR, SKILL_MANIFEST_FILE } from './constants';
+import { isRegularFile, resolveWithinRoot } from './paths';
 import { loadSkillFromDirectory } from '~/skills';
-import { resolveWithinRoot } from './paths';
 
 export interface PluginSkillsResult {
   skills: DeploymentSkill[];
@@ -19,9 +20,10 @@ async function isDirectory(target: string): Promise<boolean> {
   }
 }
 
-async function isRegularFile(target: string): Promise<boolean> {
+/** Whether the folder has a file of exactly this name, also on a disk that ignores case. */
+async function hasEntry(directory: string, name: string): Promise<boolean> {
   try {
-    return (await fs.promises.stat(target)).isFile();
+    return (await fs.promises.readdir(directory)).includes(name);
   } catch {
     return false;
   }
@@ -35,6 +37,7 @@ async function isRegularFile(target: string): Promise<boolean> {
 export async function loadPluginSkills(
   realRoot: string,
   pluginName: string,
+  maxLinkedFiles: number = DEFAULT_PLUGIN_MAX_LINKED_FILES,
 ): Promise<PluginSkillsResult> {
   const diagnostics: PluginDiagnostic[] = [];
   const skillsRoot = await resolveWithinRoot(realRoot, PLUGIN_SKILLS_DIR);
@@ -74,6 +77,9 @@ export async function loadPluginSkills(
 
   const skills: DeploymentSkill[] = [];
   const seenNames = new Set<string>();
+  const allowance = { left: maxLinkedFiles };
+  /** A fixed order, so that a package over the limit always loses the same links. */
+  entries.sort((a, b) => a.name.localeCompare(b.name));
 
   for (const entry of entries) {
     const candidate = path.join(skillsRoot, entry.name);
@@ -97,6 +103,15 @@ export async function loadPluginSkills(
     if (!(await isRegularFile(manifestPath))) {
       continue;
     }
+    if (!(await hasEntry(candidate, SKILL_MANIFEST_FILE))) {
+      diagnostics.push({
+        code: 'skill_invalid',
+        severity: 'warning',
+        message: `The file has to be named exactly "${SKILL_MANIFEST_FILE}"; the skill was skipped`,
+        location: relativeDirectory,
+      });
+      continue;
+    }
 
     try {
       const skill = await loadSkillFromDirectory(
@@ -105,6 +120,17 @@ export async function loadPluginSkills(
         {
           idNamespace: `plugin-skill:${pluginName}`,
           plugin: pluginName,
+          filePolicy: {
+            allowance,
+            resolveLink: (link) => resolveWithinRoot(realRoot, link),
+            onSkip: (relativePath, reason) =>
+              diagnostics.push({
+                code: 'skill_file_skipped',
+                severity: 'warning',
+                message: `A file of this skill was left out: ${reason}`,
+                location: `${relativeDirectory}/${relativePath}`,
+              }),
+          },
         },
       );
       if (seenNames.has(skill.name)) {

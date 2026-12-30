@@ -60,6 +60,15 @@ jest.mock('@librechat/api', () => ({
   refreshAgentS3AvatarUrl: jest.fn(),
 }));
 
+jest.mock('~/server/services/MCP', () => {
+  const actual = jest.requireActual('~/server/services/MCP');
+  return {
+    ...actual,
+    getAccessibleMCPServers: jest.fn(actual.getAccessibleMCPServers),
+    userCanUseMCPServers: jest.fn(actual.userCanUseMCPServers),
+  };
+});
+
 jest.mock('~/server/services/Files/process', () => ({
   filterFile: jest.fn(),
 }));
@@ -1672,6 +1681,28 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
       const response = mockRes.json.mock.calls[0][0];
       expect(response.conversation_starters).toEqual(starters);
     });
+
+    test('should name only the MCP servers the person can use in the basic VIEW response', async () => {
+      const MCP = require('~/server/services/MCP');
+      MCP.userCanUseMCPServers.mockResolvedValueOnce(true);
+      MCP.getAccessibleMCPServers.mockResolvedValueOnce({ linear: {}, other: {} });
+      const agent = await Agent.create({
+        id: `agent_${uuidv4()}`,
+        name: 'MCP Agent',
+        provider: 'openai',
+        model: 'gpt-4',
+        author: mockReq.user.id,
+        mcpServerNames: ['linear', 'github'],
+      });
+
+      mockReq.params = { id: agent.id };
+
+      await getAgentHandler(mockReq, mockRes);
+
+      expect(mockRes.status).toHaveBeenCalledWith(200);
+      const response = mockRes.json.mock.calls[0][0];
+      expect(response.mcpServerNames).toEqual(['linear']);
+    });
   });
 
   describe('getAgentVersionsHandler', () => {
@@ -2705,25 +2736,63 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
         expect(agentInDb.tool_resources.file_search.file_ids).toEqual([orphan]);
       });
 
-      test('prunes incoming file_ids when the file ownership check fails', async () => {
+      test('fails the write and keeps existing file references when the file lookup fails', async () => {
         const db = require('~/models');
+        const keeper = `file_${uuidv4()}`;
+        await createFileDoc(keeper, existingAgentAuthorId);
+        await Agent.updateOne(
+          { id: existingAgentId },
+          { $set: { tool_resources: { file_search: { file_ids: [keeper] } } } },
+        );
+        const before = await Agent.findOne({ id: existingAgentId }).lean();
         jest.spyOn(db, 'getFiles').mockRejectedValueOnce(new Error('transient DB error'));
 
-        const orphan = `file_${uuidv4()}`;
         mockReq.user.id = existingAgentAuthorId.toString();
         mockReq.params.id = existingAgentId;
         mockReq.body = {
-          name: 'Save Succeeds',
-          tool_resources: { file_search: { file_ids: [orphan] } },
+          name: 'Should Not Save',
+          tool_resources: { file_search: { file_ids: [keeper] } },
         };
 
         await updateAgentHandler(mockReq, mockRes);
 
-        expect(mockRes.status).not.toHaveBeenCalledWith(500);
-        expect(mockRes.json).toHaveBeenCalled();
+        expect(mockRes.status).toHaveBeenCalledWith(500);
         const agentInDb = await Agent.findOne({ id: existingAgentId }).lean();
-        expect(agentInDb.name).toBe('Save Succeeds');
-        expect(agentInDb.tool_resources.file_search.file_ids).toEqual([]);
+        expect(agentInDb.name).toBe(before.name);
+        expect(agentInDb.tool_resources.file_search.file_ids).toEqual([keeper]);
+
+        mockRes.status.mockClear();
+        mockRes.json.mockClear();
+        jest.spyOn(db, 'getFiles').mockRejectedValueOnce(new Error('mongo replica secret detail'));
+        mockReq.params = { id: existingAgentId };
+        await duplicateAgentHandler(mockReq, mockRes);
+        expect(mockRes.status).toHaveBeenCalledWith(500);
+        expect(mockRes.json).toHaveBeenCalledWith({ error: 'Failed to duplicate agent' });
+
+        mockRes.status.mockClear();
+        mockRes.json.mockClear();
+        await Agent.updateOne(
+          { id: existingAgentId },
+          {
+            $set: {
+              versions: [
+                {
+                  name: before.name,
+                  provider: before.provider,
+                  model: before.model,
+                  tools: [],
+                  tool_resources: { file_search: { file_ids: [keeper] } },
+                },
+              ],
+            },
+          },
+        );
+        jest.spyOn(db, 'getFiles').mockRejectedValueOnce(new Error('mongo replica secret detail'));
+        mockReq.params = { id: existingAgentId };
+        mockReq.body = { version_index: 0 };
+        await revertAgentVersionHandler(mockReq, mockRes);
+        expect(mockRes.status).toHaveBeenCalledWith(500);
+        expect(mockRes.json).toHaveBeenCalledWith({ error: 'Failed to revert agent version' });
       });
 
       test('strips file_ids owned by another user from incoming tool_resources', async () => {
@@ -2813,6 +2882,7 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
         model: 'gpt-4',
         author: sourceAuthorId,
         instructions: 'Use sk-private-token for requests',
+        actions: [`api.example.com${actionDelimiter}source-action`],
       });
       const db = require('~/models');
       jest.spyOn(db, 'getActions').mockResolvedValueOnce([
@@ -2862,6 +2932,7 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
         provider: 'openai',
         model: 'gpt-4',
         author: sourceAuthorId,
+        actions: [`api.example.com${actionDelimiter}source-action`],
       });
       const db = require('~/models');
       jest.spyOn(db, 'getActions').mockResolvedValueOnce([
@@ -2926,6 +2997,7 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
         provider: 'openai',
         model: 'gpt-4',
         author: sourceAuthorId,
+        actions: [`api.example.com${actionDelimiter}source-action`],
       });
       const db = require('~/models');
       jest.spyOn(db, 'getActions').mockResolvedValueOnce([
@@ -2982,6 +3054,7 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
         provider: 'openai',
         model: 'gpt-4',
         author: sourceAuthorId,
+        actions: [`api.example.com${actionDelimiter}source-action`],
       });
       const db = require('~/models');
       jest.spyOn(db, 'getActions').mockResolvedValueOnce([
@@ -3055,9 +3128,6 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
           },
         },
       });
-
-      const db = require('~/models');
-      jest.spyOn(db, 'getActions').mockResolvedValueOnce([]);
 
       mockReq.user.id = cloneAuthorId.toString();
       mockReq.params.id = sourceAgent.id;
@@ -3329,8 +3399,6 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
           search_mcp_example: { allowed_callers: ['code_execution'] },
         },
       });
-      const db = require('~/models');
-      jest.spyOn(db, 'getActions').mockResolvedValueOnce([]);
       mockReq.params.id = sourceAgent.id;
 
       await duplicateAgentHandler(mockReq, mockRes);
@@ -3350,7 +3418,6 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
         code_environment_id: 'removed-vm',
         code_workspace_id: 'project-a',
       });
-      jest.spyOn(db, 'getActions').mockResolvedValueOnce([]);
       mockReq.config = {
         endpoints: {
           agents: {
@@ -3542,7 +3609,7 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
       );
     });
 
-    test('revertAgentVersionHandler rejects a stale binding that inherits active sessions', async () => {
+    test('revertAgentVersionHandler rejects a stale binding when the restored version has active sessions', async () => {
       const agent = await Agent.create({
         id: `agent_${uuidv4()}`,
         name: 'Current Agent',
@@ -3555,6 +3622,7 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
             name: 'Historical BYOM Agent',
             provider: 'openai',
             model: 'gpt-4',
+            stateful_code_sessions: true,
             code_environment_id: 'removed-vm',
             code_workspace_id: 'project-a',
           },
@@ -3603,6 +3671,265 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
 
       expect(mockRes.json).toHaveBeenCalled();
       expect(updateAgentSpy).not.toHaveBeenCalled();
+    });
+
+    test('revertAgentVersionHandler clears actions on v0 restore and restores them back for owner', async () => {
+      const ownerId = new mongoose.Types.ObjectId();
+      const agentId = `agent_${uuidv4()}`;
+      const actionId = `act_${uuidv4()}`;
+      const encodedDomain = Buffer.from('api.example.com').toString('base64').substring(0, 10);
+      const actionRef = `${encodedDomain}${actionDelimiter}${actionId}`;
+      const actionTool = `pingDemo${actionDelimiter}${encodedDomain}`;
+      const Action = mongoose.models.Action;
+      await Action.create({
+        user: ownerId,
+        action_id: actionId,
+        agent_id: agentId,
+        metadata: {
+          domain: 'api.example.com',
+          raw_spec: createActionSpec('pingDemo'),
+          auth: { type: 'none' },
+        },
+      });
+      const db = require('~/models');
+      await db.createAgent({
+        id: agentId,
+        name: 'Action Restore Agent',
+        provider: 'openai',
+        model: 'gpt-4',
+        tools: [],
+        author: ownerId,
+      });
+      await db.updateAgent(
+        { id: agentId },
+        { actions: [actionRef], tools: [actionTool] },
+        { updatingUserId: ownerId.toString(), forceVersion: true },
+      );
+
+      mockReq.user.id = ownerId.toString();
+      mockReq.params.id = agentId;
+      mockReq.body = { version_index: 0 };
+      await revertAgentVersionHandler(mockReq, mockRes);
+
+      const afterV0 = await Agent.findOne({ id: agentId }).lean();
+      expect(afterV0.actions).toBeUndefined();
+      expect(afterV0.tools).toEqual([]);
+
+      mockRes.json.mockClear();
+      mockReq.body = { version_index: 1 };
+      await revertAgentVersionHandler(mockReq, mockRes);
+
+      const afterV1 = await Agent.findOne({ id: agentId }).lean();
+      expect(afterV1.actions).toEqual([actionRef]);
+      expect(afterV1.tools).toEqual([actionTool]);
+    });
+
+    test('revertAgentVersionHandler prunes deleted actions and their tools on restore', async () => {
+      const ownerId = new mongoose.Types.ObjectId();
+      const agentId = `agent_${uuidv4()}`;
+      const actionId = `act_${uuidv4()}`;
+      const actionRef = `api---example---com${actionDelimiter}${actionId}`;
+      const actionTool = `pingDemo${actionDelimiter}api---example---com`;
+      const Action = mongoose.models.Action;
+      await Action.create({
+        user: ownerId,
+        action_id: actionId,
+        agent_id: agentId,
+        metadata: {
+          domain: 'api.example.com',
+          raw_spec: createActionSpec('pingDemo'),
+          auth: { type: 'none' },
+        },
+      });
+      const db = require('~/models');
+      await db.createAgent({
+        id: agentId,
+        name: 'Deleted Action Agent',
+        provider: 'openai',
+        model: 'gpt-4',
+        tools: [],
+        author: ownerId,
+      });
+      await db.updateAgent(
+        { id: agentId },
+        { actions: [actionRef], tools: [actionTool, 'web_search'] },
+        { updatingUserId: ownerId.toString(), forceVersion: true },
+      );
+      await Action.deleteOne({ action_id: actionId, agent_id: agentId });
+      await db.updateAgent(
+        { id: agentId },
+        { actions: [], tools: ['web_search'], instructions: 'after delete' },
+        { updatingUserId: ownerId.toString(), forceVersion: true },
+      );
+
+      mockReq.user.id = ownerId.toString();
+      mockReq.params.id = agentId;
+      mockReq.body = { version_index: 1 };
+      await revertAgentVersionHandler(mockReq, mockRes);
+
+      expect(mockRes.status).not.toHaveBeenCalledWith(400);
+      expect(mockRes.status).not.toHaveBeenCalledWith(500);
+      const afterRestore = await Agent.findOne({ id: agentId }).lean();
+      expect(afterRestore.actions).toEqual([]);
+      expect(afterRestore.tools).toEqual(['web_search']);
+    });
+
+    test('revertAgentVersionHandler does not let a non-owner editor reattach a detached action', async () => {
+      const ownerId = new mongoose.Types.ObjectId();
+      const editorId = new mongoose.Types.ObjectId();
+      const agentId = `agent_${uuidv4()}`;
+      const actionId = `act_${uuidv4()}`;
+      const actionRef = `api---example---com${actionDelimiter}${actionId}`;
+      const actionTool = `pingDemo${actionDelimiter}api---example---com`;
+      const Action = mongoose.models.Action;
+      await Action.create({
+        user: ownerId,
+        action_id: actionId,
+        agent_id: agentId,
+        metadata: {
+          domain: 'api.example.com',
+          raw_spec: createActionSpec('pingDemo'),
+          api_key: 'encrypted-owner-key',
+          auth: { type: 'service_http' },
+        },
+      });
+      const db = require('~/models');
+      await db.createAgent({
+        id: agentId,
+        name: 'Shared Action Agent',
+        provider: 'openai',
+        model: 'gpt-4',
+        tools: [],
+        author: ownerId,
+      });
+      await db.updateAgent(
+        { id: agentId },
+        { actions: [actionRef], tools: [actionTool] },
+        { updatingUserId: ownerId.toString(), forceVersion: true },
+      );
+      await db.revertAgentVersion({ id: agentId }, 0);
+
+      mockReq.user.id = editorId.toString();
+      mockReq.params.id = agentId;
+      mockReq.body = { version_index: 1 };
+      await revertAgentVersionHandler(mockReq, mockRes);
+
+      const afterEditorRevert = await Agent.findOne({ id: agentId }).lean();
+      expect(afterEditorRevert.actions).toEqual([]);
+      expect(afterEditorRevert.tools).toEqual([]);
+    });
+
+    test('revertAgentVersionHandler lets a non-owner editor keep an already-attached action and rejects concurrent reverts with 409', async () => {
+      const ownerId = new mongoose.Types.ObjectId();
+      const editorId = new mongoose.Types.ObjectId();
+      const agentId = `agent_${uuidv4()}`;
+      const actionId = `act_${uuidv4()}`;
+      const encodedDomain = Buffer.from('api.example.com').toString('base64').substring(0, 10);
+      const actionRef = `${encodedDomain}${actionDelimiter}${actionId}`;
+      const actionTool = `pingDemo${actionDelimiter}${encodedDomain}`;
+      const Action = mongoose.models.Action;
+      await Action.create({
+        user: ownerId,
+        action_id: actionId,
+        agent_id: agentId,
+        metadata: {
+          domain: 'api.example.com',
+          raw_spec: createActionSpec('pingDemo'),
+          api_key: 'encrypted-owner-key',
+          auth: { type: 'service_http' },
+        },
+      });
+      const db = require('~/models');
+      await db.createAgent({
+        id: agentId,
+        name: 'Attached Action Agent',
+        provider: 'openai',
+        model: 'gpt-4',
+        tools: [],
+        author: ownerId,
+      });
+      await db.updateAgent(
+        { id: agentId },
+        { actions: [actionRef], tools: [actionTool], instructions: 'v1' },
+        { updatingUserId: ownerId.toString(), forceVersion: true },
+      );
+      await db.updateAgent(
+        { id: agentId },
+        { instructions: 'v2' },
+        { updatingUserId: ownerId.toString(), forceVersion: true },
+      );
+
+      mockReq.user.id = editorId.toString();
+      mockReq.params.id = agentId;
+      mockReq.body = { version_index: 1 };
+      await revertAgentVersionHandler(mockReq, mockRes);
+
+      const afterEditorRevert = await Agent.findOne({ id: agentId }).lean();
+      expect(afterEditorRevert.instructions).toBe('v1');
+      expect(afterEditorRevert.actions).toEqual([actionRef]);
+      expect(afterEditorRevert.tools).toEqual([actionTool]);
+
+      // Two concurrent restores against the same revision: one succeeds, one gets 409
+      const makeRes = () => ({
+        status: jest.fn().mockReturnThis(),
+        json: jest.fn(),
+      });
+      const resA = makeRes();
+      const resB = makeRes();
+      const reqA = { ...mockReq, body: { version_index: 2 } };
+      const reqB = { ...mockReq, body: { version_index: 0 } };
+      await Promise.all([
+        revertAgentVersionHandler(reqA, resA),
+        revertAgentVersionHandler(reqB, resB),
+      ]);
+      const statuses = [
+        resA.status.mock.calls[0]?.[0] ?? 200,
+        resB.status.mock.calls[0]?.[0] ?? 200,
+      ].sort();
+      expect(statuses).toEqual([200, 409]);
+    });
+
+    test('duplicateAgentHandler does not clone an action detached by restoring v0', async () => {
+      const ownerId = new mongoose.Types.ObjectId();
+      const agentId = `agent_${uuidv4()}`;
+      const actionId = `act_${uuidv4()}`;
+      const actionRef = `api---example---com${actionDelimiter}${actionId}`;
+      const actionTool = `pingDemo${actionDelimiter}api---example---com`;
+      const Action = mongoose.models.Action;
+      await Action.create({
+        user: ownerId,
+        action_id: actionId,
+        agent_id: agentId,
+        metadata: {
+          domain: 'api.example.com',
+          raw_spec: createActionSpec('pingDemo'),
+          auth: { type: 'none' },
+        },
+      });
+      const db = require('~/models');
+      await db.createAgent({
+        id: agentId,
+        name: 'Detached Action Clone Agent',
+        provider: 'openai',
+        model: 'gpt-4',
+        tools: [],
+        author: ownerId,
+      });
+      await db.updateAgent(
+        { id: agentId },
+        { actions: [actionRef], tools: [actionTool] },
+        { updatingUserId: ownerId.toString(), forceVersion: true },
+      );
+      await db.revertAgentVersion({ id: agentId }, 0);
+
+      mockReq.user.id = ownerId.toString();
+      mockReq.params.id = agentId;
+      await duplicateAgentHandler(mockReq, mockRes);
+
+      expect(mockRes.status).toHaveBeenCalledWith(201);
+      const { agent: duplicated, actions: duplicatedActions } = mockRes.json.mock.calls[0][0];
+      expect(duplicated.actions).toEqual([]);
+      expect(duplicatedActions).toEqual([]);
     });
   });
 
@@ -5063,7 +5390,8 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
       };
 
       const listAgents = async (config) => {
-        const mockReq = { user: { id: userA.toString(), role: 'USER' }, query: {}, config };
+        getAppConfig.mockResolvedValueOnce(config);
+        const mockReq = { user: { id: userA.toString(), role: 'USER' }, query: {} };
         const mockRes = { status: jest.fn().mockReturnThis(), json: jest.fn().mockReturnThis() };
         await getListAgentsHandler(mockReq, mockRes);
         return mockRes;
@@ -7990,6 +8318,59 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
         expect(mockRes.status).toHaveBeenCalledWith(201);
         const response = mockRes.json.mock.calls[0][0];
         expect(response.instructionsPrompt).toEqual(instructionsPrompt);
+      });
+
+      test('keeps the previous avatar and removes the replacement when persisting the agent fails', async () => {
+        const db = require('~/models');
+        const oldAvatar = {
+          filepath: '/images/user-1/agent-a1-avatar-1000.png?manual=false',
+          source: FileSources.local,
+        };
+        const newAvatarUrl = '/images/user-1/agent-a1-avatar-2000.png?manual=false';
+        const deleteFile = jest.fn().mockResolvedValue(undefined);
+        const processAvatar = jest.fn().mockResolvedValue(newAvatarUrl);
+        getStrategyFunctions.mockReturnValue({ processAvatar, deleteFile });
+
+        const agent = await Agent.create({
+          id: `agent_${nanoid()}`,
+          author: mockReq.user.id,
+          name: 'Avatar Persist Failure Agent',
+          provider: 'openai',
+          model: 'gpt-4',
+          tools: [],
+          avatar: oldAvatar,
+        });
+        const updateSpy = jest
+          .spyOn(db, 'updateAgent')
+          .mockRejectedValueOnce(new Error('database write failed'));
+        const getAgentSpy = jest.spyOn(db, 'getAgent');
+
+        mockReq.params = { agent_id: agent.id };
+        mockReq.file = { path: createTempAvatarFile(), originalname: 'avatar.png' };
+
+        try {
+          await uploadAgentAvatarHandler(mockReq, mockRes);
+          expect(getAgentSpy).toHaveBeenCalledWith(
+            { id: agent.id },
+            { avatar: 1 },
+            { primary: true },
+          );
+        } finally {
+          updateSpy.mockRestore();
+          getAgentSpy.mockRestore();
+        }
+
+        expect(mockRes.status).toHaveBeenCalledWith(500);
+        expect(deleteFile).not.toHaveBeenCalledWith(
+          expect.anything(),
+          expect.objectContaining({ filepath: oldAvatar.filepath }),
+        );
+        expect(deleteFile).toHaveBeenCalledWith(
+          expect.anything(),
+          expect.objectContaining({ filepath: newAvatarUrl }),
+        );
+        const persisted = await Agent.findOne({ id: agent.id }).lean();
+        expect(persisted.avatar).toEqual(oldAvatar);
       });
     });
 

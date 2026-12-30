@@ -1,5 +1,7 @@
 import {
+  EmptyExtractedTextError,
   CodeUploadsNotConfiguredError,
+  UnsupportedProviderFileError,
   UnsupportedProviderAudioError,
   UnsupportedTextEncodingError,
 } from '~/files/upload/errors';
@@ -518,11 +520,27 @@ describe('resolveUploadErrorMessage', () => {
     },
   );
   it.each([false, true])(
+    'preserves the localized error of a type the model cannot read (redaction=%s)',
+    (redact) => {
+      expect(resolveUploadErrorMessage(new UnsupportedProviderFileError(), undefined, redact)).toBe(
+        'com_error_files_provider_type',
+      );
+    },
+  );
+  it.each([false, true])(
     'preserves the localized unsupported text encoding error (redaction=%s)',
     (redact) => {
       expect(
         resolveUploadErrorMessage(new UnsupportedTextEncodingError('UTF-32'), undefined, redact),
       ).toBe('com_error_files_unsupported_text_encoding');
+    },
+  );
+  it.each([false, true])(
+    'preserves the localized empty extracted text error (redaction=%s)',
+    (redact) => {
+      expect(
+        resolveUploadErrorMessage(new EmptyExtractedTextError('blank'), undefined, redact),
+      ).toBe('com_error_files_no_readable_text');
     },
   );
   it.each([false, true])(
@@ -556,6 +574,12 @@ describe('resolveUploadErrorMessage', () => {
     expect(resolveUploadErrorMessage({ message: 'max file_ids reached' })).toBe(
       'Error processing file: max file_ids reached',
     );
+  });
+
+  test('removes a key from the details it preserves', () => {
+    expect(
+      resolveUploadErrorMessage({ message: 'file_ids refused for AIzaMADEUP-0000000000000' }),
+    ).toBe('Error processing file: file_ids refused for AIza[REDACTED]');
   });
 
   test('maps file_ids errors to a fixed message when redaction is enabled', () => {

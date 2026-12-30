@@ -8,7 +8,6 @@ const {
   createModels,
   runAsSystem,
   tenantStorage,
-  createConnections,
   createSubscriptions,
 } = require('@librechat/data-schemas');
 const { User } = createModels(mongoose);
@@ -19,6 +18,7 @@ const {
   getAvatarFileStrategy,
   isRagEnabled,
   createUserDeletionAttempt,
+  describeAccountDeletionFailure,
   GenerationJobManager,
   createStreamServices,
   createCompactionRetirement,
@@ -242,7 +242,8 @@ async function gracefulExit(code = 0) {
           openCheckpointDeletion,
           deleteSharedLinks: (id) => deleteAllSharedLinksWithCleanup(id, { awaitCleanup: true }),
           deleteSubscriptions: (id) => createSubscriptions(mongoose).purge(id),
-          withdrawTokenConnections: (id) => createConnections(mongoose).withdrawAdded(id),
+          withdrawTokenConnections: (id) =>
+            require('~/server/services/Events/tokens').removal.erase(id),
           deleteStoredFiles: (files) =>
             runInUserTenant(async () => processDeleteRequest({ req: fileRequest, files })),
           deleteAvatar: () =>
@@ -345,7 +346,10 @@ async function gracefulExit(code = 0) {
         console.error('Failed to delete code environment records after account deletion:', error),
       );
     }
-    await runAsSystem(() => methods.deleteAgentTriggerDeliveriesByUser(uid));
+    /* The account is gone; a server's purge recovery finishes what is left. */
+    await runAsSystem(() => methods.deleteAgentTriggerDeliveriesByUser(uid)).catch((error) =>
+      console.error('Failed to purge trigger deliveries after account deletion:', error),
+    );
   } finally {
     // RESTORE BEFORE RELEASING THE FENCE. While the user-deletion fence is still armed, new
     // schedule writes/claims are refused, so this restore cannot race an owner PATCH nor be
@@ -387,7 +391,7 @@ async function gracefulExit(code = 0) {
   }
 
   return gracefulExit(0);
-})().catch(async () => {
-  console.error('Account deletion failed; retry before considering the account erased.');
+})().catch(async (error) => {
+  console.error(describeAccountDeletionFailure(error));
   await gracefulExit(1);
 });

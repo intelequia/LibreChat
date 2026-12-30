@@ -1,6 +1,7 @@
 import pick from 'lodash/pick';
 import { logger } from '@librechat/data-schemas';
-import { CallToolResultSchema, ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
+import { isInputRequiredResult } from '@modelcontextprotocol/client';
+import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
 import {
   Constants,
   Permissions,
@@ -14,11 +15,12 @@ import type {
   TMCPFileTransferConfig,
 } from 'librechat-data-provider';
 import type { PluginAuthMethods, TokenMethods, IUser } from '@librechat/data-schemas';
-import type { RequestOptions } from '@modelcontextprotocol/sdk/shared/protocol.js';
+import type { RequestOptions } from '@modelcontextprotocol/client';
 import type {
   MCPAppValidationContext,
   MCPAppOperationContext,
   MCPDirectContext,
+  ConfirmAppTool,
   MCPDirectServer,
   MCPDirectTarget,
   MCPToolHints,
@@ -36,12 +38,15 @@ import type {
 } from './fileTransfer';
 import type { RunGrantInvocation } from '~/agents/authority/execution';
 import type { ScheduledMCPBearerInvocation } from '~/schedules/bearer';
+import type { ServerKeyReader } from '~/agents/credentials/server';
 import type { MCPAppAgent, MCPAppScopeCheck } from './apps/scope';
 import type { MCPClientCapabilityProfile } from './capabilities';
 import type { AuthIdentityContext } from '~/utils/identity';
+import type { Redactor } from '~/agents/credentials/redact';
 import type { ExchangedTokens } from './oauth/exchange';
 import type { GraphTokenResolver } from '~/utils/graph';
 import type { FlowStateManager } from '~/flow/manager';
+import type { MCPQuestionAccess } from './questions';
 import type { TurnUsage } from '~/insights/record';
 import type { MCPOAuthTokens } from './oauth';
 import type { RequestBody } from '~/types';
@@ -63,6 +68,19 @@ import {
   resolveServerInstructions,
   waitUntilDeadline,
 } from './utils';
+import {
+  followState,
+  isAnswerNeeded,
+  isMCPQuestion,
+  toLinkRequest,
+  toAnswerParams,
+  toQuestionError,
+  mayAskQuestions,
+  assertLinksOpened,
+  MCPQuestionError,
+  MCPQuestionRefusedError,
+  MCPQuestionDeclinedError,
+} from './questions';
 import {
   getMCPConnectionPoolKey,
   getMCPUserConnectionPoolKey,
@@ -115,13 +133,17 @@ import { MCPServersRegistry } from './registry/MCPServersRegistry';
 import { RunGrantPolicyError } from '~/agents/authority/policy';
 import { UserConnectionManager } from './UserConnectionManager';
 import { ConnectionsRepository } from './ConnectionsRepository';
+import { getServerSecrets } from '~/agents/credentials/server';
 import { MCPConnectionFactory } from './MCPConnectionFactory';
+import { RESET_ON_PROGRESS, withDeadline } from './deadline';
 import { processMCPEnv, isPluginSourced } from '~/utils/env';
 import { createAuthIdentityContext } from '~/utils/identity';
+import { createRedactor } from '~/agents/credentials/redact';
 import { transferMCPToolResources } from './fileTransfer';
 import { guardUnattendedOAuth } from './oauth/unattended';
 import { OboTokenResolutionError } from '~/mcp/oauth';
 import { OAuthLifecycleRelay } from './oauth/pending';
+import { ListingRefusals } from './catalog/refusal';
 import { getMCPAgentConnectionKey } from './utils';
 import { isOwnedAbortError } from '~/utils/errors';
 import { markMCPToolResultError } from './status';
@@ -132,6 +154,7 @@ import { MCPConnection } from './connection';
 import { isEnabled } from '~/utils/common';
 import { observeToolCall } from './usage';
 import { mcpConfig } from './mcpConfig';
+import { openServer } from './sealed';
 
 function createOboToolCallErrorMessage(
   logPrefix: string,
@@ -208,6 +231,8 @@ function getDiscoveryAuthenticationKind(
 export class MCPManager extends UserConnectionManager {
   private static instance: MCPManager | null;
   private readonly catalogRecoveryTracker: MCPServerCatalogRecoveryTracker;
+  /** Asked once for everybody this manager serves: it describes a server, not a person. */
+  private readonly listingRefusals = new ListingRefusals();
   private readonly recoveryCancellation = new WeakMap<
     Promise<void>,
     { controller: AbortController; waiters: number; connection: MCPConnection }
@@ -818,6 +843,8 @@ export class MCPManager extends UserConnectionManager {
       allowedDomains,
       allowedAddresses,
       ...(user && { cycles: this.cycles.for(user.id, serverName) }),
+      listingRefusals: this.listingRefusals,
+      ...(registry.programs && { programs: registry.programs }),
       capabilityProfile,
       ...(capabilityProfile === MCP_APPS_CAPABILITY_PROFILE && {
         operationLimits: mcpApps.operationLimits,
@@ -881,6 +908,7 @@ export class MCPManager extends UserConnectionManager {
       graphTokenResolver: args.graphTokenResolver,
       connectionTimeout: args.connectionTimeout,
       deadlineMs: args.deadlineMs,
+      refusalMaxAgeMs: args.refusalMaxAgeMs,
       onOAuthCredentialsChanged: args.onOAuthCredentialsChanged,
       onOAuthCredentialsAdopted: args.onOAuthCredentialsAdopted,
       onOAuthCredentialsChanging: args.onOAuthCredentialsChanging,
@@ -1168,7 +1196,7 @@ export class MCPManager extends UserConnectionManager {
             }
           }
         }
-        const liveInstructions = connection.client?.getInstructions();
+        const liveInstructions = connection.getInstructions();
         if (liveInstructions) {
           return liveInstructions;
         }
@@ -1845,9 +1873,13 @@ export class MCPManager extends UserConnectionManager {
     scheduledMCPInvocation,
     unattended,
     agent,
+    readServerKey,
     findPluginAuthsByKeys,
+    question,
   }: {
     turnUsage?: TurnUsage;
+    /** Set where someone is there to answer the server and the run can wait for it. */
+    question?: MCPQuestionAccess;
     /** The agent running the tool; it limits an App opened by someone who only has the agent. */
     agent?: MCPAppAgent;
     /** See {@link t.UserConnectionContext.unattended}. */
@@ -1868,6 +1900,8 @@ export class MCPManager extends UserConnectionManager {
     ephemeralConnection?: boolean;
     tokenMethods?: TokenMethods;
     customUserVars?: Record<string, string>;
+    /** Reads the values of the agent, where `serverConfig` is bound to one. */
+    readServerKey?: ServerKeyReader;
     /** Reads the saved values again for this call; `customUserVars` may date from the turn's start. */
     findPluginAuthsByKeys?: PluginAuthMethods['findPluginAuthsByKeys'];
     flowManager: FlowStateManager<MCPOAuthTokens | null>;
@@ -1919,6 +1953,16 @@ export class MCPManager extends UserConnectionManager {
       let deferredDisposalHeld = false;
       let attachSharedOAuthHandler: ((relay: OAuthLifecycleRelay) => () => void) | undefined;
       let disposeAfterCall = false;
+      /** Takes the values of the agent out of everything this call hands out. */
+      let redact: Redactor | undefined;
+      /** A report may name them too, and this is the last place that knows them. */
+      const report = options?.onprogress;
+      const onprogress: typeof report =
+        report &&
+        ((progress) => {
+          redact?.(progress);
+          report(progress);
+        });
       const retainConnectionLease = () => {
         if (!connection || connectionRetained) {
           return;
@@ -1957,13 +2001,15 @@ export class MCPManager extends UserConnectionManager {
       try {
         if (findPluginAuthsByKeys && userId) {
           const config = providedConfig ?? (await this.getPrincipalServerConfig(serverName, user));
-          if (config && hasCustomUserVars(config)) {
+          if (config && (config.agentKey || hasCustomUserVars(config))) {
             customUserVars = await loadCurrentUserVars({
               userId,
               serverName,
+              readServerKey,
               serverConfig: config,
               findPluginAuthsByKeys,
             });
+            if (config.agentKey) redact = createRedactor(getServerSecrets(config, customUserVars));
             options?.signal?.throwIfAborted();
           }
         }
@@ -2040,7 +2086,7 @@ export class MCPManager extends UserConnectionManager {
         /** Folded in before scope detection, Graph preprocessing and
          *  direct-bearer resolution, so this pipeline sees the same single
          *  header map the factory does. */
-        const rawConfig = declaredConfig && applyRequestHeaders(declaredConfig);
+        const rawConfig = declaredConfig && (await openServer(applyRequestHeaders(declaredConfig)));
         if (!rawConfig || !declaredConfig) {
           throw new McpError(
             ErrorCode.InvalidRequest,
@@ -2087,7 +2133,7 @@ export class MCPManager extends UserConnectionManager {
           config:
             scheduledConfig === declaredConfig
               ? graphProcessedConfig
-              : applyRequestHeaders(scheduledConfig),
+              : applyRequestHeaders(await openServer(scheduledConfig)),
           upstreamTokenProvider,
           resolvedConfig: directBearerRecoveryState.resolvedConfig,
           signal: options?.signal,
@@ -2128,6 +2174,7 @@ export class MCPManager extends UserConnectionManager {
           try {
             oboTokens = await getServerToken({
               user,
+              serverName,
               forceRefresh,
               server: rawConfig,
               scopes: oboConfig.scopes,
@@ -2371,25 +2418,45 @@ export class MCPManager extends UserConnectionManager {
             connection!.getOAuthApprovalEpoch?.() ?? null,
             true,
           );
+          const { questionMeta } = connection!;
+          const reply = question?.reply;
+          if (reply && !questionMeta) assertLinksOpened(reply, serverName, toolName);
+          const mayRequireLinks = question && !questionMeta && mayAskQuestions(declaredConfig);
           return withMCPRequestSignal(
             options?.signal,
             (signal) =>
               observeToolCall(turnUsage, serverName, declaredConfig, options?.signal, () =>
-                connection!.client.request(
-                  {
-                    method: 'tools/call',
-                    params: {
-                      name: toolName,
-                      arguments: effectiveArguments,
+                withDeadline(connection!.maxTimeout, signal, (limits) =>
+                  followState(
+                    (answer) => {
+                      const sent = connection!.request(
+                        {
+                          method: 'tools/call',
+                          params: {
+                            name: toolName,
+                            arguments: effectiveArguments,
+                            ...answer,
+                            ...(question && questionMeta && { _meta: questionMeta }),
+                          },
+                        },
+                        {
+                          timeout: connection!.timeout,
+                          ...options,
+                          ...limits,
+                          onprogress: onprogress ?? limits.onprogress,
+                          allowInputRequired: true,
+                        },
+                      );
+                      if (!mayRequireLinks) return sent;
+                      return sent.catch((error: unknown) => {
+                        const asked = toLinkRequest(error);
+                        if (asked) return asked;
+                        throw error;
+                      });
                     },
-                  },
-                  CallToolResultSchema,
-                  {
-                    timeout: connection!.timeout,
-                    resetTimeoutOnProgress: true,
-                    ...options,
-                    signal,
-                  },
+                    reply && questionMeta && toAnswerParams(reply),
+                    { resend: connection!.resend, signal: limits.signal },
+                  ),
                 ),
               ),
             isScheduledMCPBearer(requestScopedConnections) && directBearerRecovery,
@@ -2404,6 +2471,7 @@ export class MCPManager extends UserConnectionManager {
           result = await requestTool();
         } catch (error) {
           if (error instanceof RunGrantPolicyError) throw error;
+          if (error instanceof MCPQuestionDeclinedError) throw error;
           if (isScheduledMCPBearer(requestScopedConnections) && directBearerRecovery) {
             if (isMCPTransportAuthenticationError(error)) {
               const failure = createScheduledMCPTransportError(
@@ -2515,7 +2583,16 @@ export class MCPManager extends UserConnectionManager {
           await this.updateUserLastActivity(userId);
         }
         this.checkIdleConnections();
+        if (isInputRequiredResult(result)) {
+          const { requestState } = result;
+          redact?.(result);
+          /** The state is stored and goes back as it came, so one that holds a key is refused. */
+          throw requestState === result.requestState
+            ? toQuestionError(result, serverName, toolName)
+            : new MCPQuestionRefusedError(serverName, toolName, 'a secret to be stored');
+        }
         const toolResult = result as t.MCPToolCallResponse;
+        redact?.(toolResult);
         const admittedMCPApps = mcpApps ?? DEFAULT_MCP_APPS_POLICY;
 
         // The app routes reject OBO, Graph-token, and runtime body-placeholder configs, so do not
@@ -2523,6 +2600,7 @@ export class MCPManager extends UserConnectionManager {
         const appCompatible =
           !rawConfig ||
           (!rawConfig.obo &&
+            !rawConfig.agentKey &&
             !(!isDbSourced && mcpOptionsContainGraphTokenPlaceholder(rawConfig as t.MCPOptions)) &&
             getMissingRuntimeBodyPlaceholderFields(rawConfig).length === 0);
 
@@ -2564,8 +2642,8 @@ export class MCPManager extends UserConnectionManager {
                 this.appOperationBudget.run(
                   callerSignal ?? new AbortController().signal,
                   (signal) =>
-                    appConnection.client.readResource(
-                      { uri: resourceUri },
+                    appConnection.request(
+                      { method: 'resources/read', params: { uri: resourceUri } },
                       {
                         timeout: Math.min(
                           appConnection.timeout ?? limits.timeoutMs,
@@ -2685,7 +2763,15 @@ export class MCPManager extends UserConnectionManager {
           ),
           toolResult?.isError === true,
         );
-      } catch (error) {
+      } catch (thrown) {
+        if (thrown instanceof MCPQuestionDeclinedError) {
+          return formatToolContent({ content: [{ type: 'text', text: thrown.message }] }, provider);
+        }
+        const unanswered = !question && isAnswerNeeded(thrown);
+        const failure = unanswered
+          ? new MCPQuestionError({ server: serverName, questions: [] }, toolName)
+          : thrown;
+        const error = redact ? redact(failure) : failure;
         if (error instanceof OAuthRecoveryTakeoverRequired) {
           recoveryTakeoverConsumed = true;
           continue;
@@ -2696,6 +2782,10 @@ export class MCPManager extends UserConnectionManager {
          *  the same tick as the Stop and has to stay visible. */
         if (isOwnedAbortError(error, options?.signal)) {
           logger.debug(`${logPrefix}[${toolName}] Tool call cancelled by user abort`);
+          throw error;
+        }
+        if (isMCPQuestion(error)) {
+          logger.debug(`${logPrefix}[${toolName}] The server needs an answer from the user`);
           throw error;
         }
         if (error instanceof MCPAuthenticationRejectedError) rejected();
@@ -3135,7 +3225,7 @@ export class MCPManager extends UserConnectionManager {
           `Resource is not available to this App on server "${context.serverName}".`,
         );
       }
-      return connection.client.readResource({ uri }, options);
+      return connection.request({ method: 'resources/read', params: { uri } }, options);
     });
   }
 
@@ -3147,8 +3237,8 @@ export class MCPManager extends UserConnectionManager {
   }): Promise<unknown> {
     return this.runAppOperation(context, async (connection, options) => {
       const scope = this.getAppScope(context);
-      const result = await connection.client.listResources(
-        cursor != null ? { cursor } : {},
+      const result = await connection.request(
+        { method: 'resources/list', params: cursor != null ? { cursor } : {} },
         options,
       );
       if (!scope) {
@@ -3169,7 +3259,10 @@ export class MCPManager extends UserConnectionManager {
       if (this.getAppScope(context)) {
         return { resourceTemplates: [] };
       }
-      return connection.client.listResourceTemplates(cursor != null ? { cursor } : {}, options);
+      return connection.request(
+        { method: 'resources/templates/list', params: cursor != null ? { cursor } : {} },
+        options,
+      );
     });
   }
 
@@ -3229,13 +3322,13 @@ export class MCPManager extends UserConnectionManager {
   }
 
   /** What a person's consent remembers the server by. Undefined without a key to make it with. */
-  identifyServer(target: MCPDirectTarget): string | undefined {
+  identifyServer(target: MCPDirectTarget): readonly string[] | undefined {
     const { serverConfig } = target.connectionTarget;
-    const id = this.appBindingCodec?.identify(this.getDirectSubject(target, serverConfig));
+    const ids = this.appBindingCodec?.identify(this.getDirectSubject(target, serverConfig));
     const scopes = getExchangedScopes(serverConfig);
     /** These are not in the configuration of the server. */
     const graph = scopes === 'refused' ? undefined : scopes?.graph;
-    return id && graph ? JSON.stringify([id, graph]) : id;
+    return graph ? ids?.map((id) => JSON.stringify([id, graph])) : ids;
   }
 
   private getExchange({
@@ -3264,6 +3357,7 @@ export class MCPManager extends UserConnectionManager {
         exchangeAll(scopes, {
           user,
           signal,
+          serverName,
           forceRefresh,
           identityContext,
           upstreamTokenProvider,
@@ -3326,10 +3420,9 @@ export class MCPManager extends UserConnectionManager {
           }
           return observeToolCall(context.turnUsage, serverName, serverConfig, signal, () => {
             prepare();
-            return connection.client.request(
+            return connection.request(
               { method: 'tools/call', params: { name, arguments: args } },
-              CallToolResultSchema,
-              { ...options, resetTimeoutOnProgress: true },
+              { ...options, ...RESET_ON_PROGRESS },
             );
           });
         };
@@ -3352,10 +3445,12 @@ export class MCPManager extends UserConnectionManager {
     serverName,
     toolName,
     toolArguments,
+    confirmTool,
     ...context
   }: MCPAppOperationContext & {
     toolName: string;
     toolArguments: Record<string, unknown>;
+    confirmTool?: ConfirmAppTool;
   }): Promise<unknown> {
     const userId = context.user.id;
     const logPrefix = `[MCP][User: ${userId}][${serverName}]`;
@@ -3393,19 +3488,19 @@ export class MCPManager extends UserConnectionManager {
           `${logPrefix} Tool "${toolName}" is not one of this agent's tools on server "${serverName}".`,
         );
       }
+      await confirmTool?.([...(this.knownToolNamesCache.get(cacheKey) ?? [])]);
       return observeToolCall(
         context.turnUsage,
         serverName,
         context.connectionTarget.serverConfig,
         context.signal,
         () =>
-          connection.client.request(
+          connection.request(
             {
               method: 'tools/call',
               params: { name: toolName, arguments: toolArguments },
             },
-            CallToolResultSchema,
-            { ...options, resetTimeoutOnProgress: true },
+            { ...options, ...RESET_ON_PROGRESS },
           ),
       );
     });

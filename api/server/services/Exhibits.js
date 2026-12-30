@@ -19,6 +19,8 @@ const {
   createHiddenPlaces,
   createSlotLinks,
   createSlotHandlers,
+  createCheckHandlers,
+  createAddressReader,
   createServedVersions,
   createChatArtifacts,
   createSharedLinkRules,
@@ -37,7 +39,7 @@ const { getCodeBaseURL } = require('@librechat/agents');
 const mongoose = require('mongoose');
 const { logger, runAsSystem } = require('@librechat/data-schemas');
 const mcpSession = require('~/server/services/MCPSession');
-const { exchangeOboToken } = require('~/server/services/OboTokenService');
+const { exchangeForPages } = require('~/server/services/OboTokenService');
 const { createOboTrustChecker } = require('~/server/services/OboPolicyService');
 const { getStrategyFunctions } = require('~/server/services/Files/strategies');
 const { grantPermission } = require('~/server/services/PermissionService');
@@ -61,8 +63,21 @@ const startArtifactSweep = createArtifactSweeper({
 
 const check = createArtifactAccess({ db, hasCapability });
 
+const filter = createArtifactFilter({ db });
+
+const publicLinks = createPublicLinks({
+  db,
+  check,
+  filter,
+  logger,
+  isBanned,
+  getAppConfig,
+  env: process.env,
+});
+
 const artifactService = createArtifactService({
   hasCapability,
+  links: publicLinks,
   db,
   store,
   logger,
@@ -92,7 +107,7 @@ const liveService = createLiveService({
   openServers: createLiveServers({
     ...mcpSession,
     db,
-    oboTokenResolver: exchangeOboToken,
+    exchange: exchangeForPages,
     oboTrustChecker: createOboTrustChecker(),
   }),
   countCall: createCallCounter({ limiterCache }),
@@ -126,7 +141,7 @@ const linkHandlers = createLinkHandlers({
   openLink: openPublicLink,
   findHidden: createHiddenPlaces({ db, check, openLink: openPublicLink }),
   audit: createPublicLinkAuditor(db.recordAuditEntry),
-  links: createPublicLinks({ db, check, logger, env: process.env }),
+  links: publicLinks,
 });
 
 const liveHandlers = createLiveHandlers({
@@ -141,7 +156,7 @@ const liveHandlers = createLiveHandlers({
 const chatArtifacts = createChatArtifacts({
   db,
   check,
-  filter: createArtifactFilter({ db }),
+  filter,
   isBanned,
   getAppConfig,
   env: process.env,
@@ -159,12 +174,21 @@ const versionDeps = {
   openChatArtifact: chatArtifacts.open,
 };
 
+const versions = createServedVersions(versionDeps);
+
 const slotHandlers = createSlotHandlers({
   logger,
+  versions,
   live: liveService,
   openSession: liveHandlers.openSession,
   slots: createSlotLinks(process.env),
-  versions: createServedVersions(versionDeps),
+});
+
+const checkHandlers = createCheckHandlers({
+  logger,
+  versions,
+  openLink: openPublicLink,
+  read: createAddressReader(process.env),
 });
 
 const mountArtifactOrigin = createArtifactMount({
@@ -182,6 +206,7 @@ module.exports = {
   linkHandlers,
   liveHandlers,
   slotHandlers,
+  checkHandlers,
   chatArtifacts,
   chatArtifactHandlers,
   artifactTools,

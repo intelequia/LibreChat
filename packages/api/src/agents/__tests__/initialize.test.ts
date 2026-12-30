@@ -562,6 +562,57 @@ describe('initializeAgent: allowed providers', () => {
     jest.clearAllMocks();
   });
 
+  it.each(['available', 'unavailable'])(
+    'authorizes skill additions with the registry %s',
+    async (state) => {
+      const { agent, req, res, loadTools, db } = createMocks();
+      const skillId = new Types.ObjectId();
+      agent.tools = ['read_mcp_shared'];
+      const outage = new Error('registry unavailable');
+      const initialize = initializeAgent(
+        {
+          req,
+          res,
+          agent,
+          loadTools,
+          endpointOption: { endpoint: EModelEndpoint.agents },
+          allowedProviders: new Set([agent.provider]),
+          isInitialAgent: true,
+          accessibleSkillIds: [skillId],
+          manualSkills: ['read-more'],
+        },
+        {
+          ...db,
+          listSkillsByAccess: async () => ({ skills: [], has_more: false, after: null }),
+          getSkillByName: jest.fn().mockResolvedValue({
+            _id: skillId,
+            name: 'read-more',
+            body: 'Read an additional source.',
+            author: req.user!.id,
+            allowedTools: ['write_mcp_shared', 'read_mcp_direct'],
+          }),
+          getAccessibleMCPServers: async () => {
+            if (state === 'unavailable') throw outage;
+            return {
+              shared: { type: 'streamable-http', url: 'https://shared.example', consumeOnly: true },
+              direct: { type: 'streamable-http', url: 'https://direct.example' },
+            };
+          },
+        },
+      );
+
+      if (state === 'unavailable') {
+        await expect(initialize).rejects.toBe(outage);
+        expect(loadTools).not.toHaveBeenCalled();
+        return;
+      }
+      await initialize;
+      expect(loadTools).toHaveBeenCalledWith(
+        expect.objectContaining({ tools: ['read_mcp_shared', 'read_mcp_direct'] }),
+      );
+    },
+  );
+
   it.each(['child model', 'skill tool'])(
     'loads the queued source when only a %s needs a bearer',
     async (consumer) => {
@@ -579,16 +630,19 @@ describe('initializeAgent: allowed providers', () => {
         body: { agentContinuationAdmission: { source: AGENT_QUEUED_TURN_SOURCE } },
       });
       bindUpstreamTokens(req, req.user!.id, async () => ({ access_token: 'queued-access' }));
+      const getAccessibleMCPServers: NonNullable<
+        InitializeAgentDbMethods['getAccessibleMCPServers']
+      > = async () => ({
+        warehouse: {
+          source: 'yaml',
+          type: 'streamable-http',
+          url: 'https://warehouse.test',
+          headers,
+        },
+      });
       const refresh = createOpenIDTokenRefresh({
         getAgent: async () => null,
-        getAccessibleMCPServers: async () => ({
-          warehouse: {
-            source: 'yaml',
-            type: 'streamable-http',
-            url: 'https://warehouse.test',
-            headers,
-          },
-        }),
+        getAccessibleMCPServers,
         createOpenIDSessionTokenProvider: () => async () => null,
       });
       await refresh(req, res, jest.fn());
@@ -606,6 +660,7 @@ describe('initializeAgent: allowed providers', () => {
         },
         {
           ...db,
+          getAccessibleMCPServers,
           listSkillsByAccess: async () => ({ skills: [], has_more: false, after: null }),
           getSkillByName: jest.fn().mockResolvedValue({
             _id: skillId,
@@ -1789,8 +1844,8 @@ describe('initializeAgent — current content policy preflight', () => {
       enabled: true,
       user: req.user,
       secret: 'test',
-      write: async ({ itemId }) => {
-        uses.push(itemId);
+      write: async (...written) => {
+        uses.push(...written.map(({ itemId }) => itemId));
       },
     });
     const run = (resume: boolean) =>
@@ -4616,6 +4671,74 @@ describe('initializeAgent — skill `allowed-tools` union (Phase 6)', () => {
   });
 });
 
+describe('initializeAgent — files that the messages name', () => {
+  async function initializeNamed(
+    params: Partial<InitializeAgentParams>,
+    tools: string[],
+    resendFiles = true,
+  ) {
+    const { agent, req, res, loadTools, db } = createMocks();
+    agent.tools = tools;
+    mockExtractLibreChatParams.mockReturnValueOnce({
+      resendFiles,
+      maxContextTokens: undefined,
+      modelOptions: { model: agent.model },
+    });
+    const lookups = {
+      getToolFilesByIds: jest.fn().mockResolvedValue([]),
+      getUserCodeFiles: jest.fn().mockResolvedValue([]),
+      getDeferredProvisionFiles: jest.fn().mockResolvedValue([]),
+    };
+    const getMessages = jest.fn().mockResolvedValue([
+      { messageId: 'reply', parentMessageId: 'question', files: [] },
+      { messageId: 'question', parentMessageId: null, files: [{ file_id: 'earlier' }] },
+    ]);
+    const { getThreadData } = jest.requireActual<typeof import('~/utils')>('~/utils');
+    mockGetThreadData.mockImplementationOnce(getThreadData);
+    await initializeAgent(
+      {
+        req,
+        res,
+        agent,
+        loadTools,
+        conversationId: 'conversation-1',
+        namedFileIds: ['named', 'earlier'],
+        allowedProviders: new Set([Providers.OPENAI]),
+        fileSearchAvailable: true,
+        codeEnvAvailable: true,
+        ...params,
+      },
+      { ...db, ...lookups, getMessages },
+    );
+    return Object.values(lookups).map(({ mock }) => mock.calls.map(([ids]) => ids));
+  }
+
+  it('looks them up for the tools with those of the branch, each once', async () => {
+    const tools = [Tools.execute_code, Tools.file_search];
+    const both = [['earlier', 'named']];
+    await expect(initializeNamed({ parentMessageId: 'reply' }, tools)).resolves.toEqual([
+      both,
+      both,
+      both,
+    ]);
+  });
+
+  it('looks them up in a conversation that begins', async () => {
+    const named = [['named', 'earlier']];
+    await expect(initializeNamed({}, [Tools.execute_code])).resolves.toEqual([named, named, named]);
+  });
+
+  it('looks them up when files are not sent again', async () => {
+    const [, code, deferred] = await initializeNamed({}, [Tools.execute_code], false);
+    expect([code, deferred]).toEqual([[], [['named', 'earlier']]]);
+  });
+
+  it('looks up nothing for an agent without a tool that takes files', async () => {
+    const [, code, deferred] = await initializeNamed({}, []);
+    expect([code, deferred]).toEqual([[], []]);
+  });
+});
+
 describe('initializeAgent — execute_code capability expansion', () => {
   beforeEach(() => {
     jest.clearAllMocks();
@@ -5151,6 +5274,90 @@ describe('initializeAgent — execute_code capability expansion', () => {
         (bashTool?.parameters as { properties?: { cwd?: { description?: string } } })?.properties
           ?.cwd?.description,
       ).toContain('.worktrees/<name>');
+    },
+  );
+
+  it.each([
+    { name: 'an outdated computer', secrets: ['SHOP_TOKEN'], unusable: true, hint: true },
+    {
+      name: 'secrets the operator turned off',
+      secrets: ['SHOP_TOKEN'],
+      workspaces: { allowCheckoutSelection: false, commandSecrets: false },
+      unusable: true,
+      hint: false,
+    },
+    { name: 'an agent without secrets', secrets: [], unusable: false, hint: false },
+  ])(
+    'tells the model about an update only where one can help: $name',
+    async ({ secrets, workspaces, unusable, hint }) => {
+      const { agent, req, res, loadTools, db } = createMocks();
+      agent.tools = ['execute_code'];
+      agent.stateful_code_sessions = true;
+      agent.code_environment_id = 'personal-vm';
+      const baseURL = 'https://code.example.com/v1';
+      req.config = {
+        endpoints: {
+          [EModelEndpoint.agents]: {
+            statefulCodeSessions: {
+              environments: [
+                {
+                  id: 'personal-vm',
+                  name: 'Personal VM',
+                  type: 'attached',
+                  baseURL,
+                  owner: 'deployment',
+                  workerId: 'worker-a',
+                  configSchema: { workspaces },
+                },
+              ],
+            },
+          },
+        },
+      } as NonNullable<typeof req.config>;
+      const codeExecutionContext: CodeExecutionContext = {
+        baseUrl: baseURL,
+        codeSessionKey: 'execute_code:stateful:route:session',
+        executionProfile: 'stateful',
+        statefulSessions: true,
+        environmentId: 'personal-vm',
+        environmentType: 'attached',
+        bridgeWorkerId: 'worker-a',
+        codeEnvironmentConfigSchema: { workspaces },
+        commandSecrets: secrets.map((name) => ({ name, hosts: ['api.example.com'] })),
+        codeWorkspace: {
+          environmentId: 'personal-vm',
+          workspaceId: 'project-a',
+          operations: ['read_file', 'execute_command'],
+        },
+      };
+      loadTools.mockResolvedValue({
+        tools: [],
+        toolContextMap: {},
+        dynamicToolContextMap: {},
+        toolDefinitions: [],
+        hasDeferredTools: false,
+        codeExecutionContext,
+      });
+
+      const { toolDefinitions } = await initializeAgent(
+        {
+          req,
+          res,
+          agent,
+          loadTools,
+          endpointOption: { endpoint: EModelEndpoint.agents },
+          allowedProviders: new Set([Providers.OPENAI]),
+          isInitialAgent: true,
+          codeEnvAvailable: true,
+          statefulSessionsAvailable: true,
+        },
+        db,
+      );
+
+      const description = toolDefinitions?.find(({ name }) => name === 'bash_tool')?.description;
+      expect(description).toBeDefined();
+      expect(description?.includes('cannot use: SHOP_TOKEN')).toBe(unusable);
+      expect(description?.includes('@librechat/code@latest')).toBe(hint);
     },
   );
 
@@ -6271,6 +6478,42 @@ describe('initializeAgent — run-scoped MCP tool definitions', () => {
     );
   });
 
+  it('never runs a tool in the background that uses a secret of the agent on its server', async () => {
+    const [keyed, open] = ['added', 'open'].map(
+      (server) => `search${Constants.mcp_delimiter}${server}`,
+    );
+    const { agent, req, res, loadTools, db } = createMocks({
+      loadedToolDefinitions: [{ name: keyed }, { name: open }],
+    });
+    agent.tools = [keyed, open];
+    agent.tool_options = {
+      [keyed]: { run_in_background: true },
+      [open]: { run_in_background: true },
+    };
+    /** A server that people add in the app is not part of `mcpConfig`. */
+    agent.secret_tools = [`${Constants.mcp_prefix}added`];
+
+    const result = await initializeAgent(
+      {
+        req,
+        res,
+        agent,
+        loadTools,
+        endpointOption: { endpoint: EModelEndpoint.agents },
+        allowedProviders: new Set([Providers.OPENAI]),
+        isInitialAgent: true,
+        backgroundToolsAvailable: true,
+      },
+      db,
+    );
+
+    expect(result.backgroundToolNames).toEqual([open]);
+    /** The loader reads the values that such a server lists its tools for. */
+    expect(loadTools).toHaveBeenCalledWith(
+      expect.objectContaining({ secret_tools: agent.secret_tools }),
+    );
+  });
+
   it('keeps valid authored limits through symbol-only server normalization and chat admission', async () => {
     const { agent, req, res, loadTools, db } = createMocks({
       structuredTools: [{ name: 'web_search' }],
@@ -7084,6 +7327,38 @@ describe('initializeAgent — provider-native web search role gate', () => {
       expect(result.tools).toContainEqual(nativeTool);
     },
   );
+
+  it.each([
+    ['OpenAI', Providers.OPENAI, OPENAI_SEARCH, 'web_search'],
+    [
+      'Anthropic',
+      Providers.ANTHROPIC,
+      { type: 'web_search_20250305', name: 'web_search' },
+      'web_search',
+    ],
+    ['Google', Providers.GOOGLE, { googleSearch: {} }, 'web_search'],
+    ["Google's address reader", Providers.GOOGLE, { urlContext: {} }, 'url_context'],
+  ])('leaves out the native tool of %s that a rule denies', async (_l, provider, tool, name) => {
+    const req = (rules: object) =>
+      ({
+        ...roleGatedReq(),
+        config: { endpoints: { agents: { toolApproval: { enabled: true, ...rules } } } },
+      }) as unknown as ServerRequest;
+    const setup = (rules: object) =>
+      run({
+        provider,
+        providerTools: [tool],
+        getRoleByName: roleWithWebSearch(true),
+        params: { req: req({ mode: 'bypass', ...rules }) },
+      });
+    expect((await setup({ ask: [name] })).tools).toContainEqual(tool);
+    expect(logger.info).not.toHaveBeenCalledWith(expect.stringContaining('Left out'));
+    expect((await setup({ deny: [name] })).tools).not.toContainEqual(tool);
+    const lines = jest
+      .mocked(logger.info)
+      .mock.calls.filter(([line]) => /Left out 1/.test(`${line}`));
+    expect(lines).toHaveLength(1);
+  });
 
   /** An agent that stores `web_search: false` still gets native search when its
    *  endpoint's `addParams` turns it on, so the stored value cannot short-circuit
@@ -10238,6 +10513,124 @@ describe('initializeAgent — artifact_tools marker', () => {
       defer_loading: true,
       allowed_callers: ['direct'],
     });
+  });
+});
+
+describe('initializeAgent — schedule marker', () => {
+  async function initialize(
+    scheduleToolsEnabled: boolean,
+    options: { tool_options?: Agent['tool_options']; deferredToolsEnabled?: boolean } = {},
+  ) {
+    const { agent, req, res, loadTools, db } = createMocks();
+    req.user = { id: 'user-1', role: 'USER' } as never;
+    db.getRoleByName = jest
+      .fn()
+      .mockResolvedValue({ permissions: { SCHEDULES: { USE: true, CREATE: true } } });
+    agent.tools = [AgentCapabilities.schedule];
+    agent.tool_options = options.tool_options;
+    loadTools.mockResolvedValue({
+      tools: [],
+      toolContextMap: {},
+      toolRegistry: new Map(),
+      toolDefinitions: [],
+      hasDeferredTools: false,
+      deferredToolsEnabled: options.deferredToolsEnabled ?? true,
+      scheduleToolsEnabled,
+    });
+    const result = await initializeAgent(
+      {
+        req,
+        res,
+        agent,
+        loadTools,
+        endpointOption: { endpoint: EModelEndpoint.agents },
+        allowedProviders: new Set([Providers.OPENAI]),
+        isInitialAgent: true,
+      },
+      db,
+    );
+    return new Map((result.toolDefinitions ?? []).map((def) => [def.name, def]));
+  }
+  const NAMES = ['create_schedule', 'list_schedules', 'cancel_schedule'];
+
+  it('adds the tools behind the tool search, for direct calls only', async () => {
+    const tools = await initialize(true);
+    for (const name of NAMES) {
+      expect(tools.get(name)).toMatchObject({ defer_loading: true, allowed_callers: ['direct'] });
+    }
+  });
+
+  it('adds nothing when the capability is off', async () => {
+    const tools = await initialize(false);
+    expect(NAMES.some((name) => tools.has(name))).toBe(false);
+  });
+
+  it('loads them at once where the agent asks for it or nothing can be deferred', async () => {
+    const chosen = await initialize(true, {
+      tool_options: { schedule: { defer_loading: false } },
+    });
+    expect(chosen.get('create_schedule')?.defer_loading).not.toBe(true);
+    const plain = await initialize(true, { deferredToolsEnabled: false });
+    expect(plain.get('create_schedule')?.defer_loading).not.toBe(true);
+  });
+});
+
+describe('initializeAgent — subscribe marker', () => {
+  async function initialize(
+    subscribeToolsEnabled: boolean,
+    options: { tool_options?: Agent['tool_options']; deferredToolsEnabled?: boolean } = {},
+  ) {
+    const { agent, req, res, loadTools, db } = createMocks();
+    req.user = { id: 'user-1', role: 'USER' } as never;
+    db.getRoleByName = jest
+      .fn()
+      .mockResolvedValue({ permissions: { AGENT_EVENTS: { USE: true, CREATE: true } } });
+    agent.tools = [AgentCapabilities.subscribe];
+    agent.tool_options = options.tool_options;
+    loadTools.mockResolvedValue({
+      tools: [],
+      toolContextMap: {},
+      toolRegistry: new Map(),
+      toolDefinitions: [],
+      hasDeferredTools: false,
+      deferredToolsEnabled: options.deferredToolsEnabled ?? true,
+      subscribeToolsEnabled,
+    });
+    const result = await initializeAgent(
+      {
+        req,
+        res,
+        agent,
+        loadTools,
+        endpointOption: { endpoint: EModelEndpoint.agents },
+        allowedProviders: new Set([Providers.OPENAI]),
+        isInitialAgent: true,
+      },
+      db,
+    );
+    return new Map((result.toolDefinitions ?? []).map((def) => [def.name, def]));
+  }
+  const NAMES = ['find_subscriptions', 'subscribe', 'unsubscribe'];
+
+  it('adds the tools behind the tool search, for direct calls only', async () => {
+    const tools = await initialize(true);
+    for (const name of NAMES) {
+      expect(tools.get(name)).toMatchObject({ defer_loading: true, allowed_callers: ['direct'] });
+    }
+  });
+
+  it('adds nothing when the capability is off', async () => {
+    const tools = await initialize(false);
+    expect(NAMES.some((name) => tools.has(name))).toBe(false);
+  });
+
+  it('loads them at once where the agent asks for it or nothing can be deferred', async () => {
+    const chosen = await initialize(true, {
+      tool_options: { subscribe: { defer_loading: false } },
+    });
+    expect(chosen.get('subscribe')?.defer_loading).not.toBe(true);
+    const plain = await initialize(true, { deferredToolsEnabled: false });
+    expect(plain.get('subscribe')?.defer_loading).not.toBe(true);
   });
 });
 

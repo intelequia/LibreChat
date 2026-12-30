@@ -15,6 +15,7 @@ import type { A2AServer, Script } from './server.helper';
 import type { A2AFileHost } from './files';
 import { hasRevisedA2AAnswer, getA2ARunContext } from './run';
 import { startA2AServer, text } from './server.helper';
+import { setPluginHookSource } from '../hooks/source';
 import { createA2AFileHost } from './files';
 import { resolveA2ATools } from './context';
 import { createRun } from '../run';
@@ -626,6 +627,229 @@ describe('A2A run', () => {
       expect(server.calls()).toEqual(['SendStreamingMessage']);
     });
 
+    it('counts returned files together against the endpoint total size limit', async () => {
+      const stored: Array<Record<string, unknown>> = [];
+      const a2aFiles = createA2AFileHost({
+        req: {
+          user: { id: 'user-1', role: 'USER' },
+          config: {
+            fileConfig: {
+              endpoints: {
+                agents: { fileSizeLimit: 0.0001, totalSizeLimit: 0.0001 },
+              },
+            },
+          },
+        },
+        agentId: 'agent-1',
+        getInputs: () => [],
+        loadFiles: async () => [],
+        filterFiles: async ({ files }: { files: unknown[] }) => files,
+        findFileById: async () => null,
+        getFileStrategy: () => 'local',
+        getStrategyFunctions: () => ({
+          saveBuffer: async ({ fileName }: { fileName: string }) => `/uploads/${fileName}`,
+        }),
+        createFile: async (doc: Record<string, unknown>) => {
+          stored.push(doc);
+          return doc;
+        },
+        getRetentionExpiry: async () => ({}),
+      } as unknown as Parameters<typeof createA2AFileHost>[0]);
+      const first = {
+        content: { $case: 'raw', value: Buffer.from(`<h1>${'a'.repeat(70)}</h1>`) },
+        filename: 'a.html',
+        mediaType: 'text/html',
+      };
+      const second = {
+        content: { $case: 'raw', value: Buffer.from(`<h1>${'b'.repeat(70)}</h1>`) },
+        filename: 'b.html',
+        mediaType: 'text/html',
+      };
+      const server = await returning(() => [first, second]);
+      const { start, toolEnds } = await build({ server }, { a2aFiles });
+      await start();
+      expect(stored).toHaveLength(1);
+      expect(stored[0]).toMatchObject({ filename: 'a.html', text: first.content.value.toString() });
+      expect(JSON.stringify(toolEnds)).toContain('b.html: could not be stored');
+      expect(JSON.stringify(toolEnds)).toContain(
+        '"a2a_dropped_files":[{"filename":"b.html","reason":"total_limit"}]',
+      );
+    });
+
+    it('reports structured reasons for dropped files and stops URL downloads over the total limit', async () => {
+      const stored: Array<Record<string, unknown>> = [];
+      const makeHost = (
+        endpointConfig: Record<string, unknown>,
+        saveBuffer?: ({ fileName }: { fileName: string }) => Promise<string>,
+      ) =>
+        createA2AFileHost({
+          req: {
+            user: { id: 'user-1', role: 'USER' },
+            config: { fileConfig: { endpoints: { agents: endpointConfig } } },
+          },
+          agentId: 'agent-1',
+          getInputs: () => [],
+          loadFiles: async () => [],
+          filterFiles: async ({ files }: { files: unknown[] }) => files,
+          findFileById: async () => null,
+          getFileStrategy: () => 'local',
+          getStrategyFunctions: () => ({
+            saveBuffer:
+              saveBuffer ?? (async ({ fileName }: { fileName: string }) => `/uploads/${fileName}`),
+          }),
+          createFile: async (doc: Record<string, unknown>) => {
+            stored.push(doc);
+            return doc;
+          },
+          getRetentionExpiry: async () => ({}),
+        } as unknown as Parameters<typeof createA2AFileHost>[0]);
+
+      const rawServer = await returning(() => [
+        {
+          content: { $case: 'raw', value: Buffer.from('a'.repeat(900)) },
+          filename: 'huge.txt',
+          mediaType: 'text/plain',
+        },
+        {
+          content: { $case: 'raw', value: Buffer.from('exe') },
+          filename: 'app.exe',
+          mediaType: 'application/x-msdownload',
+        },
+        {
+          content: { $case: 'raw', value: Buffer.from('a'.repeat(100)) },
+          filename: 'ok-1.txt',
+          mediaType: 'text/plain',
+        },
+        {
+          content: { $case: 'raw', value: Buffer.from('b'.repeat(100)) },
+          filename: 'ok-2.txt',
+          mediaType: 'text/plain',
+        },
+        {
+          content: { $case: 'raw', value: Buffer.from('c'.repeat(100)) },
+          filename: 'broken.txt',
+          mediaType: 'text/plain',
+        },
+      ]);
+      const rawHost = makeHost(
+        {
+          fileLimit: 1,
+          fileSizeLimit: 0.0005, // ~524 B
+          totalSizeLimit: 0.001, // ~1048 B
+          supportedMimeTypes: ['^text/plain$'],
+        },
+        async ({ fileName }) => {
+          if (fileName.endsWith('broken.txt')) throw new Error('disk full');
+          return `/uploads/${fileName}`;
+        },
+      );
+      const rawRun = await build({ server: rawServer }, { a2aFiles: rawHost });
+      await rawRun.start();
+      expect(stored.map((doc) => doc.filename)).toEqual(['ok-1.txt', 'ok-2.txt']);
+      const rawToolEnd = rawRun.toolEnds[0] as {
+        output: { artifact: { a2a_dropped_files?: unknown[] } };
+      };
+      expect(rawToolEnd.output.artifact.a2a_dropped_files).toEqual([
+        { filename: 'huge.txt', reason: 'too_large' },
+        { filename: 'app.exe', reason: 'type_not_allowed' },
+        { filename: 'broken.txt', reason: 'store_failed' },
+      ]);
+
+      stored.length = 0;
+      let streamedChunks = 0;
+      let abortedEarly = false;
+      const urlServer = await returning((origin) => [
+        {
+          content: { $case: 'url', value: `${origin}/files/first.txt` },
+          filename: 'first.txt',
+          mediaType: 'text/plain',
+        },
+        {
+          content: { $case: 'url', value: `${origin}/files/second.txt` },
+          filename: 'second.txt',
+          mediaType: 'text/plain',
+        },
+        {
+          content: { $case: 'url', value: `${origin}/files/missing.txt` },
+          filename: 'missing.txt',
+          mediaType: 'text/plain',
+        },
+      ]);
+      urlServer.fileHandler = (req, res) => {
+        if (req.params.name === 'first.txt') {
+          res.type('text/plain').send('x'.repeat(700));
+          return;
+        }
+        if (req.params.name === 'missing.txt') {
+          res.status(404).end();
+          return;
+        }
+        res.status(200);
+        res.setHeader('Content-Type', 'text/plain');
+        let timer: NodeJS.Timeout | undefined;
+        let closed = false;
+        req.on('close', () => {
+          closed = true;
+          if (streamedChunks < 20) abortedEarly = true;
+          if (timer) clearTimeout(timer);
+        });
+        const push = () => {
+          if (closed || streamedChunks >= 20) {
+            if (!res.writableEnded) res.end();
+            return;
+          }
+          streamedChunks += 1;
+          res.write('y'.repeat(200));
+          timer = setTimeout(push, 15);
+        };
+        push();
+      };
+      const urlHost = makeHost({
+        fileSizeLimit: 0.001, // ~1048 B
+        totalSizeLimit: 0.001, // ~1048 B
+        supportedMimeTypes: ['^text/plain$'],
+      });
+      const urlRun = await build(
+        { server: urlServer, options: { fetchArtifactUrls: true } },
+        { a2aFiles: urlHost },
+      );
+      await urlRun.start();
+      expect(stored.map((doc) => doc.filename)).toEqual(['first.txt']);
+      expect(abortedEarly).toBe(true);
+      expect(streamedChunks).toBeLessThan(20);
+      const urlToolEnd = urlRun.toolEnds[0] as {
+        output: { artifact: { a2a_dropped_files?: unknown[] } };
+      };
+      expect(urlToolEnd.output.artifact.a2a_dropped_files).toEqual([
+        { filename: 'second.txt', reason: 'total_limit' },
+        { filename: 'missing.txt', reason: 'fetch_failed' },
+      ]);
+
+      // Without a configured totalSizeLimit, options.maxFileBytes stays a per-file cap (matching raw files).
+      const uncappedServer = await returning((origin) => [
+        {
+          content: { $case: 'url', value: `${origin}/files/part1.txt` },
+          filename: 'part1.txt',
+          mediaType: 'text/plain',
+        },
+        {
+          content: { $case: 'url', value: `${origin}/files/part2.txt` },
+          filename: 'part2.txt',
+          mediaType: 'text/plain',
+        },
+      ]);
+      uncappedServer.fileHandler = (_req, res) => {
+        res.type('text/plain').send('z'.repeat(700));
+      };
+      const uncappedHost = host();
+      const uncappedRun = await build(
+        { server: uncappedServer, options: { fetchArtifactUrls: true, maxFileBytes: 1024 } },
+        { a2aFiles: uncappedHost },
+      );
+      await uncappedRun.start();
+      expect(uncappedHost.save).toHaveBeenCalledTimes(2);
+    });
+
     it('fetches an address only when told to, without our credentials', async () => {
       const url = (origin: string) => [
         {
@@ -773,6 +997,18 @@ describe('A2A run', () => {
       }
     });
 
+    it('asks no plugin whether the remote agent should go on', async () => {
+      const register = jest.fn(() => 0);
+      setPluginHookSource({ register, hasHooks: () => true });
+      try {
+        await build({ server: await serve(answering()) });
+      } finally {
+        setPluginHookSource(undefined);
+      }
+      expect(register).toHaveBeenCalledTimes(1);
+      expect(register).toHaveBeenCalledWith(expect.objectContaining({ canContinue: false }));
+    });
+
     it('refuses a compaction, a caller with tools, and a run without a prepared turn', async () => {
       const server = await serve(answering());
       const unsupported = { code: 'sdk_runtime_composition_unsupported' };
@@ -811,6 +1047,94 @@ describe('A2A run', () => {
       await expect(second.start()).rejects.toMatchObject({ code: ErrorTypes.A2A_UNAVAILABLE });
       release();
       await running;
+    });
+
+    it('reports a response over maxResponseBytes as too large', async () => {
+      const server = await serve((script) => {
+        script.artifact('x'.repeat(12_000), { last: true });
+        script.status(TaskState.TASK_STATE_COMPLETED);
+      });
+      const { start } = await build({
+        server,
+        options: { maxArtifactBytes: 1024, maxFileBytes: 1024 },
+      });
+      await expect(start()).rejects.toMatchObject({ code: ErrorTypes.A2A_TOO_LARGE });
+    });
+
+    it('re-reads a cached card after a call fails against its old interface', async () => {
+      let version = 1;
+      let cardReads = 0;
+      const { createServer, request: httpRequest } = await import('node:http');
+      const live = await serve(answering('Updated.'));
+      const liveUrl = new URL(`${live.origin}/rpc`);
+      const proxy = createServer((req, res) => {
+        if (req.url === '/.well-known/agent-card.json') {
+          cardReads += 1;
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              name: 'Rotating',
+              description: 'Rotates its RPC path',
+              version: String(version),
+              capabilities: { streaming: true },
+              defaultInputModes: ['text/plain'],
+              defaultOutputModes: ['text/plain'],
+              skills: [],
+              supportedInterfaces: [
+                {
+                  url: `http://127.0.0.1:${(proxy.address() as { port: number }).port}/rpc-v${version}`,
+                  protocolBinding: 'JSONRPC',
+                  protocolVersion: '1.0',
+                },
+              ],
+            }),
+          );
+          return;
+        }
+        if (req.url !== `/rpc-v${version}`) {
+          res.writeHead(404).end();
+          return;
+        }
+        const upstream = httpRequest(
+          {
+            hostname: liveUrl.hostname,
+            port: liveUrl.port,
+            path: liveUrl.pathname,
+            method: 'POST',
+            headers: { ...req.headers, host: liveUrl.host },
+          },
+          (upstreamRes) => {
+            res.writeHead(upstreamRes.statusCode ?? 500, upstreamRes.headers);
+            upstreamRes.pipe(res);
+          },
+        );
+        req.pipe(upstream);
+      });
+      await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+      const { port } = proxy.address() as { port: number };
+      const address = `127.0.0.1:${port}`;
+      const options = {
+        card: `http://${address}/.well-known/agent-card.json`,
+        allowedAddresses: [address],
+        cardTtlMs: 60_000,
+      };
+      try {
+        const first = await build({ server: live, options });
+        await first.start();
+        expect(first.answer()).toBe('Updated.');
+        expect(cardReads).toBe(1);
+
+        version = 2;
+        const stale = await build({ server: live, options });
+        await expect(stale.start()).rejects.toMatchObject({ code: ErrorTypes.A2A_UNAVAILABLE });
+
+        const refreshed = await build({ server: live, options });
+        await refreshed.start();
+        expect(refreshed.answer()).toBe('Updated.');
+        expect(cardReads).toBe(2);
+      } finally {
+        await new Promise<void>((resolve) => proxy.close(() => resolve()));
+      }
     });
   });
 });

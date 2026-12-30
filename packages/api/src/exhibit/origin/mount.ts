@@ -59,14 +59,19 @@ export function createArtifactMount(
     const paths: Record<string, string | undefined> = config?.paths ?? {};
     const { dist, publicPath } = paths;
     if (!tokens || !dist || !publicPath) {
-      logger.error('[exhibit] Artifacts need CREDS_KEY and a built client');
+      logger.error(
+        tokens
+          ? '[exhibit] Artifacts need a built client'
+          : '[exhibit] Artifacts stay closed: CREDS_KEY is a retired default or not 64 hex characters. Set your own with `openssl rand -hex 32` and restart. Data saved with the old key cannot be read with a new one: people have to save their API keys and connected accounts again, and two-factor sign-in has to be reset for those who use it.',
+      );
       app.use(createClosedOrigin(origin.value));
       return;
     }
     try {
-      const [view, shim, check, reader] = await Promise.all([
+      const [view, shim, mark, check, reader] = await Promise.all([
         readFile(path.join(publicPath, 'exhibit/view.js'), 'utf8'),
         readFile(path.join(publicPath, 'exhibit/shim.js'), 'utf8'),
+        readFile(path.join(publicPath, 'exhibit/mark.js'), 'utf8'),
         readFile(path.join(publicPath, 'exhibit/check.js'), 'utf8'),
         loadReaderBundle(path.join(dist, 'exhibit')),
       ]);
@@ -75,7 +80,7 @@ export function createArtifactMount(
           tokens,
           reader,
           origin: origin.value,
-          scripts: { view, shim, check },
+          scripts: { view, shim, mark, check },
           loadVersion: versions.load,
           loadContent: (grant, file) => inTenantOf(grant, () => loadContent(grant, file)),
           onError: (error) =>

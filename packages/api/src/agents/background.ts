@@ -108,6 +108,8 @@ import { SET_MEMORY_TOOL_NAME, DELETE_MEMORY_TOOL_NAME } from './memory';
 import { ASK_USER_QUESTION_TOOL_NAME } from './hitl/askUserQuestionTool';
 import { ARTIFACT_TOOL_NAMES } from '~/exhibit/tools/names';
 import { normalizeActionToolName } from '~/actions/tools';
+import { SCHEDULE_TOOL_NAMES } from '~/schedules/names';
+import { SUBSCRIBE_TOOL_NAMES } from './events/names';
 import { truncateMiddle } from '~/utils';
 
 /** Argument the model sets on a tool call to dispatch it in the background. */
@@ -163,6 +165,9 @@ const EXCLUDED_BACKGROUND_TOOL_NAMES: ReadonlySet<string> = new Set<string>([
   CHECK_BACKGROUND_TASK_NAME,
   /** The model has to see what became of a version before it can go on. */
   ...ARTIFACT_TOOL_NAMES,
+  /** They answer at once, and the model tells the person what became of the request. */
+  ...SCHEDULE_TOOL_NAMES,
+  ...SUBSCRIBE_TOOL_NAMES,
   /**
    * Built-ins whose results are turned into user-visible attachments/citations
    * by the foreground `toolEndCallback`; a detached run stores only content, so
@@ -1976,23 +1981,31 @@ export class BackgroundTaskRegistryClass {
     }
   }
 
-  /** Permanently removes a policy-rejected artifact and exposes only the raw-free policy error. */
-  blockArtifact(userId: string, conversationId: string, taskId: string, error: string): void {
+  /** Policy blocks discard all output. A failed image save can retain the
+   * admitted result separately so list queries never expose it as an error. */
+  blockArtifact(
+    userId: string,
+    conversationId: string,
+    taskId: string,
+    error: string,
+    options?: { keepResult: boolean },
+  ): void {
     const task = this.buckets.get(this.key(userId, conversationId))?.tasks.get(taskId);
     if (task == null) {
       return;
     }
+    const result = options?.keepResult ? task.result : undefined;
     const storedError = truncateMiddle(error, MAX_RESULT_CHARS);
     const hasRetainedCapacity = this.makeRetainedRoom(
       userId,
       task,
-      Math.max(0, storedError.length - this.payloadChars(task)),
+      Math.max(0, storedError.length + (result?.length ?? 0) - this.payloadChars(task)),
     );
     const retainedError = hasRetainedCapacity ? storedError : undefined;
     const updated = this.update(userId, conversationId, taskId, {
       status: 'error',
       error: retainedError,
-      result: undefined,
+      result,
       artifact: undefined,
       attachments: undefined,
       harvestStarted: undefined,
@@ -2002,7 +2015,7 @@ export class BackgroundTaskRegistryClass {
     });
     if (updated) {
       this.retainedUsage.set(task, {
-        result: 0,
+        result: result?.length ?? 0,
         artifact: 0,
         attachments: 0,
         error: retainedError?.length ?? 0,

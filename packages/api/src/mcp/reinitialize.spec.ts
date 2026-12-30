@@ -1,5 +1,4 @@
-import { SseError } from '@modelcontextprotocol/sdk/client/sse.js';
-import { StreamableHTTPError } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { SseError } from '@modelcontextprotocol/client';
 import type { ParsedServerConfig } from '~/mcp/types';
 import {
   getMCPConnectFailureReason,
@@ -7,6 +6,8 @@ import {
   resolveMCPReinitializeResult,
 } from './reinitialize';
 import { MCPDomainNotAllowedError, MCPTransportAuthenticationError } from './errors';
+import { httpError } from './__tests__/helpers/httpError';
+import { IssuerError } from './oauth/issuer';
 
 describe('resolveMCPReinitializeConfig', () => {
   const stub: ParsedServerConfig = {
@@ -68,7 +69,7 @@ describe('getMCPConnectFailureReason', () => {
     requiresOAuth: false,
     source: 'yaml',
   };
-  const refused = new StreamableHTTPError(401, 'Error POSTing to endpoint: ');
+  const refused = httpError(401, 'Error POSTing to endpoint: ');
   const reason = (
     error: unknown,
     config: Partial<ParsedServerConfig> = {},
@@ -82,16 +83,20 @@ describe('getMCPConnectFailureReason', () => {
 
   it.each([
     ['a 401', refused],
-    ['a 403', new StreamableHTTPError(403, 'Error POSTing to endpoint: ')],
+    ['a 403', httpError(403, 'Error POSTing to endpoint: ')],
     [
       'a 401 whose text reads like a sign-in challenge',
-      new StreamableHTTPError(401, 'Error POSTing to endpoint: OAuth authentication required'),
+      httpError(401, 'Error POSTing to endpoint: OAuth authentication required'),
     ],
     ['an SSE stream answered 403', new SseError(403, 'Non-200 status code (403)', {} as never)],
     ['an SSE message answered 401', new Error('Error POSTing to endpoint (HTTP 401): no')],
     ['a status LibreChat read itself', new MCPTransportAuthenticationError(401)],
   ])('names the saved credentials after %s', (_label, error) => {
     expect(reason(error)).toBe('credentials_rejected');
+  });
+
+  it('names a sign-in that was refused, also if the server asked for one', () => {
+    expect(reason(new IssuerError('saved'), {}, true)).toBe('sign_in_refused');
   });
 
   it('blames optional values only when the user saved one', () => {
@@ -124,7 +129,7 @@ describe('getMCPConnectFailureReason', () => {
     ['a timeout', new Error('Connection timeout after 30000ms')],
     [
       'another status whose text mentions one',
-      new StreamableHTTPError(502, 'Error POSTing to endpoint: upstream returned HTTP 403'),
+      httpError(502, 'Error POSTing to endpoint: upstream returned HTTP 403'),
     ],
     [
       'an SSE message answered 500 whose text mentions one',
@@ -144,7 +149,7 @@ describe('getMCPConnectFailureReason', () => {
     'does not ask for a sign-in after a 500 that quotes a 401 when the server %s',
     (_l, config) => {
       const text = 'upstream said HTTP 401, OAuth authentication required';
-      expect(reason(new StreamableHTTPError(500, text), config)).toBe('initialization_failed');
+      expect(reason(httpError(500, text), config)).toBe('initialization_failed');
       expect(reason(new Error(`Error POSTing to endpoint (HTTP 500): ${text}`), config)).toBe(
         'initialization_failed',
       );
@@ -152,7 +157,7 @@ describe('getMCPConnectFailureReason', () => {
   );
 
   it('reads another client error by its text only when the server may have a sign-in', () => {
-    const error = new StreamableHTTPError(400, 'Error POSTing to endpoint: OAuth required');
+    const error = httpError(400, 'Error POSTing to endpoint: OAuth required');
     expect(reason(error, { requiresOAuth: true })).toBe('oauth_required');
     expect(reason(error, { requiresOAuth: undefined })).toBe('oauth_required');
     expect(reason(error)).toBe('initialization_failed');
@@ -233,7 +238,7 @@ describe('resolveMCPReinitializeResult', () => {
   });
 
   it('fails for a connection whose tool list failed', () => {
-    expect(resolve({ snapshot: { failure: new StreamableHTTPError(500, 'no') } })).toMatchObject({
+    expect(resolve({ snapshot: { failure: httpError(500, 'no') } })).toMatchObject({
       success: false,
       message: "Failed to reinitialize MCP server 'saved'",
       failureReason: 'initialization_failed',

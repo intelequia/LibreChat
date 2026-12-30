@@ -139,6 +139,33 @@ describe('background tool completion wakeups', () => {
     expect(methods.claimBackgroundToolResults).not.toHaveBeenCalled();
   });
 
+  it('waits for a turn that began after the parent was read as idle', async () => {
+    const { methods } = resolverMethods();
+    const branch = await methods.getMessages();
+    let epoch = 123;
+    methods.getMessages.mockImplementationOnce(async () => {
+      epoch = 124;
+      return [
+        ...branch,
+        {
+          messageId: 'user-only',
+          parentMessageId: 'response-2',
+          isCreatedByUser: true,
+          createdAt: new Date(NOW),
+        },
+      ];
+    });
+    const resolve = createBackgroundToolCompletionWakeupResolver({
+      methods: methods as never,
+      getGenerationJob: async () => null,
+      getGenerationEpoch: async () => epoch,
+    });
+    await expect(resolve(await envelope(), { idempotencyKey: 'delivery-1' })).rejects.toMatchObject(
+      { code: 'PARENT_NOT_READY', deferWithoutAttempt: true },
+    );
+    expect(methods.claimBackgroundToolResults).not.toHaveBeenCalled();
+  });
+
   it('admits v3 receipts only when the deployment rollout gate is enabled', async () => {
     const enqueue = jest.fn<
       ReturnType<EnqueueBackgroundToolCompletion>,
@@ -581,8 +608,11 @@ describe('background tool completion wakeups', () => {
       getGenerationJob: async () => null,
     });
     const delivery = await envelope();
+    const before = Date.now();
     const first = await resolve(delivery, { idempotencyKey: 'delivery-1' });
     expect(first?.status === 'ready' && first.codeApprovalMode).toBe('fullAccess');
+    const readAt = first?.status === 'ready' ? first.codeApprovalModeSentAt : undefined;
+    expect(readAt).toBeGreaterThanOrEqual(before);
 
     methods.getConvo.mockResolvedValue({ tenantId: 'tenant-1', codeApprovalMode: 'ask' });
     const retry = await resolve(delivery, { idempotencyKey: 'delivery-1' });

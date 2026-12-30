@@ -221,6 +221,31 @@ describe('Queue', () => {
     expect(screen.queryByTestId('queued-compaction-row')).not.toBeInTheDocument();
   });
 
+  it('gives a message that a plugin refused back to the box', async () => {
+    const onEditToComposer = jest.fn().mockReturnValue(true);
+    const refusal = { plugin: 'Guard', failed: false, reason: 'No version.', canSend: false };
+    renderQueue([queued({ refusal, needsExplicitSend: true })], steering, { onEditToComposer });
+    expect(screen.getByText('Not sent. Guard: No version.')).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Send anyway' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Try again' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getAllByRole('button', { name: 'Edit' })[0]);
+    await waitFor(() => expect(onEditToComposer).toHaveBeenCalled());
+  });
+
+  it('sends a message whose check failed again, with or without the check', () => {
+    const resendQueued = jest.fn();
+    const message = queued({
+      needsExplicitSend: true,
+      refusal: { plugin: 'Guard', failed: true, canSend: true },
+    });
+    renderQueue([message], steeringWith({ resendQueued }));
+    expect(screen.getByText("Not sent. Guard couldn't check it.")).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(resendQueued).toHaveBeenLastCalledWith(message);
+    fireEvent.click(screen.getByRole('button', { name: 'Send anyway' }));
+    expect(resendQueued).toHaveBeenLastCalledWith(message, { sendUnchecked: true });
+  });
+
   it('renders the compaction notice on its own when steering is disabled', () => {
     renderQueue([queued()], steeringWith({ enabled: false }), { compactionQueued: true });
     expect(screen.getByTestId('queued-compaction-row')).toBeVisible();
@@ -249,7 +274,7 @@ describe('Queue', () => {
     expect(firstRow.getByLabelText('More options')).toBeInTheDocument();
     expect(firstRow.getByLabelText('Edit message')).toBeInTheDocument();
     expect(firstRow.getByLabelText('Start in a new chat')).toBeInTheDocument();
-    expect(firstRow.getByLabelText('Disable Queue')).toBeInTheDocument();
+    expect(firstRow.getByLabelText('Disable queue')).toBeInTheDocument();
   });
 
   it('starts a queued message in a new chat and drops it from the queue', async () => {
@@ -271,7 +296,7 @@ describe('Queue', () => {
   it('holds a row out of the drain and releases it from the same menu item', () => {
     const toggle = jest.fn();
     renderQueue([queued({ id: 'q1' })], steeringWith({ toggleQueuedHold: toggle }));
-    fireEvent.click(screen.getByLabelText('Disable Queue'));
+    fireEvent.click(screen.getByLabelText('Disable queue'));
     expect(toggle).toHaveBeenCalledWith('q1', true);
   });
 
@@ -282,14 +307,14 @@ describe('Queue', () => {
       steeringWith({ toggleQueuedHold: toggle }),
     );
     expect(screen.getByText('Will not send automatically')).toBeInTheDocument();
-    fireEvent.click(screen.getByLabelText('Enable Queue'));
+    fireEvent.click(screen.getByLabelText('Enable queue'));
     expect(toggle).toHaveBeenCalledWith('q1', false);
     expect(mockRewakeDrain).toHaveBeenCalledWith(CONVO_ID);
   });
 
   it('does not let the user release a hold that a rejected steer placed', () => {
     renderQueue([queued({ id: 'q1', needsExplicitSend: true })]);
-    expect(screen.getByLabelText('Disable Queue')).toBeDisabled();
+    expect(screen.getByLabelText('Disable queue')).toBeDisabled();
   });
 
   it('sends the row that was clicked, not the first one', () => {
@@ -405,6 +430,15 @@ describe('Queue', () => {
 
     fireEvent.keyDown(grips[1], { key: 'ArrowUp' });
     expect(mockReorderQueued).toHaveBeenCalledWith('q2', 0);
+  });
+
+  it('says that a message waits for a run process, and lets it be removed', async () => {
+    renderQueue([queued({ server: { id: 'server-q1', status: 'queued', waiting: true } })]);
+    expect(screen.getByText('Waiting until agents are available')).toBeInTheDocument();
+    await act(async () => {
+      fireEvent.click(screen.getByLabelText('Remove message'));
+    });
+    expect(mockDiscardQueued).toHaveBeenCalled();
   });
 
   it('refuses to reorder across an acknowledged server-owned row', () => {
@@ -1051,6 +1085,31 @@ describe('Queue', () => {
   });
 
   describe('server-owned queue states', () => {
+    it('says that a row waits for the failed one above it, and lets both be sent', () => {
+      renderQueue(
+        [
+          queued({
+            id: 'q1',
+            clientRequestId: 'req-1',
+            server: { id: 'server-q1', status: 'rejected', errorCode: 'PREDECESSOR_FAILED' },
+          }),
+          queued({
+            id: 'q2',
+            clientRequestId: 'req-2',
+            server: { id: 'server-q2', status: 'queued' },
+          }),
+        ],
+        steeringWith({ duringRunActive: false, canSteer: false, canSendQueuedNow: true }),
+      );
+
+      const [first, second] = screen.getAllByTestId('queued-message-row').map((row) => within(row));
+      expect(first.getByText('Queued message failed')).toBeInTheDocument();
+      expect(first.queryByText('Waiting for the message above')).not.toBeInTheDocument();
+      expect(second.getByText('Waiting for the message above')).toBeInTheDocument();
+      expect(first.getByRole('button', { name: 'Send now' })).toBeEnabled();
+      expect(second.getByRole('button', { name: 'Send now' })).toBeEnabled();
+    });
+
     it.each(['sending', 'claimed', 'uncertain'] as const)(
       'disables local actions while a %s row remains server-owned',
       (status) => {

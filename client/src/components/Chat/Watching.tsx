@@ -3,19 +3,11 @@ import { isAxiosError } from 'axios';
 import { Eye, Pause, X } from 'lucide-react';
 import { disabledInkClasses } from '@librechat/client';
 import { Constants, Permissions, PermissionTypes } from 'librechat-data-provider';
-import type { WatchPause } from 'librechat-data-provider';
-import type { TranslationKeys } from '~/hooks';
+import { watchPauses } from '~/components/SidePanel/Agents/Events/labels';
 import { useEventWatches, useStopWatch } from '~/data-provider/Events';
 import { setupErrorCode } from '~/components/Events/errors';
 import { useLocalize, useHasAccess } from '~/hooks';
 import { cn } from '~/utils';
-
-/** Why a watch continues nothing for now, as its owner reads it. */
-const pauses: Record<WatchPause, TranslationKeys> = {
-  subscription_off: 'com_ui_events_watch_paused_off',
-  watching_off: 'com_ui_events_watch_paused_watching',
-  unbound: 'com_ui_events_watch_paused_unbound',
-};
 
 /**
  * A 404 is not a failure here: stopping a watch that already ended leaves it gone either way,
@@ -24,7 +16,7 @@ const pauses: Record<WatchPause, TranslationKeys> = {
 const notFound = (error: unknown) => isAxiosError(error) && error.response?.status === 404;
 
 /**
- * The pull requests this conversation follows, each with a control to stop following it.
+ * The pull requests and issues this conversation follows, each with a control to stop following it.
  * Renders nothing until there is one: a conversation that follows nothing looks as before.
  */
 function Watching({
@@ -71,7 +63,7 @@ function Watching({
           onClick={() => void refetch()}
           disabled={list.isFetching}
           className={cn(
-            'text-text-primary hover:bg-surface-hover focus-visible:ring-ring-primary rounded-md px-2 py-0.5 underline focus-visible:ring-2 focus-visible:outline-none disabled:opacity-50',
+            'text-text-primary hover:bg-surface-hover focus-visible:ring-focus-control rounded-md px-2 py-0.5 underline focus-visible:ring-2 focus-visible:outline-none disabled:opacity-50',
             disabledInkClasses,
           )}
         >
@@ -86,7 +78,10 @@ function Watching({
 
   return (
     <div className="mx-auto w-full max-w-3xl px-4 pb-2 xl:max-w-4xl">
-      <ul aria-label={localize('com_ui_events_watches')} className="flex flex-wrap gap-2">
+      <ul
+        aria-label={localize('com_ui_events_watches')}
+        className="flex max-h-[25dvh] flex-wrap items-center gap-2 overflow-y-auto"
+      >
         {watches.map((watch) => {
           // A paused watch is named, not claimed: nothing about it arrives until it resumes.
           const text =
@@ -97,31 +92,33 @@ function Watching({
           return (
             <li
               key={watch.id}
-              className="border-border-light bg-surface-secondary text-text-secondary inline-flex max-w-full items-center gap-1.5 rounded-full border py-0.5 pr-0.5 pl-2.5 text-xs"
+              className="border-border-light bg-surface-secondary text-text-secondary inline-flex max-w-full items-center gap-1.5 rounded-xl border py-0.5 ps-2.5 pe-0.5 text-xs"
             >
               <Icon className="size-3.5 shrink-0" aria-hidden="true" />
-              {watch.url ? (
-                <a
-                  href={watch.url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-text-primary truncate hover:underline"
-                >
-                  {text}
-                </a>
-              ) : (
-                <span className="text-text-primary truncate">{text}</span>
-              )}
-              {watch.paused != null && (
-                <span className="truncate">{localize(pauses[watch.paused])}</span>
-              )}
+              <span className="flex min-w-0 flex-wrap gap-x-1.5 py-0.5 wrap-anywhere">
+                {watch.url ? (
+                  <a
+                    href={watch.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-text-primary hover:underline"
+                  >
+                    <bdi>{text}</bdi>
+                  </a>
+                ) : (
+                  <span className="text-text-primary">
+                    <bdi>{text}</bdi>
+                  </span>
+                )}
+                {watch.paused != null && <span>{localize(watchPauses[watch.paused])}</span>}
+              </span>
               <button
                 type="button"
                 aria-label={localize('com_ui_events_watch_stop', { 0: watch.label })}
                 disabled={stop.isLoading && stop.variables === watch.id}
                 onClick={() => stop.mutate(watch.id)}
                 className={cn(
-                  'hover:bg-surface-hover focus-visible:ring-ring-primary text-text-secondary rounded-full p-1 focus-visible:ring-2 focus-visible:outline-none disabled:opacity-50',
+                  'hover:bg-surface-hover focus-visible:ring-focus-control text-text-secondary shrink-0 rounded-full p-1 focus-visible:ring-2 focus-visible:outline-none disabled:opacity-50',
                   disabledInkClasses,
                 )}
               >

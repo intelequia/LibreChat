@@ -3,6 +3,7 @@ import { useRecoilValue } from 'recoil';
 import { useLocation } from 'react-router-dom';
 import type { MCP, Action, TPlugin } from 'librechat-data-provider';
 import type { AgentPanelContextType, MCPServerInfo } from '~/common';
+import type { LoadFailure } from '~/hooks/useLoadFailure';
 import {
   useAvailableToolsQuery,
   useGetActionsQuery,
@@ -12,9 +13,11 @@ import {
 import { useMCPServerManager, useGetAgentsConfig, activateCatalog, useCatalogReady } from '~/hooks';
 import { isMCPServerReadyForAgent } from '~/components/MCP/mcpServerUtils';
 import { INSIGHTS_PATH, isPagePath } from '~/components/Workspace/paths';
+import useLoadFailure, { useStaleFailure } from '~/hooks/useLoadFailure';
 import { useWorkspace } from '~/components/Workspace/presentation';
 import { useMCPRefresh } from '~/hooks/MCP/useMCPRefresh';
 import useRevealChat from '~/hooks/Nav/useRevealChat';
+import { isTransientError } from '~/utils/errors';
 import { Panel } from '~/common';
 import store from '~/store';
 
@@ -26,6 +29,21 @@ export function useAgentPanelContext() {
     throw new Error('useAgentPanelContext must be used within an AgentPanelProvider');
   }
   return context;
+}
+
+/** Any part of the tool catalog that failed to load leaves it short: one failure for all of them. */
+function joinCatalog(parts: (LoadFailure | null | undefined)[]): LoadFailure | null {
+  const failures = parts.filter((failure): failure is LoadFailure => failure != null);
+  if (failures.length === 0) {
+    return null;
+  }
+  return {
+    /* One refusal among them is enough to stop the automatic attempts, which repeat all. */
+    error: (failures.find((failure) => !isTransientError(failure.error)) ?? failures[0]).error,
+    isRetrying: failures.some((failure) => failure.isRetrying),
+    stale: failures.every((failure) => failure.stale === true),
+    retry: () => failures.forEach((failure) => failure.retry()),
+  };
 }
 
 /** Houses relevant state for the Agent Form Panels (formerly 'commonProps') */
@@ -65,13 +83,17 @@ export function AgentPanelProvider({
     availableMCPServersMap,
     connectionStatus,
     connectionViews,
+    loadError: serversFailure,
+    staleError: serversStale,
   } = useMCPServerManager({ observeToolAuthorization: observeVisibleToolAuthorization });
   const { data: startupConfig } = useGetStartupConfig();
-  const { data: actions } = useGetActionsQuery({
+  const actionsQuery = useGetActionsQuery({
     enabled: observeToolAuthorization,
   });
+  const { data: actions } = actionsQuery;
 
-  const { data: regularTools } = useAvailableToolsQuery();
+  const toolsQuery = useAvailableToolsQuery();
+  const { data: regularTools } = toolsQuery;
 
   /** The tools query keeps its own warmup gate: the servers list resolving
    * alone must not pull the heavier tools request ahead of its stagger. */
@@ -84,7 +106,7 @@ export function AgentPanelProvider({
       availableMCPServers.length > 0,
     tools: true,
   });
-  const { data: mcpData, isFetching: mcpToolsFetching } = useMCPToolsQuery({
+  const mcpToolsQuery = useMCPToolsQuery({
     enabled:
       mcpToolsReady &&
       observeVisibleToolAuthorization &&
@@ -92,9 +114,21 @@ export function AgentPanelProvider({
       availableMCPServers != null &&
       availableMCPServers.length > 0,
   });
+  const { data: mcpData, isFetching: mcpToolsFetching } = mcpToolsQuery;
   /** Tools are still arriving when the query is in flight and nothing is cached
    * yet (e.g., right after a hard refresh). Lets the MCP dialog show a skeleton. */
   const mcpToolsLoading = mcpToolsFetching && mcpData == null;
+
+  const catalogFailure = joinCatalog([
+    useLoadFailure(toolsQuery),
+    useLoadFailure(actionsQuery),
+    useLoadFailure(mcpToolsQuery),
+    serversFailure,
+    useStaleFailure(toolsQuery),
+    useStaleFailure(actionsQuery),
+    useStaleFailure(mcpToolsQuery),
+    serversStale,
+  ]);
 
   const { agentsConfig, endpointsConfig } = useGetAgentsConfig();
   const mcpServerNames = useMemo(
@@ -196,28 +230,50 @@ export function AgentPanelProvider({
     return serversMap;
   }, [mcpData, mcpServerNames, connectionStatus, connectionViews, availableMCPServersMap]);
 
-  const value: AgentPanelContextType = {
-    revealChat,
-    mcp,
-    mcps,
-    action,
-    setMcp,
-    actions,
-    setMcps,
-    agent_id,
-    setAction,
-    activePanel,
-    regularTools,
-    agentsConfig,
-    startupConfig,
-    mcpServersMap,
-    mcpToolsLoading,
-    setActivePanel,
-    endpointsConfig,
-    setCurrentAgentId,
-    availableMCPServers,
-    availableMCPServersMap,
-  };
+  /** Opening or closing the sidebar renders this provider, and the form has nothing to draw for it. */
+  const value = useMemo<AgentPanelContextType>(
+    () => ({
+      revealChat,
+      mcp,
+      mcps,
+      action,
+      setMcp,
+      actions,
+      setMcps,
+      agent_id,
+      setAction,
+      activePanel,
+      regularTools,
+      agentsConfig,
+      startupConfig,
+      mcpServersMap,
+      mcpToolsLoading,
+      catalogFailure,
+      setActivePanel,
+      endpointsConfig,
+      setCurrentAgentId,
+      availableMCPServers,
+      availableMCPServersMap,
+    }),
+    [
+      revealChat,
+      mcp,
+      mcps,
+      action,
+      actions,
+      agent_id,
+      activePanel,
+      regularTools,
+      agentsConfig,
+      startupConfig,
+      mcpServersMap,
+      mcpToolsLoading,
+      catalogFailure,
+      endpointsConfig,
+      availableMCPServers,
+      availableMCPServersMap,
+    ],
+  );
 
   return <AgentPanelContext.Provider value={value}>{children}</AgentPanelContext.Provider>;
 }

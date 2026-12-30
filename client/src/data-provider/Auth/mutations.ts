@@ -1,49 +1,106 @@
-import { useResetRecoilState, useSetRecoilState } from 'recoil';
+import { useSetRecoilState } from 'recoil';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { MutationKeys, QueryKeys, dataService, request } from 'librechat-data-provider';
+import {
+  MutationKeys,
+  QueryKeys,
+  dataService,
+  request,
+  readSessionHint,
+  parseSessionHint,
+} from 'librechat-data-provider';
 import type { UseMutationOptions, UseMutationResult } from '@tanstack/react-query';
 import type * as t from 'librechat-data-provider';
-import useClearStates from '~/hooks/Config/useClearStates';
-import { clearAllConversationStorage } from '~/utils';
+import {
+  clearAllConversationStorage,
+  canWriteAccountStorage,
+  getStorageSession,
+  markLogoutPending,
+  trackLogout,
+} from '~/utils';
+import { useClearSessionState } from '~/hooks/Auth/useClearSessionState';
 import store from '~/store';
 
-/* login/logout */
-export const useLogoutUserMutation = (
-  options?: t.LogoutOptions,
-): UseMutationResult<t.TLogoutResponse, unknown, undefined, unknown> => {
-  const queryClient = useQueryClient();
-  const clearStates = useClearStates();
-  const resetDefaultPreset = useResetRecoilState(store.defaultPreset);
-  const setQueriesEnabled = useSetRecoilState<boolean>(store.queriesEnabled);
+/** A page generation changes even if the same person signs in again. Another tab can
+ * replace the browser session without changing this page. Logout itself removes the hint. */
+function hintOwner() {
+  const hint = readSessionHint(document.cookie);
+  return hint && parseSessionHint(hint)?.owner;
+}
+
+/** Only the provider callback changes this marker. Silent refresh renews the hint. */
+const providerSignIn = () => /(?:^|;\s*)provider_sign_in=([^;]+)/.exec(document.cookie)?.[1];
+
+function session() {
+  const generation = request.getAuthGeneration();
+  const owner = hintOwner();
+  const claim = getStorageSession();
+  const provider = providerSignIn();
+  return {
+    current: () => generation === request.getAuthGeneration(),
+    expired: () =>
+      request.getAuthGeneration() === generation + 1 &&
+      (request.getAuthSessionIdentity() == null || request.isAuthRedirectInProgress()),
+    ownsStorage: () => {
+      const current = hintOwner();
+      return (
+        canWriteAccountStorage() &&
+        getStorageSession() === claim &&
+        providerSignIn() === provider &&
+        (!current || current === owner)
+      );
+    },
+  };
+}
+
+export const useLogoutUserMutation = (options?: {
+  onLogout?: (redirect?: string) => void;
+  onSuccess: (data: t.TLogoutResponse) => void;
+  onError?: (error: unknown) => void;
+}) => {
+  const clearSessionState = useClearSessionState();
 
   return useMutation([MutationKeys.logoutUser], {
-    mutationFn: () => dataService.logout(),
-    ...(options || {}),
-    onSuccess: (...args) => {
-      setQueriesEnabled(false);
-      resetDefaultPreset();
-      clearStates();
-      queryClient.removeQueries();
-      options?.onSuccess?.(...args);
+    networkMode: 'always',
+    mutationFn: async (redirect: string | undefined) => {
+      /** Start the request with the departing bearer, then leave even if it never answers. */
+      const leave = () => (options?.onLogout ? options.onLogout(redirect) : clearSessionState());
+      if (!canWriteAccountStorage()) {
+        /** The logout endpoint would clear the other tab's cookies. */
+        leave();
+        return;
+      }
+      const controller = new AbortController();
+      const response = dataService.logout({ signal: controller.signal });
+      trackLogout(controller, response);
+      leave();
+      const owner = session();
+      const current = () => !controller.signal.aborted && owner.current() && owner.ownsStorage();
+      const data = await response.catch((error) => {
+        /** A concurrent OpenID refresh can renew the departing session's hint. */
+        if (current()) {
+          markLogoutPending();
+        }
+        throw error;
+      });
+      if (current()) {
+        options?.onSuccess(data);
+      }
+      return data;
     },
+    onError: (error) => options?.onError?.(error),
   });
 };
 
 export const useLoginUserMutation = (
   options?: t.MutationOptions<t.TLoginResponse, t.TLoginUser, unknown, unknown>,
 ): UseMutationResult<t.TLoginResponse, unknown, t.TLoginUser, unknown> => {
-  const queryClient = useQueryClient();
-  const clearStates = useClearStates();
-  const resetDefaultPreset = useResetRecoilState(store.defaultPreset);
+  const clearSessionState = useClearSessionState();
   const setQueriesEnabled = useSetRecoilState<boolean>(store.queriesEnabled);
   return useMutation([MutationKeys.loginUser], {
     mutationFn: (payload: t.TLoginUser) => dataService.login(payload),
     ...(options || {}),
     onMutate: (vars) => {
-      setQueriesEnabled(false);
-      resetDefaultPreset();
-      clearStates();
-      queryClient.removeQueries();
+      clearSessionState({ preserveAccountSettings: true });
       options?.onMutate?.(vars);
     },
     // Queries re-enabled in setUserContext (AuthContext) after setTokenHeader runs
@@ -73,21 +130,31 @@ export const useRefreshTokenMutation = (
 
 /* User */
 export const useDeleteUserMutation = (
-  options?: t.MutationOptions<unknown, t.TDeleteUserRequest | undefined>,
+  options?: Pick<t.MutationOptions<unknown, t.TDeleteUserRequest | undefined>, 'onSuccess'>,
 ): UseMutationResult<unknown, unknown, t.TDeleteUserRequest | undefined, unknown> => {
-  const queryClient = useQueryClient();
-  const clearStates = useClearStates();
-  const resetDefaultPreset = useResetRecoilState(store.defaultPreset);
+  const clearSessionState = useClearSessionState();
 
   return useMutation([MutationKeys.deleteUser], {
     mutationFn: (payload?: t.TDeleteUserRequest) => dataService.deleteUser(payload),
-    ...(options || {}),
-    onSuccess: (...args) => {
-      resetDefaultPreset();
-      clearStates();
+    onMutate: session,
+    onSuccess: (data, variables, owner: ReturnType<typeof session> | undefined) => {
+      if (!owner?.current()) {
+        /** Expiry can clear the tab before deletion finishes. Only the deleted account's
+         * stored choices remain to clear, and no new logout should start. */
+        if (owner?.expired() && owner.ownsStorage()) {
+          clearAllConversationStorage();
+        }
+        return;
+      }
+      if (!owner.ownsStorage()) {
+        /** The old tab must leave without sending a logout for the browser's new session. */
+        clearSessionState({ preserveStorage: true });
+        window.location.reload();
+        return;
+      }
+      clearSessionState();
       clearAllConversationStorage();
-      queryClient.removeQueries();
-      options?.onSuccess?.(...args);
+      options?.onSuccess?.(data, variables);
     },
   });
 };

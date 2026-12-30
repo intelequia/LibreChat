@@ -114,6 +114,37 @@ it('sets up a file from nothing, then finds nothing left to do', async () => {
   expect(await readdir(folder)).toEqual(['librechat.yaml']);
 });
 
+describe('approval in the browser without a setting of its own', () => {
+  const publicURL = 'https://chat.example.com/';
+
+  it('is on at the public address, and adds nothing to the file', async () => {
+    const { code, output } = await run([...FLAGS, '--yes'], { publicURL });
+    expect(code).toBe(0);
+    expect(output).toContain('approve computers in the browser at https://chat.example.com.');
+    expect((await sessions()).principalWorkers).toEqual({ enabled: true });
+  });
+
+  it.each<[string, Partial<CodeSetupDependencies & CodeApi>, string]>([
+    ['no public address', {}, 'DOMAIN_CLIENT is not set'],
+    ['http', { publicURL: 'http://chat.example.com' }, 'DOMAIN_CLIENT is not an https:// address'],
+    ['an older Code API', { publicURL, recovery: false }, 'NOTE   Code API is not ready'],
+  ])('is only a note when it cannot work: %s', async (_name, options, message) => {
+    const { code, output } = await run([...FLAGS, '--yes'], options);
+    expect(code).toBe(0);
+    expect(output).toContain(message);
+    expect(output).toContain('browserSetup.enabled to false');
+    expect(output).not.toContain('TO DO');
+  });
+
+  it('is switched off with --browser off, and stays off', async () => {
+    await run([...FLAGS, '--browser', 'off', '--yes'], { publicURL });
+    const again = await run([...FLAGS, '--yes'], { publicURL });
+    expect(again.output).toContain('already has these settings');
+    expect(again.output).not.toContain('in the browser at');
+    expect((await sessions()).principalWorkers?.browserSetup).toEqual({ enabled: false });
+  });
+});
+
 it('only looks with --check', async () => {
   await writeFile(configPath, 'version: 1.3.0\n');
   const { code, output, requests } = await run(['--check']);
@@ -173,7 +204,7 @@ it('keeps the other environments and the rules an admin wrote', async () => {
     id: 'team',
     name: 'Team',
     type: 'attached',
-    baseURL: 'https://old.example.com/v1',
+    baseURL: 'https://code.example.com/v1',
     pairing: { allowPrincipalWorkers: true, tokenEnv: 'CODE_BRIDGE_ADMIN_TOKEN' },
     configSchema: { permissions: rules, limits: { maxCommandTimeoutMs: 60000 } },
   };
@@ -186,13 +217,12 @@ it('keeps the other environments and the rules an admin wrote', async () => {
     configPath,
     yaml.dump({ version: '1.3.0', endpoints: { agents: { statefulCodeSessions } } }),
   );
-  const { code, output } = await run([...FLAGS, '--yes']);
+  const { code } = await run([...FLAGS, '--yes']);
   expect(code).toBe(0);
-  expect(output).toContain('connected through https://old.example.com/v1 before this change');
   expect(await sessions()).toEqual({
     allowedEnvironments: ['user'],
     principalWorkers: { maxPerUser: 2, enabled: true },
-    environments: [managed, { ...own, baseURL: 'https://code.example.com/v1' }],
+    environments: [managed, own],
   });
 });
 
@@ -383,5 +413,16 @@ it('keeps an address that differs only by a slash, and settings nobody asked to 
   await writeFile(configPath, source);
   const { output } = await run([...FLAGS, '--yes']);
   expect(output).toContain('already has these settings');
+  expect(await readFile(configPath, 'utf8')).toBe(source);
+});
+
+it('keeps the configured pairing secret with its existing Code API address', async () => {
+  expect((await run([...FLAGS, '--yes'])).code).toBe(0);
+  const source = await readFile(configPath, 'utf8');
+
+  const result = await run(['--code-api', 'https://another-code.example.com/v1', '--yes']);
+
+  expect(result.code).toBe(2);
+  expect(result.requests).toEqual([]);
   expect(await readFile(configPath, 'utf8')).toBe(source);
 });

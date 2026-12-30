@@ -1,9 +1,9 @@
-import { Suspense } from 'react';
+import { memo, Suspense } from 'react';
 import { useAtomValue } from 'jotai';
 import { Spinner } from '@librechat/client';
 import { EModelEndpoint } from 'librechat-data-provider';
 import type { NavLink } from '~/common';
-import { retainedPanelAtom } from '~/Providers/ActivePanelContext';
+import { retainedPanelAtom, PanelShownContext } from '~/Providers/ActivePanelContext';
 import { useActivePanel, resolveActivePanel } from '~/Providers';
 import { PanelTransition } from '~/components/ui';
 import { useLocalize } from '~/hooks';
@@ -20,7 +20,23 @@ function PanelLoading() {
   );
 }
 
-export default function Nav({ links }: { links: NavLink[] }) {
+/** Folding the sidebar away renders `Nav`; the panel it holds has nothing new to draw for that. */
+const PanelBody = memo(function PanelBody({
+  Component,
+}: {
+  Component: NonNullable<NavLink['Component']>;
+}) {
+  return <Component />;
+});
+
+export default function Nav({
+  links,
+  expanded = true,
+}: {
+  links: NavLink[];
+  /** False while the sidebar has its panel folded away. */
+  expanded?: boolean;
+}) {
   const { active } = useActivePanel();
   const effectiveActive = resolveActivePanel(active, links);
   const retained = useAtomValue(retainedPanelAtom);
@@ -49,7 +65,9 @@ export default function Nav({ links }: { links: NavLink[] }) {
               hidden={!shown}
               className="flex min-h-0 flex-1 flex-col"
             >
-              <link.Component />
+              <PanelShownContext.Provider value={expanded && shown}>
+                <PanelBody Component={link.Component} />
+              </PanelShownContext.Provider>
             </PanelTransition>
           );
         })}

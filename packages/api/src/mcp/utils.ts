@@ -251,7 +251,7 @@ export interface MCPRequestScope {
 
 type UserScopedConnectionConfig = Pick<
   ParsedServerConfig,
-  'requiresOAuth' | 'source' | 'dbId' | 'startup'
+  'requiresOAuth' | 'source' | 'dbId' | 'startup' | 'agentKey'
 > & {
   /** Loosened like the fields below: raw (pre-inspection) configs carry
    *  optional API-key fields, and the gating predicates only inspect them. */
@@ -360,7 +360,8 @@ function hasRuntimeContextPlaceholder(value: PlaceholderValue): boolean {
   );
 }
 
-function hasPlaceholder(value: PlaceholderValue, pattern: Pick<RegExp, 'test'>): boolean {
+/** Also as the environment fills it in, which happens before anything else is put in its place. */
+export function hasPlaceholder(value: PlaceholderValue, pattern: Pick<RegExp, 'test'>): boolean {
   if (typeof value === 'string') {
     return pattern.test(value) || pattern.test(extractEnvVariable(value));
   }
@@ -486,9 +487,31 @@ export function hasRuntimeUrlPlaceholders(config: UserScopedConnectionConfig): b
   return hasRuntimeContextPlaceholder(config.url);
 }
 
+/** Whether a server's address or sign-in is filled in from its user's own company sign-in. */
+export function signsInWithSession(config: ParsedServerConfig): boolean {
+  return (
+    canResolveRuntimePlaceholders(config) &&
+    [config.url, config.oauth, config.oauth_headers].some((value) =>
+      hasPlaceholder(value, SESSION_TOKEN_PLACEHOLDER_PATTERN),
+    )
+  );
+}
+
+/** Whether a server is sent anything of the person: who they are, or a token of their sign-in. */
+export function carriesPerson(config: UserScopedConnectionConfig): boolean {
+  return (
+    canResolveRuntimePlaceholders(config) &&
+    placeholderBearingFields(config).some((value) =>
+      hasPlaceholder(value, RUNTIME_CONTEXT_PLACEHOLDER_PATTERN),
+    )
+  );
+}
+
 export function getMCPRequestScope(config: UserScopedConnectionConfig): MCPRequestScope {
+  /** A connection with the key of an agent is that agent's, for this run only. */
+  const isKeyed = config.agentKey != null;
   if (!canResolveRuntimePlaceholders(config)) {
-    return { requestScoped: false, requiredBodyFields: [] };
+    return { requestScoped: isKeyed, requiredBodyFields: [] };
   }
 
   const requiredBodyFields = new Set<keyof RequestBody>();
@@ -497,7 +520,7 @@ export function getMCPRequestScope(config: UserScopedConnectionConfig): MCPReque
   }
 
   const fields = Array.from(requiredBodyFields);
-  return { requestScoped: fields.length > 0, requiredBodyFields: fields };
+  return { requestScoped: isKeyed || fields.length > 0, requiredBodyFields: fields };
 }
 
 /** Keep initialization, tool discovery, and recovery on the same agent's connection. */
@@ -506,9 +529,13 @@ export function getMCPAgentConnectionKey(
   config: UserScopedConnectionConfig | undefined,
   body?: RequestBody,
 ): string {
-  return config && getMCPRequestScope(config).requiredBodyFields.includes('agentId')
-    ? `${baseKey}:agent:${JSON.stringify(body?.agentId ?? null)}`
+  if (!config) return baseKey;
+  const key = config.agentKey
+    ? `${baseKey}:key:${JSON.stringify(config.agentKey.agentId)}`
     : baseKey;
+  return getMCPRequestScope(config).requiredBodyFields.includes('agentId')
+    ? `${key}:agent:${JSON.stringify(body?.agentId ?? null)}`
+    : key;
 }
 
 /**

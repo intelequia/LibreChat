@@ -184,6 +184,14 @@ export function useAgentItems({
     permissionType: PermissionTypes.ARTIFACTS,
     permission: Permissions.USE,
   });
+  const hasScheduleAccess = useHasAccess({
+    permissionType: PermissionTypes.SCHEDULES,
+    permission: Permissions.USE,
+  });
+  const hasEventAccess = useHasAccess({
+    permissionType: PermissionTypes.AGENT_EVENTS,
+    permission: Permissions.USE,
+  });
   const showMemory = useShowMemory();
   const webSearchUserProvided = useWebSearchUserProvided();
   const builtinAuthMap = useBuiltinAuthMap();
@@ -224,6 +232,8 @@ export function useAgentItems({
           fileSearch: hasFileSearchAccess,
           agentBuilder: hasAgentCreateAccess,
           artifacts: hasArtifactAccess,
+          schedules: hasScheduleAccess,
+          events: hasEventAccess,
         },
         showMemory,
         webSearchUserProvided,
@@ -241,6 +251,8 @@ export function useAgentItems({
       hasFileSearchAccess,
       hasAgentCreateAccess,
       hasArtifactAccess,
+      hasScheduleAccess,
+      hasEventAccess,
       skillsPermission,
       showMemory,
       webSearchUserProvided,
